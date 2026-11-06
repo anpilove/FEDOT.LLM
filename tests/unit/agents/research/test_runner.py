@@ -172,6 +172,14 @@ def test_aa_two_physical_sides_order_and_paths(protocol_binding, tmp_path, monke
     store = RecordingStore(tmp_path / "store")
     ledger = BudgetLedger(tmp_path / "control", protocol)
     executed = []
+    prepared = []
+    original_prepare = runner.prepare_data_contract
+
+    def record_prepare(protocol, binding):
+        prepared.append(binding.dataset_id)
+        return original_prepare(protocol, binding)
+
+    monkeypatch.setattr(runner, "prepare_data_contract", record_prepare)
     monkeypatch.setattr(
         runner, "run_quality_side", scripted_runner(executed, scheduler)
     )
@@ -186,6 +194,7 @@ def test_aa_two_physical_sides_order_and_paths(protocol_binding, tmp_path, monke
         )
     finally:
         scheduler.shutdown()
+    assert len(prepared) == len(set(prepared)) == 10
     assert len(pairs) == 30
     assert len(executed) == 60
     assert len({x[1]["worker_invocation_id"] for x in executed}) == 60
@@ -276,6 +285,7 @@ def test_worker_rejects_seed_tamper(protocol_binding):
         "profile_hash": protocol.profile.hash,
         "seed": 11,
     }
+    identity["side"] = "stock"
     with pytest.raises(ValueError, match="worker profile"):
         data_contract_from_spec(
             {
@@ -283,7 +293,9 @@ def test_worker_rejects_seed_tamper(protocol_binding):
                 "evaluation_identity": identity,
                 "source_dataset": binding.descriptor.task_id,
                 "seed": 999,
-            }
+                "side": "stock",
+            },
+            physical_worker=True,
         )
 
 
@@ -349,6 +361,7 @@ def test_native_worker_fits_only_bound_train_and_scores_bound_evaluation(
             )
             spec.update(
                 research_data_contract=contract.to_dict(),
+                side="stock",
                 evaluation_identity={
                     "study_id": protocol.study_id,
                     "protocol_hash": protocol.hash,
@@ -361,6 +374,7 @@ def test_native_worker_fits_only_bound_train_and_scores_bound_evaluation(
                     "profile_hash": protocol.profile.hash,
                     "checkout_hash": protocol.source_hash,
                     "seed": seed,
+                    "side": "stock",
                 },
             )
             spec_path, result_path = (

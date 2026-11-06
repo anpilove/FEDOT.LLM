@@ -181,30 +181,37 @@ def test_nonclassification_split_obeys_problem(
         assert len(fold["y_test"]) == 20
 
 
-def test_worker_uses_research_descriptor_not_global_registry(protocol_binding):
-    from fedotllm.agents.evolve.research.data import prepare_data_contract
+def test_worker_uses_research_descriptor_not_global_registry(
+    protocol_binding, tmp_path
+):
+    from fedotllm.agents.evolve.research import data, runner
     from fedotllm.agents.evolve.evaluation._fedot_quality_worker import load_worker_fold
+    from fedotllm.agents.evolve.evaluation.quality_registry import (
+        job_spec,
+        load_quality_registry,
+    )
+    from tests.unit.agents.research.data_utils import digest
 
     protocol, binding = protocol_binding
-    contract = prepare_data_contract(protocol, binding)
-    descriptor, fold = load_worker_fold(
-        {
-            "research_data_contract": contract.to_dict(),
-            "evaluation_identity": {
-                "study_id": protocol.study_id,
-                "protocol_hash": protocol.hash,
-                "role": binding.role,
-                "dataset_id": binding.dataset_id,
-                "group_id": binding.group_id,
-                "split_digest": binding.split_digest,
-                "source_hash": protocol.source_hash,
-                "environment_hash": protocol.environment_hash,
-                "profile_hash": protocol.profile.hash,
-                "checkout_hash": protocol.source_hash,
-                "seed": 11,
-            },
-        }
+    path = tmp_path / "positive-worker-protocol.json"
+    path.write_text(
+        json.dumps(
+            protocol.to_dict()
+            | {"baseline_registry_hash": digest(asdict(load_quality_registry()))}
+        )
     )
+    protocol = load_protocol(path)
+    binding = next(b for b in protocol.datasets if b.dataset_id == binding.dataset_id)
+    contract = data.prepare_data_contract(protocol, binding)
+    spec = job_spec(
+        binding.descriptor, registry=runner.registry_for_case(protocol, binding, 11)
+    )
+    spec.update(
+        research_data_contract=contract.to_dict(),
+        evaluation_identity=_identity_for(protocol, binding),
+        side="stock",
+    )
+    descriptor, fold = load_worker_fold(spec)
     assert asdict(descriptor) == asdict(binding.descriptor)
     assert fold["n_train"] == 80
 
@@ -382,7 +389,8 @@ def test_worker_profile_integer_cannot_be_replaced_by_float(protocol_binding, tm
         },
     )
     with pytest.raises(ValueError, match="worker profile"):
-        data.data_contract_from_spec(spec)
+        spec["side"] = spec["evaluation_identity"]["side"] = "stock"
+        data.data_contract_from_spec(spec, physical_worker=True)
 
 
 def test_worker_rejects_wrong_imported_checkout_before_loading_fold(
@@ -429,3 +437,138 @@ def test_worker_rejects_wrong_imported_checkout_before_loading_fold(
                 "evaluation_identity": identity,
             }
         )
+
+
+def _identity_for(protocol, binding):
+    return {
+        "study_id": protocol.study_id,
+        "protocol_hash": protocol.hash,
+        "role": binding.role,
+        "dataset_id": binding.dataset_id,
+        "group_id": binding.group_id,
+        "split_digest": binding.split_digest,
+        "source_hash": protocol.source_hash,
+        "environment_hash": protocol.environment_hash,
+        "profile_hash": protocol.profile.hash,
+        "checkout_hash": protocol.source_hash,
+        "seed": 11,
+        "side": "stock",
+    }
+
+
+def test_parent_concurrent_validation_never_enters_global_offline_scopes(
+    protocol_binding, prepared_fold, monkeypatch
+):
+    import socket
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    from fedotllm.agents.evolve.research import data
+    from fedotllm.agents.evolve.evaluation.openml_fold import (
+        _measurement_network_policy,
+    )
+
+    protocol, binding = protocol_binding
+    contract = data.prepare_data_contract(protocol, binding)
+    spec = {
+        "research_data_contract": contract.to_dict(),
+        "evaluation_identity": _identity_for(protocol, binding),
+    }
+    monkeypatch.setenv("EVOLVE_QUALITY_DATA_OFFLINE", "1")
+    original = (socket.socket.connect, urllib.request.urlopen)
+    entered, first_exited = Event(), Event()
+    lock, calls = Lock(), []
+
+    def loader(_):
+        with lock:
+            index = len(calls)
+            calls.append(index)
+        with _measurement_network_policy():
+            if index == 0:
+                assert entered.wait(5)
+            else:
+                entered.set()
+                assert first_exited.wait(5)
+                assert socket.socket.connect is not original[0]
+        if index == 0:
+            first_exited.set()
+        return prepared_fold
+
+    monkeypatch.setattr(data, "_load_official_fold", loader)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(data.data_contract_from_spec, spec) for _ in range(2)]
+        errors = [f.exception() for f in futures]
+    assert calls == [], f"parent entered offline scopes: {calls}, errors={errors}"
+    assert errors == [None, None]
+    assert (socket.socket.connect, urllib.request.urlopen) == original
+
+
+def test_manifest_hash_and_parse_use_same_bytes(protocol_binding, monkeypatch):
+    from pathlib import Path
+    from fedotllm.agents.evolve.research import data
+
+    protocol, binding = protocol_binding
+    original = Path.read_text
+
+    def replaced(path, *args, **kwargs):
+        if path == binding.manifest_path:
+            return '{"replaced": true}'
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", replaced)
+    assert (
+        data.prepare_data_contract(protocol, binding).binding_id == binding.dataset_id
+    )
+
+
+@pytest.mark.parametrize("mutation", ["missing_source", "seed", "tuning", "side"])
+def test_worker_rejects_incomplete_or_altered_native_spec_before_construction(
+    protocol_binding, tmp_path, monkeypatch, mutation
+):
+    import sys
+    from types import ModuleType
+    from fedotllm.agents.evolve.research import data, runner
+    from fedotllm.agents.evolve.evaluation import _fedot_quality_worker as worker
+    from fedotllm.agents.evolve.evaluation.quality_registry import (
+        job_spec,
+        load_quality_registry,
+    )
+    from tests.unit.agents.research.data_utils import digest
+
+    protocol, binding = protocol_binding
+    payload = protocol.to_dict() | {
+        "baseline_registry_hash": digest(asdict(load_quality_registry()))
+    }
+    path = tmp_path / "native-protocol.json"
+    path.write_text(json.dumps(payload))
+    protocol = load_protocol(path)
+    binding = next(b for b in protocol.datasets if b.dataset_id == binding.dataset_id)
+    contract = data.prepare_data_contract(protocol, binding)
+    spec = job_spec(
+        binding.descriptor, registry=runner.registry_for_case(protocol, binding, 11)
+    )
+    spec.update(
+        research_data_contract=contract.to_dict(),
+        evaluation_identity=_identity_for(protocol, binding),
+        side="stock",
+    )
+    if mutation == "missing_source":
+        del spec["source_dataset"]
+    elif mutation == "seed":
+        spec["seed"] = 999
+    elif mutation == "tuning":
+        spec["with_tuning"] = False
+    else:
+        spec["side"] = "patch"
+    monkeypatch.setattr(data, "verify_worker_checkout", lambda _: None)
+    module = ModuleType("fedot.api.main")
+    module.Fedot = lambda **kwargs: pytest.fail("Fedot must not be constructed")
+    monkeypatch.setitem(sys.modules, "fedot.api.main", module)
+    monkeypatch.setattr(worker, "configure_worker_runtime", lambda out: {})
+    spec_path, out = tmp_path / "spec.json", tmp_path / "result.json"
+    spec_path.write_text(json.dumps(spec))
+    assert worker.main(["--spec-json", str(spec_path), "--out", str(out)]) != 0
+    result = json.loads(out.read_text())
+    assert ("worker side" if mutation == "side" else "worker profile") in result[
+        "detail"
+    ]

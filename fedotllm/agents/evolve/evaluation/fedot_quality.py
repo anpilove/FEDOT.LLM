@@ -697,7 +697,7 @@ def run_quality_side(
         checked_contract = data_contract_from_spec({
             "research_data_contract": raw_contract,
             "evaluation_identity": evaluation_identity,
-        })
+        }, physical_worker=False)
         protocol = load_protocol(checked_contract.protocol_path)
         binding = next(
             b for b in protocol.datasets if b.dataset_id == checked_contract.binding_id

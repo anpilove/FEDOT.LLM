@@ -215,11 +215,16 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
         )
         for index, (binding, seed) in enumerate(ranked)
     }
+    contracts = {
+        binding.dataset_id: prepare_data_contract(protocol, binding)
+        for binding in protocol.datasets
+        if binding.role == role
+    }
     cases = [
         (
             binding,
             seed,
-            prepare_data_contract(protocol, binding),
+            contracts[binding.dataset_id],
             orders[binding.dataset_id, seed],
         )
         for binding, seed in roster

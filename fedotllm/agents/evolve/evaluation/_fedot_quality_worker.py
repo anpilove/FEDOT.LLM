@@ -606,7 +606,7 @@ def load_worker_fold(spec: dict):
         )
 
         verify_worker_checkout(spec)
-        return load_research_fold(data_contract_from_spec(spec))
+        return load_research_fold(data_contract_from_spec(spec, physical_worker=True))
     from fedotllm.agents.evolve.evaluation.openml_fold import load_registered_fold
     from fedotllm.agents.evolve.evaluation.quality_registry import get_dataset, job_spec
     from fedotllm.agents.evolve.evaluation.smoke_data import (

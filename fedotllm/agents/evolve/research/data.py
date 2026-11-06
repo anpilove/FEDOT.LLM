@@ -98,9 +98,10 @@ def _manifest(protocol, binding):
     if binding not in protocol.datasets:
         raise ValueError("binding is not in protocol")
     path = _regular(binding.manifest_path)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != binding.manifest_sha256:
+    manifest_bytes = path.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != binding.manifest_sha256:
         raise ValueError("manifest hash mismatch")
-    raw = json.loads(path.read_text())
+    raw = json.loads(manifest_bytes)
     expected = {
         "schema_version",
         "format",
@@ -244,7 +245,7 @@ def _split(protocol, binding, raw):
 
 
 def prepare_data_contract(
-    protocol: StudyProtocol, binding: DatasetBinding
+    protocol: StudyProtocol, binding: DatasetBinding, *, validate_fold: bool = True
 ) -> DataContract:
     if protocol.origin_path is None:
         raise ValueError("protocol requires its approved manifest path")
@@ -252,7 +253,8 @@ def prepare_data_contract(
     if authenticated != protocol:
         raise ValueError("protocol differs from its approved manifest")
     raw, assets = _manifest(protocol, binding)
-    _split(protocol, binding, raw)
+    if validate_fold:
+        _split(protocol, binding, raw)
     return DataContract(
         protocol_path=protocol.origin_path,
         protocol_hash=protocol.hash,
@@ -270,14 +272,16 @@ def prepare_data_contract(
     )
 
 
-def data_contract_from_spec(spec: dict) -> DataContract:
+def data_contract_from_spec(
+    spec: dict, *, physical_worker: bool = False
+) -> DataContract:
     try:
         raw = spec["research_data_contract"]
         protocol = load_protocol(_regular(raw["protocol_path"]))
         binding = next(
             b for b in protocol.datasets if b.dataset_id == raw["binding_id"]
         )
-        contract = prepare_data_contract(protocol, binding)
+        contract = prepare_data_contract(protocol, binding, validate_fold=False)
         if raw != contract.to_dict():
             raise ValueError("serialized data contract differs from approved protocol")
         identity = spec["evaluation_identity"]
@@ -298,7 +302,11 @@ def data_contract_from_spec(spec: dict) -> DataContract:
             or identity["seed"] not in protocol.seeds
         ):
             raise ValueError("evaluation identity differs from data contract")
-        if "source_dataset" in spec:
+        if physical_worker:
+            if spec.get("side") not in ("stock", "patch") or spec.get(
+                "side"
+            ) != identity.get("side"):
+                raise ValueError("worker side differs from evaluation identity")
             from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
             from fedotllm.agents.evolve.research.runner import registry_for_case
 
@@ -311,9 +319,9 @@ def data_contract_from_spec(spec: dict) -> DataContract:
                 raise ValueError(
                     "worker profile cannot authenticate baseline registry"
                 ) from exc
-            if _digest({key: spec.get(key) for key in expected_spec}) != _digest(
-                expected_spec
-            ):
+            if not set(expected_spec).issubset(spec) or _digest(
+                {key: spec[key] for key in expected_spec}
+            ) != _digest(expected_spec):
                 raise ValueError("worker profile differs from approved protocol")
         return contract
     except (KeyError, StopIteration, TypeError, AttributeError) as exc:
