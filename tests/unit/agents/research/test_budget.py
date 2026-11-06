@@ -646,3 +646,35 @@ def test_excess_pending_is_corruption_even_when_closed_true(ledger, identity):
     path.write_text(json.dumps(state))
     with pytest.raises(LedgerError):
         ledger.snapshot()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_search_only_preprovisioned_ancestor_needs_no_read_access(
+    tmp_path, protocol_file, identity, monkeypatch, existing
+):
+    # An admin-provisioned 0711 directory allows traversing to an owned writable
+    # control root. Simulate the two relevant permissions independently of UID.
+    ancestor = tmp_path / "search-only-admin-directory"
+    control = ancestor / "owned-control"
+    control.mkdir(parents=True)
+    root = control / "ledger"
+    if existing:
+        BudgetLedger(root, load_protocol(protocol_file))
+    original_open, original_access = os.open, os.access
+
+    def permission_check(path, mode, *args, **kwargs):
+        if Path(path) == ancestor and mode == os.W_OK:
+            return False
+        return original_access(path, mode, *args, **kwargs)
+
+    def deny_ancestor_read(path, flags, *args, **kwargs):
+        if Path(path) == ancestor and flags & os.O_DIRECTORY:
+            raise PermissionError("search-only ancestor cannot be opened for read")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "access", permission_check)
+    monkeypatch.setattr(os, "open", deny_ancestor_read)
+    ledger = BudgetLedger(root, load_protocol(protocol_file))
+    ticket = ledger.reserve(identity, BudgetAmount(sides=1))
+    ledger.start(ticket)
+    assert ledger.snapshot()["physical_starts"] == 1

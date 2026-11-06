@@ -53,15 +53,19 @@ def _sync_directory(path):
 def _directory(path):
     path = Path(os.path.abspath(path))
     for part in reversed((path, *path.parents)):
+        created = False
         try:
             part.mkdir()
+            created = True
         except FileExistsError:
             pass
         if not stat.S_ISDIR(part.lstat().st_mode):
             raise LedgerError(f"not a regular directory: {part}")
-        if part != part.parent:
-            # Existing entries are also synced: a previous initialization may
-            # have failed after mkdir but before syncing this parent.
+        if part != part.parent and (created or os.access(part.parent, os.W_OK)):
+            # Reconfirm entries in writable parents, including mkdir left by a
+            # failed initialization. Non-writable pre-provisioned ancestry is
+            # the durable boundary: traversing it needs no read permission.
+            # A directory created here always requires a successful parent sync.
             _sync_directory(part.parent)
     return path
 
