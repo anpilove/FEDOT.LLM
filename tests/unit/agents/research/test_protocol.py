@@ -289,7 +289,8 @@ def test_revision_snapshots_mutable_fixer_candidate(protocol_file, tmp_path):
         patch_hash="d" * 64,
         checkout_hash="e" * 64,
         checkout=tmp_path,
-        kind="applied",
+        source_checkout=tmp_path,
+        kind="patch",
         candidate=candidate,
     )
     candidate.edits.clear()
@@ -644,6 +645,7 @@ def test_stock_revision_rejects_mutable_proposal_id(protocol_file):
             patch_hash="d" * 64,
             checkout_hash=protocol.source_hash,
             checkout=protocol_file.parent,
+            source_checkout=protocol_file.parent,
             kind="stock_control",
             candidate=None,
         )
@@ -705,3 +707,41 @@ def test_malformed_binding_shape_raises_value_error(
         protocol_payload["datasets"][0]["descriptor"] = value
     with pytest.raises(ValueError, match="object"):
         load_protocol(write_payload(protocol_payload, tmp_path))
+
+
+def test_ticket_launch_generation_and_state(identity_factory):
+    import pytest
+    from fedotllm.agents.evolve.research.protocol import BudgetAmount, Ticket
+
+    ticket = Ticket(
+        "ticket",
+        identity_factory(),
+        BudgetAmount(sides=1),
+        generation=2,
+        state="started",
+    )
+    assert ticket.generation == 2
+    assert ticket.state == "started"
+    for values in ({"generation": True}, {"generation": 0}, {"state": "anything"}):
+        with pytest.raises(ValueError):
+            Ticket("ticket", identity_factory(), BudgetAmount(), **values)
+
+
+def test_stock_checkout_must_equal_immutable_source(protocol_file, tmp_path):
+    from fedotllm.agents.evolve.research.protocol import Revision
+
+    protocol = load_protocol(protocol_file)
+    with pytest.raises(ValueError, match="source_checkout"):
+        Revision(
+            study_id=protocol.study_id,
+            proposal_id=None,
+            revision_id="r0",
+            protocol_hash=protocol.hash,
+            source_hash=protocol.source_hash,
+            patch_hash="d" * 64,
+            checkout_hash=protocol.source_hash,
+            checkout=tmp_path,
+            source_checkout=tmp_path / "other",
+            kind="stock_control",
+            candidate=None,
+        )

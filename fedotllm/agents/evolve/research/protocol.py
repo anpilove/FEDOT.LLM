@@ -769,6 +769,7 @@ class Revision(_Record):
     patch_hash: str
     checkout_hash: str
     checkout: Path
+    source_checkout: Path
     kind: str
     candidate: FrozenCandidate | None
 
@@ -780,7 +781,12 @@ class Revision(_Record):
         for name in ("protocol_hash", "source_hash", "patch_hash", "checkout_hash"):
             _digest(getattr(self, name), name)
         object.__setattr__(self, "checkout", _absolute_path(self.checkout, "checkout"))
-        _choice(self.kind, {"stock_control", "applied"}, "revision kind")
+        object.__setattr__(
+            self,
+            "source_checkout",
+            _absolute_path(self.source_checkout, "source_checkout"),
+        )
+        _choice(self.kind, {"stock_control", "patch"}, "revision kind")
         if isinstance(self.candidate, PatchCandidate):
             object.__setattr__(
                 self,
@@ -793,6 +799,8 @@ class Revision(_Record):
                 ),
             )
         if self.kind == "stock_control":
+            if self.checkout != self.source_checkout:
+                raise ValueError("stock_control checkout must equal source_checkout")
             if (
                 self.revision_id != "r0"
                 or self.candidate is not None
@@ -816,8 +824,14 @@ class Ticket(_Record):
     ticket_id: str
     identity: ExperimentIdentity
     upper: BudgetAmount
+    generation: int = 1
+    state: str = "reserved"
 
     def __post_init__(self):
+        _integer(self.generation, "generation", 1)
+        _choice(
+            self.state, {"reserved", "started", "complete", "unknown"}, "ticket state"
+        )
         _text(self.ticket_id, "ticket_id")
         if not isinstance(self.identity, ExperimentIdentity) or not isinstance(
             self.upper, BudgetAmount
@@ -1107,7 +1121,7 @@ class FrozenRevision(_Record):
     exposure_token: str
 
     def __post_init__(self):
-        if not isinstance(self.revision, Revision) or self.revision.kind != "applied":
+        if not isinstance(self.revision, Revision) or self.revision.kind != "patch":
             raise ValueError("FINAL requires frozen applied revision")
         _digest(self.dev_journal_digest, "dev_journal_digest")
         _digest(self.selection_digest, "selection_digest")
