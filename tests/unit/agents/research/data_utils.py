@@ -70,7 +70,26 @@ def make_manifest(path, descriptor, fold, role):
         )
     split = {"fit_row_ids": fit_ids, "evaluation_row_ids": evaluate_ids}
     asset = path.with_suffix(".asset")
-    asset.write_bytes(b"prepared official data provenance fixture")
+    asset.write_text(
+        json.dumps(
+            {
+                "official_train_row_ids": train_ids,
+                "official_test_row_ids": test_ids,
+                "partitions": {
+                    name: {
+                        "features": pd.DataFrame(fold[f"X_{name}"]).to_json(
+                            orient="split"
+                        ),
+                        "targets": pd.DataFrame(fold[f"y_{name}"]).to_json(
+                            orient="split"
+                        ),
+                    }
+                    for name in ("train", "test")
+                },
+            },
+            sort_keys=True,
+        )
+    )
     payload = {
         "schema_version": 1,
         "format": "prepared-official-fold-v1",
