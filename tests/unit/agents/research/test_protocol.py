@@ -305,7 +305,12 @@ def test_dev_records_only_accept_typed_dev_evidence(protocol_file, identity_fact
 
     protocol = load_protocol(protocol_file)
     receipt = Receipt(
-        identity=identity_factory(),
+        identity=identity_factory(
+            proposal_id=None,
+            revision_id="r0",
+            stage="profile_development",
+            checkout_hash=protocol.source_hash,
+        ),
         result_path=protocol_file,
         result_sha256="a" * 64,
         worker_log_path=protocol_file,
@@ -463,4 +468,240 @@ def test_full_profile_requires_primary_classification_in_each_role(
     for binding in protocol_payload["datasets"]:
         binding["purpose"] = "guard"
     with pytest.raises(ValueError, match="primary"):
+        load_protocol(write_payload(protocol_payload, tmp_path))
+
+
+@pytest.mark.parametrize("mode", ["research", "engineering"])
+def test_smoke_data_cannot_enter_a_full_profile(protocol_payload, tmp_path, mode):
+    from dataclasses import asdict
+    from fedotllm.agents.evolve.evaluation.smoke_data import smoke_registry
+
+    protocol_payload["mode"] = mode
+    protocol_payload["datasets"][-1]["descriptor"] = asdict(
+        smoke_registry().datasets[0]
+    )
+    with pytest.raises(ValueError, match="smoke"):
+        load_protocol(write_payload(protocol_payload, tmp_path))
+
+
+@pytest.mark.parametrize("gain", [0.0001, 0.02])
+def test_research_v1_fixes_primary_gain_margin(protocol_payload, tmp_path, gain):
+    protocol_payload["mode"] = "research"
+    protocol_payload["policy"].update(gain_margin=gain, equivalence_margin=0.00001)
+    with pytest.raises(ValueError, match="gain_margin"):
+        load_protocol(write_payload(protocol_payload, tmp_path))
+    protocol_payload["mode"] = "engineering"
+    assert (
+        load_protocol(write_payload(protocol_payload, tmp_path)).policy.gain_margin
+        == gain
+    )
+
+
+@pytest.fixture
+def dev_receipt(protocol_file, identity_factory):
+    from fedotllm.agents.evolve.research.protocol import Receipt
+
+    return Receipt(
+        identity_factory(),
+        protocol_file,
+        "a" * 64,
+        protocol_file,
+        "b" * 64,
+        0.7,
+        True,
+        True,
+        5,
+        0,
+    )
+
+
+@pytest.fixture
+def baseline_evidence(protocol_file, identity_factory, dev_receipt):
+    from fedotllm.agents.evolve.research.protocol import DevEvidence
+
+    protocol = load_protocol(protocol_file)
+    baseline = replace(
+        dev_receipt,
+        identity=identity_factory(
+            proposal_id=None,
+            revision_id="r0",
+            stage="profile_development",
+            checkout_hash=protocol.source_hash,
+        ),
+    )
+    return DevEvidence(
+        study_id=protocol.study_id,
+        proposal_id=None,
+        protocol_hash=protocol.hash,
+        train_profile=(),
+        baseline_results=(baseline,),
+        active_revision_id=None,
+        observations=(),
+        memory_digest="c" * 64,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"proposal_id": "p1"},
+        {"revision_id": "r1"},
+        {"stage": "dev"},
+        {"checkout_hash": "e" * 64},
+        {"side": "patch"},
+    ],
+)
+def test_baseline_requires_preproposal_stock_profile_identity(
+    baseline_evidence, overrides
+):
+    baseline = baseline_evidence.baseline_results[0]
+    invalid = replace(baseline, identity=replace(baseline.identity, **overrides))
+    with pytest.raises(ValueError, match="baseline"):
+        replace(baseline_evidence, baseline_results=(invalid,))
+
+
+def test_dev_observations_require_matching_proposal_and_stage(
+    baseline_evidence, dev_receipt
+):
+    from fedotllm.agents.evolve.research.protocol import PairedObservation
+
+    patch = replace(dev_receipt, identity=replace(dev_receipt.identity, side="patch"))
+    pair = PairedObservation(dev_receipt, patch)
+    evidence = replace(
+        baseline_evidence,
+        proposal_id="p1",
+        active_revision_id="r1",
+        observations=(pair,),
+    )
+    assert evidence.observations == (pair,)
+    with pytest.raises(ValueError, match="proposal"):
+        replace(evidence, proposal_id="another-proposal")
+    with pytest.raises(ValueError, match="proposal"):
+        replace(evidence, proposal_id=None)
+    invalid_pair = PairedObservation(
+        replace(dev_receipt, identity=replace(dev_receipt.identity, stage="selection")),
+        replace(patch, identity=replace(patch.identity, stage="selection")),
+    )
+    with pytest.raises(ValueError, match="stage"):
+        replace(evidence, observations=(invalid_pair,))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("reason", []),
+        ("revision_id", []),
+        ("revision_id", ""),
+        ("proof_digest", []),
+        ("proof_digest", "not-a-digest"),
+    ],
+)
+def test_decision_rejects_mutable_or_invalid_optional_fields(field, value):
+    values = dict(
+        status="not_evaluated", mode="research", study_id="s", protocol_hash="a" * 64
+    )
+    with pytest.raises(ValueError):
+        ResearchDecision(**(values | {field: value}))
+
+
+@pytest.mark.parametrize("field", ["proposal_id", "active_revision_id"])
+def test_dev_evidence_rejects_mutable_ids(baseline_evidence, field):
+    with pytest.raises(ValueError):
+        replace(baseline_evidence, **{field: []})
+
+
+def test_assessment_rejects_mutable_reason():
+    from fedotllm.agents.evolve.research.protocol import Assessment
+
+    with pytest.raises(ValueError):
+        Assessment(signal="invalid", reason=[])
+
+
+@pytest.mark.parametrize("field", ["file_path", "old_code", "new_code"])
+@pytest.mark.parametrize("collection", ["edits", "proposed_test_edits"])
+def test_frozen_candidate_validates_nested_patch_edit_fields(field, collection):
+    from fedotllm.agents.evolve.research.protocol import FrozenCandidate
+    from fedotllm.agents.evolve.types import PatchEdit
+
+    edit = PatchEdit(
+        **(dict(file_path="a.py", old_code="old", new_code="new") | {field: []})
+    )
+    with pytest.raises(ValueError, match="PatchEdit"):
+        FrozenCandidate(candidate_id="p1", **{collection: [edit]})
+
+
+def test_stock_revision_rejects_mutable_proposal_id(protocol_file):
+    from fedotllm.agents.evolve.research.protocol import Revision
+
+    protocol = load_protocol(protocol_file)
+    with pytest.raises(ValueError, match="proposal_id"):
+        Revision(
+            study_id=protocol.study_id,
+            proposal_id=[],
+            revision_id="r0",
+            protocol_hash=protocol.hash,
+            source_hash=protocol.source_hash,
+            patch_hash="d" * 64,
+            checkout_hash=protocol.source_hash,
+            checkout=protocol_file.parent,
+            kind="stock_control",
+            candidate=None,
+        )
+
+
+@pytest.mark.parametrize("collection", ["classification", {}])
+def test_proposal_scope_requires_a_sequence_container(collection):
+    from fedotllm.agents.evolve.research.protocol import ResearchProposal
+
+    with pytest.raises(ValueError, match="sequence"):
+        ResearchProposal(
+            study_id="s",
+            proposal_id="p1",
+            protocol_hash="a" * 64,
+            source_hash="b" * 64,
+            hypothesis="h",
+            mechanism="m",
+            intervention="i",
+            expected_effect="e",
+            scope_recommendation=collection,
+            falsification="f",
+        )
+
+
+@pytest.mark.parametrize("field", ["train_profile", "baseline_results", "observations"])
+def test_typed_dev_collections_reject_empty_objects(baseline_evidence, field):
+    with pytest.raises(ValueError, match="sequence"):
+        replace(baseline_evidence, **{field: {}})
+
+
+def test_policy_guards_rejects_empty_object(policy):
+    with pytest.raises(ValueError, match="sequence"):
+        replace(policy, guards={})
+
+
+@pytest.mark.parametrize("value", [{}, ""])
+def test_assessment_deltas_require_a_sequence_container(value):
+    from fedotllm.agents.evolve.research.protocol import Assessment
+
+    with pytest.raises(ValueError, match="sequence"):
+        Assessment(signal="invalid", group_deltas=value)
+
+
+@pytest.mark.parametrize("value", ["ab", ["ab"], {}])
+def test_frozen_candidate_hunks_require_nested_sequences(value):
+    from fedotllm.agents.evolve.research.protocol import FrozenCandidate
+
+    with pytest.raises(ValueError, match="sequence"):
+        FrozenCandidate(candidate_id="p1", hunks=value)
+
+
+@pytest.mark.parametrize("target,value", [("binding", []), ("descriptor", [])])
+def test_malformed_binding_shape_raises_value_error(
+    protocol_payload, tmp_path, target, value
+):
+    if target == "binding":
+        protocol_payload["datasets"][0] = value
+    else:
+        protocol_payload["datasets"][0]["descriptor"] = value
+    with pytest.raises(ValueError, match="object"):
         load_protocol(write_payload(protocol_payload, tmp_path))

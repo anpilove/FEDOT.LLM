@@ -24,6 +24,22 @@ def _text(value, name):
         raise ValueError(f"{name} must be a nonempty string")
 
 
+def _string(value, name):
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+
+
+def _optional_text(value, name):
+    if value is not None:
+        _text(value, name)
+
+
+def _sequence(value, name):
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a list or tuple sequence")
+    return tuple(value)
+
+
 def _integer(value, name, minimum=0):
     if type(value) is not int or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
@@ -45,7 +61,7 @@ def _digest(value, name):
 
 
 def _choice(value, allowed, name):
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         raise ValueError(f"invalid {name}: {value!r}")
 
 
@@ -150,7 +166,7 @@ class AnalysisPolicy(_Record):
             raise ValueError("require 0 < equivalence_margin <= gain_margin")
         if self.family_alpha != 0.05:
             raise ValueError("family_alpha must be 0.05 in v1")
-        guards = tuple(self.guards)
+        guards = _sequence(self.guards, "guards")
         if any(not isinstance(item, GuardPolicy) for item in guards):
             raise ValueError("guards must contain GuardPolicy")
         if len({(item.problem, item.metric) for item in guards}) != len(guards):
@@ -342,9 +358,11 @@ class StudyProtocol(_Record):
         ):
             raise ValueError("protocol requires policy and limits")
         _integer(self.M, "M", 1)
+        if self.mode == "research" and self.policy.gain_margin != 0.01:
+            raise ValueError("research v1 requires gain_margin=0.01")
         if self.M != self.policy.M:
             raise ValueError("protocol and policy M disagree")
-        seeds = tuple(self.seeds)
+        seeds = _sequence(self.seeds, "seeds")
         for seed in seeds:
             _integer(seed, "seed")
         if not seeds or len(set(seeds)) != len(seeds):
@@ -357,7 +375,7 @@ class StudyProtocol(_Record):
             raise ValueError("engineering profile must be full or exact native smoke")
         if seeds != ((42,) if self.profile.is_smoke else (11, 23, 42)):
             raise ValueError("profile requires fixed seeds")
-        datasets = tuple(self.datasets)
+        datasets = _sequence(self.datasets, "datasets")
         if not datasets or any(
             not isinstance(item, DatasetBinding) for item in datasets
         ):
@@ -373,7 +391,15 @@ class StudyProtocol(_Record):
                 "native_source",
             )
         }
+        from fedotllm.agents.evolve.evaluation.smoke_data import SMOKE_IDENTITY
+
         for binding in datasets:
+            if binding.descriptor.source == SMOKE_IDENTITY and not (
+                self.mode == "engineering" and self.profile.is_smoke
+            ):
+                raise ValueError(
+                    "smoke data requires the exact engineering smoke profile"
+                )
             identifiers = {
                 "dataset": binding.dataset_id,
                 "group": binding.group_id,
@@ -500,6 +526,10 @@ def load_protocol(path: Path | str) -> StudyProtocol:
         if type(payload["datasets"]) is not list or type(payload["seeds"]) is not list:
             raise ValueError("datasets and seeds must be arrays")
         for row in payload["datasets"]:
+            if type(row) is not dict:
+                raise ValueError("dataset binding must be an object")
+            if type(row["descriptor"]) is not dict:
+                raise ValueError("dataset descriptor must be an object")
             if (
                 "tags" in row["descriptor"]
                 and type(row["descriptor"]["tags"]) is not list
@@ -610,6 +640,10 @@ class ResearchDecision(_Record):
         _choice(self.mode, {"research", "engineering"}, "mode")
         _text(self.study_id, "study_id")
         _digest(self.protocol_hash, "protocol_hash")
+        _optional_text(self.revision_id, "revision_id")
+        _string(self.reason, "reason")
+        if self.proof_digest is not None:
+            _digest(self.proof_digest, "proof_digest")
         if self.mode == "engineering" and self.status == "confirmed":
             raise ValueError("engineering cannot confirm scientific quality")
 
@@ -667,14 +701,14 @@ class DataContract(_Record):
 
 
 def _typed_tuple(record, name, cls):
-    values = tuple(getattr(record, name))
+    values = _sequence(getattr(record, name), name)
     if any(not isinstance(value, cls) for value in values):
         raise ValueError(f"{name} must contain {cls.__name__}")
     object.__setattr__(record, name, values)
 
 
 def _strings(record, name):
-    values = tuple(getattr(record, name))
+    values = _sequence(getattr(record, name), name)
     for value in values:
         _text(value, name)
     object.__setattr__(record, name, values)
@@ -709,7 +743,9 @@ class FrozenCandidate(_Record):
         ):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"candidate.{name} must be a string")
-        hunks = tuple(tuple(hunk) for hunk in self.hunks)
+        hunks = tuple(
+            _sequence(hunk, "hunk") for hunk in _sequence(self.hunks, "hunks")
+        )
         if any(
             len(hunk) != 2 or any(not isinstance(code, str) for code in hunk)
             for hunk in hunks
@@ -718,6 +754,9 @@ class FrozenCandidate(_Record):
         object.__setattr__(self, "hunks", hunks)
         for name in ("edits", "proposed_test_edits"):
             _typed_tuple(self, name, PatchEdit)
+            for edit in getattr(self, name):
+                for field_name in ("file_path", "old_code", "new_code"):
+                    _string(getattr(edit, field_name), f"PatchEdit.{field_name}")
 
 
 @dataclass(frozen=True)
@@ -737,6 +776,7 @@ class Revision(_Record):
         from fedotllm.agents.evolve.types import PatchCandidate
 
         _text(self.study_id, "study_id")
+        _optional_text(self.proposal_id, "proposal_id")
         for name in ("protocol_hash", "source_hash", "patch_hash", "checkout_hash"):
             _digest(getattr(self, name), name)
         object.__setattr__(self, "checkout", _absolute_path(self.checkout, "checkout"))
@@ -893,6 +933,10 @@ class DevEvidence(_Record):
         _text(self.study_id, "study_id")
         _digest(self.protocol_hash, "protocol_hash")
         _digest(self.memory_digest, "memory_digest")
+        _optional_text(self.proposal_id, "proposal_id")
+        _optional_text(self.active_revision_id, "active_revision_id")
+        if self.active_revision_id is not None and self.proposal_id is None:
+            raise ValueError("DEV active revision requires proposal_id")
         _typed_tuple(self, "train_profile", TrainProfile)
         _typed_tuple(self, "baseline_results", Receipt)
         _typed_tuple(self, "observations", PairedObservation)
@@ -912,8 +956,26 @@ class DevEvidence(_Record):
                 or identity.protocol_hash != self.protocol_hash
             ):
                 raise ValueError("DEV evidence receipt has mismatched origin")
-        if any(receipt.identity.side != "stock" for receipt in self.baseline_results):
-            raise ValueError("baseline_results require stock receipts")
+        for receipt in self.baseline_results:
+            identity = receipt.identity
+            if (
+                identity.side != "stock"
+                or identity.proposal_id is not None
+                or identity.revision_id != "r0"
+                or identity.stage != "profile_development"
+                or identity.checkout_hash != identity.source_hash
+            ):
+                raise ValueError(
+                    "baseline_results require preproposal r0 stock profiling identity"
+                )
+        for pair in self.observations:
+            if (
+                self.proposal_id is None
+                or pair.stock.identity.proposal_id != self.proposal_id
+            ):
+                raise ValueError("DEV observation proposal mismatch")
+            if pair.stock.identity.stage != "dev":
+                raise ValueError("DEV observation stage mismatch")
         if self.observations and self.active_revision_id is None:
             raise ValueError("DEV observations require active_revision_id")
         if any(
@@ -991,7 +1053,9 @@ class Assessment(_Record):
             {"gain", "harm", "equivalent", "inconclusive", "invalid"},
             "assessment signal",
         )
-        object.__setattr__(self, "group_deltas", tuple(self.group_deltas))
+        object.__setattr__(
+            self, "group_deltas", _sequence(self.group_deltas, "group_deltas")
+        )
         for value in self.group_deltas:
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("group deltas must be finite")
@@ -1007,6 +1071,7 @@ class Assessment(_Record):
                 if value > 1:
                     raise ValueError("pvalue exceeds 1")
         _boolean(self.guards_cleared, "guards_cleared")
+        _string(self.reason, "reason")
 
 
 @dataclass(frozen=True)
