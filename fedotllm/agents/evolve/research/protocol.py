@@ -848,7 +848,7 @@ class Receipt(_Record):
     worker_log_sha256: str
     metric: float | None
     search_ran: bool
-    was_tuned: bool
+    was_tuned: bool | None
     worker_seconds: int
     queue_seconds: float
     metric_valid: bool
@@ -874,7 +874,8 @@ class Receipt(_Record):
         _text(self.problem, "problem")
         _text(self.metric_name, "metric_name")
         _boolean(self.search_ran, "search_ran")
-        _boolean(self.was_tuned, "was_tuned")
+        if self.was_tuned is not None or self.status == "ok" or self.metric_valid:
+            _boolean(self.was_tuned, "was_tuned")
         _integer(self.worker_seconds, "worker_seconds")
         _number(self.queue_seconds, "queue_seconds")
         _text(self.status, "receipt status")

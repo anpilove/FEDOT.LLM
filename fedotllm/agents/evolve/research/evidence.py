@@ -1,6 +1,47 @@
 """Checked research evidence and the explicit model-facing DEV projection."""
 
-from .protocol import DevEvidence
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from fedotllm.agents.evolve.evaluation.fedot_quality import worker_artifact_paths
+from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+from fedotllm.agents.evolve.storage.hypothesis import normalized_patch_hash
+from fedotllm.agents.evolve.types import PatchEdit
+
+from . import budget
+from .budget import _directory, _locked_file, _regular, write_json_atomic
+from .data import (
+    data_contract_from_spec,
+    load_research_fold,
+    prepare_data_contract,
+    train_profile,
+)
+from .protocol import (
+    BudgetAmount,
+    DevDiagnosis,
+    DevEvidence,
+    ExperimentIdentity,
+    FrozenCandidate,
+    FrozenRevision,
+    PairedObservation,
+    Receipt,
+    ResearchProposal,
+    Revision,
+    StudyProtocol,
+    Ticket,
+    TrainProfile,
+    _absolute_path,
+    _unique_object,
+    canonical_digest,
+)
+from .runner import registry_for_case
 
 
 def project_dev_evidence(evidence: DevEvidence) -> dict:
@@ -67,3 +108,938 @@ def project_dev_evidence(evidence: DevEvidence) -> dict:
             for pair in evidence.observations
         ],
     }
+
+
+def _json(data):
+    try:
+        return json.loads(data, object_pairs_hook=_unique_object)
+    except (TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid evidence JSON") from exc
+
+
+def _artifact(path):
+    path = _absolute_path(path, "artifact")
+    _regular(path)
+    return path.read_bytes()
+
+
+def _digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _immutable(mapping, key, value):
+    if key in mapping and canonical_digest(mapping[key]) != canonical_digest(value):
+        raise ValueError(f"conflicting immutable record: {key}")
+    mapping[key] = value
+
+
+def _revision(raw):
+    data = dict(raw)
+    candidate = dict(data.pop("candidate"))
+    for field in ("edits", "proposed_test_edits"):
+        candidate[field] = tuple(PatchEdit(**edit) for edit in candidate[field])
+    return Revision(**data, candidate=FrozenCandidate(**candidate))
+
+
+class _Journal:
+    """A checked snapshot, atomically published under one stable per-file lock."""
+
+    def __init__(self, root, name, owner):
+        self.root = root
+        self.path = root / (name + ".json")
+        self.lock = root / (name + ".lock")
+        self.owner = owner
+
+    def absent(self):
+        _absolute_path(self.root, "journal directory")
+        return (
+            _regular(self.path, missing=True) is None
+            and _regular(self.lock, missing=True) is None
+        )
+
+    def read(self):
+        if not self.path.exists():
+            raise FileNotFoundError(self.path)
+        data = _json(_artifact(self.path))
+        if not isinstance(data, dict) or set(data) != {"owner", "records", "digest"}:
+            raise ValueError("invalid journal envelope")
+        if data["owner"] != self.owner or data["digest"] != canonical_digest(
+            {"owner": self.owner, "records": data["records"]}
+        ):
+            raise ValueError("journal digest or owner conflict")
+        if _artifact(self.lock) != self.owner.encode():
+            raise ValueError("journal ownership marker mismatch")
+        return data["records"]
+
+    def publish(self, records):
+        envelope = {"owner": self.owner, "records": records}
+        write_json_atomic(self.path, envelope | {"digest": canonical_digest(envelope)})
+
+    @contextmanager
+    def transaction(self, initial=None):
+        _directory(self.root)
+        with _locked_file(self.lock) as fd:
+            marker = os.read(fd, 4096)
+            if marker and marker != self.owner.encode():
+                raise ValueError("journal ownership conflict")
+            if not marker:
+                if self.path.exists():
+                    data = _json(_artifact(self.path))
+                    if data.get("owner") != self.owner:
+                        raise ValueError("journal owner conflict")
+                elif initial is None:
+                    raise ValueError("journal missing")
+                else:
+                    self.publish(initial)
+                os.write(fd, self.owner.encode())
+            # A prior publication may have replaced the entry before its directory
+            # fsync raised. Reconfirm durability before granting any transition.
+            os.fsync(fd)
+            budget._sync_directory(self.root)
+            records = self.read()
+            old_digest = canonical_digest(records)
+            yield records
+            if canonical_digest(records) != old_digest:
+                self.publish(records)
+
+
+class EvidenceStore:
+    """Controller-owned physical evidence. Public reads always reopen durable state."""
+
+    def __init__(self, workspace: Path, protocol: StudyProtocol, *, control_root: Path):
+        self._configure(workspace, protocol, control_root, readonly=False)
+        with self._db.transaction(self._initial()):
+            pass
+
+    def _configure(self, workspace, protocol, control_root, *, readonly):
+        self.workspace = _absolute_path(workspace, "workspace")
+        self.control_root = _absolute_path(control_root, "control_root")
+        self.protocol = protocol
+        self._readonly = readonly
+        owner = canonical_digest(
+            {
+                "schema": 1,
+                "protocol": protocol.hash,
+                "workspace": str(self.workspace),
+                "control_root": str(self.control_root),
+            }
+        )
+        self._db = _Journal(self.workspace, "research-evidence", owner)
+
+    @staticmethod
+    def _initial():
+        return {
+            "plans": {},
+            "witnesses": {},
+            "profiles": {},
+            "proposal": {},
+            "revisions": {},
+            "journal": {},
+            "seal": {},
+            "frozen": {},
+            "exposure": {},
+        }
+
+    @contextmanager
+    def _change(self):
+        if self._readonly:
+            raise ValueError("read-only evidence store")
+        with self._db.transaction() as state:
+            yield state
+
+    def _binding(self, identity):
+        p = self.protocol
+        b = next((b for b in p.datasets if b.dataset_id == identity.dataset_id), None)
+        if (
+            b is None
+            or identity.kind != "fedot"
+            or identity.study_id != p.study_id
+            or identity.protocol_hash != p.hash
+            or identity.seed not in p.seeds
+            or identity.role != b.role
+            or identity.group_id != b.group_id
+            or identity.split_digest != b.split_digest
+            or identity.source_hash != p.source_hash
+            or identity.environment_hash != p.environment_hash
+            or identity.profile_hash != p.profile.hash
+            or identity.fidelity != ("smoke" if p.profile.is_smoke else "full")
+        ):
+            raise ValueError("side origin conflicts with protocol")
+        return b
+
+    def _check_identity(self, state, identity):
+        b = self._binding(identity)
+        if identity.role == "calibration" or identity.stage == "profile_development":
+            if identity.role == "calibration":
+                valid_stage = identity.stage == "calibration"
+            else:
+                valid_stage = identity.role == "dev" and identity.side == "stock"
+            patch_hash = _digest_bytes(
+                ("stock-control:" + self.protocol.source_hash).encode()
+            )
+            if not (
+                valid_stage
+                and identity.revision_id == "r0"
+                and identity.proposal_id is None
+                and identity.checkout_hash == identity.source_hash
+                and identity.patch_hash == patch_hash
+            ):
+                raise ValueError("invalid stock-control origin")
+        else:
+            rev = self._registered(state, identity.revision_id)
+            if (
+                identity.stage != identity.role
+                or identity.proposal_id != rev.proposal_id
+                or identity.patch_hash != rev.patch_hash
+                or identity.checkout_hash
+                != (rev.source_hash if identity.side == "stock" else rev.checkout_hash)
+            ):
+                raise ValueError("invalid revision origin")
+        return b
+
+    def _paths(self, b, identity, worker_paths):
+        root = self.workspace / "attempts"
+        invocation = worker_paths.get("worker_invocation_id")
+        if not isinstance(invocation, str):
+            raise ValueError("missing worker invocation")
+        expected = worker_artifact_paths(
+            b.descriptor.task_id,
+            identity.side,
+            identity.proposal_id,
+            identity.attempt,
+            root=root,
+            worker_invocation_id=invocation,
+        )
+        # Native tracing is optional and its switch may differ on resume.
+        trace = expected.pop("fedot_trace_dir", None)
+        paths = dict(worker_paths)
+        actual_trace = paths.pop("fedot_trace_dir", None)
+        if (
+            paths != expected
+            or Path(paths["worker_spec_path"]).parent != root / invocation
+        ):
+            raise ValueError("invalid physical artifact origin")
+        for key, path in paths.items():
+            if key.endswith("_path") or key.endswith("_dir"):
+                _absolute_path(path, key)
+        if actual_trace is not None:
+            canonical_trace = Path(expected["worker_result_path"]).with_suffix(
+                ".fedot-traces"
+            )
+            if actual_trace != (trace or str(canonical_trace)):
+                raise ValueError("invalid trace origin")
+        return worker_paths
+
+    def _registered(self, state, revision_id):
+        if revision_id not in state["revisions"]:
+            raise ValueError("unregistered revision origin")
+        return _revision(state["revisions"][revision_id])
+
+    def record_proposal(self, proposal: ResearchProposal):
+        if not isinstance(proposal, ResearchProposal) or (
+            proposal.study_id,
+            proposal.source_hash,
+            proposal.protocol_hash,
+        ) != (self.protocol.study_id, self.protocol.source_hash, self.protocol.hash):
+            raise ValueError("proposal origin mismatch")
+        with self._change() as state:
+            _immutable(state["proposal"], "proposal", proposal.to_dict())
+
+    def load_proposal(self):
+        raw = self._db.read()["proposal"].get("proposal")
+        return ResearchProposal(**raw) if raw else None
+
+    def _check_checkout(self, revision):
+        if (
+            revision.protocol_hash != self.protocol.hash
+            or revision.study_id != self.protocol.study_id
+            or revision.source_hash != self.protocol.source_hash
+            or revision.kind != "patch"
+            or source_fingerprint(revision.source_checkout) != revision.source_hash
+            or source_fingerprint(revision.checkout) != revision.checkout_hash
+        ):
+            raise ValueError("revision physical checkout or study origin mismatch")
+        for edit in revision.candidate.edits:
+            path = _absolute_path(
+                revision.checkout / edit.file_path, "candidate target"
+            )
+            if (
+                not path.is_relative_to(revision.checkout)
+                or not path.is_file()
+                or edit.new_code not in path.read_text()
+            ):
+                raise ValueError("candidate edit is not applied")
+        if (
+            normalized_patch_hash(
+                revision.candidate, revision.source_hash, checkout=revision.checkout
+            )
+            != revision.patch_hash
+        ):
+            raise ValueError("normalized patch hash mismatch")
+
+    def record_revision(self, revision: Revision):
+        self._check_checkout(revision)
+        with self._change() as state:
+            if (
+                state["proposal"].get("proposal", {}).get("proposal_id")
+                != revision.proposal_id
+                or state["seal"]
+                and revision.revision_id not in state["revisions"]
+            ):
+                raise ValueError("revision conflicts with proposal or sealed portfolio")
+            _immutable(state["revisions"], revision.revision_id, revision.to_dict())
+
+    def load_revision(self, revision_id):
+        revision = self._registered(self._db.read(), revision_id)
+        self._check_checkout(revision)
+        return revision
+
+    @staticmethod
+    def _slot(identity):
+        data = identity.to_dict()
+        del data["attempt"]
+        return canonical_digest(data)
+
+    def _active(self, state, identity):
+        slot = self._slot(identity)
+        candidates = (
+            plan["identity"]["attempt"]
+            for plan in state["plans"].values()
+            if plan["slot"] == slot
+        )
+        if identity.attempt != max(candidates, default=0):
+            raise ValueError("superseded or missing physical attempt")
+
+    def _mutable_side(self, state, identity):
+        if identity.role == "final":
+            frozen = self._exposed(state)
+            if frozen is None or frozen.revision.revision_id != identity.revision_id:
+                raise ValueError("FINAL requires a matching shared exposure")
+        if identity.stage == "profile_development" and state["proposal"]:
+            raise ValueError("profiling must precede the proposal")
+        if identity.role == "dev" and (
+            state["seal"] or identity.revision_id in state["journal"]
+        ):
+            raise ValueError("DEV outcome is closed")
+        if identity.role == "selection" and (not state["seal"] or state["frozen"]):
+            raise ValueError("selection requires sealed DEV before freezing")
+
+    def plan_side(self, identity, *, worker_paths, ticket, queue_seconds):
+        with self._change() as state:
+            b = self._check_identity(state, identity)
+            self._mutable_side(state, identity)
+            if identity.role != "final":
+                self._check_prior_exposures(b)
+            self._paths(b, identity, worker_paths)
+            if (
+                not isinstance(ticket, Ticket)
+                or ticket.identity != identity
+                or ticket.state != "reserved"
+                or ticket.ticket_id != identity.hash
+                or ticket.upper
+                != BudgetAmount(
+                    sides=1, worker_seconds=self.protocol.profile.watchdog_seconds
+                )
+            ):
+                raise ValueError("plan requires the matching reserved side ticket")
+            if (
+                type(queue_seconds) not in (int, float)
+                or not math.isfinite(queue_seconds)
+                or queue_seconds < 0
+            ):
+                raise ValueError("invalid queue seconds")
+            slot = self._slot(identity)
+            plan = dict(
+                identity=identity.to_dict(),
+                paths=dict(worker_paths),
+                ticket=ticket.to_dict(),
+                queue_seconds=queue_seconds,
+                slot=slot,
+            )
+            if identity.hash not in state["plans"]:
+                for key, prior in state["plans"].items():
+                    if (
+                        prior["paths"]["worker_invocation_id"]
+                        == worker_paths["worker_invocation_id"]
+                    ):
+                        raise ValueError("worker invocation is already planned")
+                    if prior["slot"] == slot and (
+                        key in state["witnesses"]
+                        or prior["identity"]["attempt"] >= identity.attempt
+                        or prior["ticket"]["generation"] >= ticket.generation
+                    ):
+                        raise ValueError("conflicting physical attempt")
+                if Path(worker_paths["worker_result_path"]).parent.exists():
+                    raise ValueError("cannot authorize a previously used invocation")
+            _immutable(state["plans"], identity.hash, plan)
+            self._active(state, identity)
+
+    def _physical(self, state, identity, result_path):
+        self._active(state, identity)
+        plan = state["plans"][identity.hash]
+        b = self._check_identity(state, identity)
+        paths = self._paths(b, identity, plan["paths"])
+        if (
+            str(result_path) != paths["worker_result_path"]
+            or plan["identity"] != identity.to_dict()
+        ):
+            raise ValueError("worker result origin differs from plan")
+        spec_bytes = _artifact(paths["worker_spec_path"])
+        result_bytes = _artifact(result_path)
+        log_bytes = _artifact(paths["worker_log_path"])
+        spec, result = _json(spec_bytes), _json(result_bytes)
+        contract = data_contract_from_spec(spec, physical_worker=True)
+        if (
+            contract.protocol_hash != self.protocol.hash
+            or contract.protocol_path != self.protocol.origin_path
+        ):
+            raise ValueError("worker protocol origin differs from workspace")
+        common = dict(
+            evaluation_identity=identity.to_dict(),
+            attempt=identity.attempt,
+            side=identity.side,
+            source_dataset=b.descriptor.task_id,
+            proposal_id=identity.proposal_id,
+            attempt_id=paths["attempt_id"],
+            worker_invocation_id=paths["worker_invocation_id"],
+            registry_identity=registry_for_case(
+                self.protocol, b, identity.seed
+            ).identity,
+        )
+
+        def require(raw, expected):
+            if (
+                not isinstance(raw, dict)
+                or not set(expected) <= raw.keys()
+                or canonical_digest({k: raw[k] for k in expected})
+                != canonical_digest(expected)
+            ):
+                raise ValueError(
+                    "physical worker origin conflicts with planned identity"
+                )
+
+        require(
+            spec,
+            common
+            | {
+                "worker_log_path": paths["worker_log_path"],
+                "stack_trace_path": paths["stack_trace_path"],
+            },
+        )
+        require(
+            result, common | {"seed": identity.seed, "task_id": b.descriptor.task_id}
+        )
+        status = result.get("status")
+        flags = result.get("metric_observations")
+        if status not in {"ok", "crash", "timeout"} or not isinstance(flags, dict):
+            raise ValueError("invalid native worker status")
+        duration = result.get("duration_s")
+        if (
+            type(duration) not in (int, float)
+            or not math.isfinite(duration)
+            or duration < 0
+        ):
+            raise ValueError("missing or invalid native worker duration")
+        if "score" not in result or (
+            status != "ok"
+            and (result["score"] is not None or flags.get("metric_valid") is not False)
+        ):
+            raise ValueError("invalid failed native measurement")
+        receipt = Receipt(
+            identity=identity,
+            result_path=result_path,
+            result_sha256=_digest_bytes(result_bytes),
+            worker_log_path=paths["worker_log_path"],
+            worker_log_sha256=_digest_bytes(log_bytes),
+            metric=result["score"],
+            metric_valid=flags.get("metric_valid"),
+            problem=b.descriptor.problem,
+            metric_name=b.descriptor.metric,
+            search_ran=flags.get("search_ran"),
+            was_tuned=flags.get("was_tuned"),
+            worker_seconds=math.ceil(duration),
+            queue_seconds=plan["queue_seconds"],
+            status=status,
+        )
+        return receipt, {
+            "receipt": receipt.to_dict(),
+            "spec_path": paths["worker_spec_path"],
+            "spec_sha256": _digest_bytes(spec_bytes),
+        }
+
+    def record_side(self, identity, result_path):
+        with self._change() as state:
+            if identity.hash not in state["plans"]:
+                raise ValueError("unplanned worker result origin")
+            if identity.hash not in state["witnesses"] or identity.role == "final":
+                self._mutable_side(state, identity)
+            receipt, witness = self._physical(state, identity, result_path)
+            _immutable(state["witnesses"], identity.hash, witness)
+            return receipt
+
+    def _checked_artifact(self, state, identity):
+        witness = state["witnesses"].get(identity.hash)
+        if witness is None:
+            raise ValueError("no recorded physical evidence for identity")
+        receipt, current = self._physical(
+            state, identity, witness["receipt"]["result_path"]
+        )
+        if current != witness:
+            raise ValueError("previously recorded physical evidence changed")
+        return receipt, current
+
+    def checked_artifacts(self, identity):
+        """Reopen the human-only spec/result/log proof for one recorded side."""
+        state = self._db.read()
+        if identity.role == "final" and self._exposed(state) is None:
+            raise ValueError("FINAL evidence has no matching shared exposure")
+        return self._checked_artifact(state, identity)[1]
+
+    def _checked(self, state, role, revision_id):
+        if role == "final" and any(
+            v["receipt"]["identity"]["role"] == "final"
+            for v in state["witnesses"].values()
+        ):
+            if self._exposed(state) is None:
+                raise ValueError("recorded FINAL has no matching shared exposure")
+        receipts = []
+        for key in state["witnesses"]:
+            origin = state["plans"][key]["identity"]
+            if (origin["role"], origin["revision_id"]) != (role, revision_id):
+                continue
+            receipt, _ = self._checked_artifact(state, ExperimentIdentity(**origin))
+            receipts.append(receipt)
+        return tuple(
+            sorted(
+                receipts,
+                key=lambda r: (r.identity.dataset_id, r.identity.seed, r.identity.side),
+            )
+        )
+
+    @staticmethod
+    def _pairs(receipts):
+        groups = {}
+        for receipt in receipts:
+            i = receipt.identity
+            sides = groups.setdefault((i.dataset_id, i.seed), {})
+            if i.side in sides:
+                raise ValueError("duplicate checked measurement")
+            sides[i.side] = receipt
+        return tuple(
+            PairedObservation(sides["stock"], sides["patch"])
+            for sides in groups.values()
+            if len(sides) == 2
+        )
+
+    def load_pairs(self, role, revision_id):
+        return self._pairs(self._checked(self._db.read(), role, revision_id))
+
+    def record_train_profile(self, profile: TrainProfile):
+        if not isinstance(profile, TrainProfile):
+            raise ValueError("untyped training profile")
+        b = next(
+            (
+                b
+                for b in self.protocol.datasets
+                if b.dataset_id == profile.dataset_id and b.role == "dev"
+            ),
+            None,
+        )
+        if b is None:
+            raise ValueError("training profile binding is not DEV")
+        self._check_prior_exposures(b)
+        contract = prepare_data_contract(self.protocol, b, validate_fold=False)
+        if profile != train_profile(b, load_research_fold(contract)[1]):
+            raise ValueError("training profile differs from DEV train partition")
+        with self._change() as state:
+            if state["seal"] or state["proposal"]:
+                raise ValueError("training profile must precede proposal")
+            _immutable(
+                state["profiles"],
+                profile.dataset_id,
+                dict(contract_hash=contract.hash, profile=profile.to_dict()),
+            )
+
+    def _profiles(self, state):
+        profiles = []
+        for key, raw in sorted(state["profiles"].items()):
+            binding = next(
+                (
+                    b
+                    for b in self.protocol.datasets
+                    if b.dataset_id == key and b.role == "dev"
+                ),
+                None,
+            )
+            if (
+                binding is None
+                or prepare_data_contract(
+                    self.protocol, binding, validate_fold=False
+                ).hash
+                != raw["contract_hash"]
+            ):
+                raise ValueError("invalid DEV profile origin")
+            profile = TrainProfile(**raw["profile"])
+            if profile.dataset_id != key:
+                raise ValueError("mismatched DEV profile origin")
+            profiles.append(profile)
+        return tuple(profiles)
+
+    def _export(self, state, revision_id):
+        if revision_id is not None:
+            self._registered(state, revision_id)
+        profiles = self._profiles(state)
+        return DevEvidence(
+            self.protocol.study_id,
+            state["proposal"].get("proposal", {}).get("proposal_id"),
+            self.protocol.hash,
+            profiles,
+            self._checked(state, "dev", "r0"),
+            revision_id,
+            self._pairs(self._checked(state, "dev", revision_id))
+            if revision_id
+            else (),
+            self._memory_digest(state),
+        )
+
+    def dev_journal(self):
+        state = self._db.read()
+        self._memory_digest(state)
+        return tuple(state["journal"][k] for k in sorted(state["journal"]))
+
+    def record_dev_outcome(self, revision_id, *, diagnosis: DevDiagnosis | None = None):
+        with self._change() as state:
+            rev = self._registered(state, revision_id)
+            sides = self._checked(state, "dev", revision_id)
+            expected = (
+                sum(b.role == "dev" for b in self.protocol.datasets)
+                * len(self.protocol.seeds)
+                * 2
+            )
+            saved = state["journal"].get(revision_id)
+            prior_ids = (
+                saved["prior_revision_ids"] if saved else sorted(state["journal"])
+            )
+            if diagnosis is not None:
+                if not isinstance(diagnosis, DevDiagnosis) or (
+                    diagnosis.study_id,
+                    diagnosis.proposal_id,
+                    diagnosis.protocol_hash,
+                    diagnosis.revision_id,
+                ) != (rev.study_id, rev.proposal_id, rev.protocol_hash, revision_id):
+                    raise ValueError("diagnosis origin mismatch")
+                # The model saw the evidence immediately BEFORE this journal admission.
+                prior = dict(state, journal={k: state["journal"][k] for k in prior_ids})
+                if diagnosis.evidence_digest != self._export(prior, revision_id).hash:
+                    raise ValueError("diagnosis evidence digest mismatch")
+            rows = [
+                {
+                    "dataset_id": r.identity.dataset_id,
+                    "group_id": r.identity.group_id,
+                    "seed": r.identity.seed,
+                    "side": r.identity.side,
+                    "attempt": r.identity.attempt,
+                    "metric": r.metric,
+                    "metric_valid": r.metric_valid,
+                    "status": r.status,
+                    "problem": r.problem,
+                    "metric_name": r.metric_name,
+                    "search_ran": r.search_ran,
+                    "was_tuned": r.was_tuned,
+                    "worker_seconds": r.worker_seconds,
+                    "queue_seconds": r.queue_seconds,
+                }
+                for r in sides
+            ]
+            row = dict(
+                revision_id=revision_id,
+                patch_hash=rev.patch_hash,
+                prior_revision_ids=prior_ids,
+                coverage="complete" if len(sides) == expected else "incomplete",
+                expected_sides=expected,
+                sides=rows,
+                diagnosis=diagnosis.to_dict() if diagnosis else None,
+            )
+            if state["seal"] and revision_id not in state["journal"]:
+                raise ValueError("DEV journal sealed")
+            _immutable(state["journal"], revision_id, row)
+            return row
+
+    @classmethod
+    def open_readonly(cls, workspace, protocol, *, control_root):
+        store = cls.__new__(cls)
+        store._configure(workspace, protocol, control_root, readonly=True)
+        store._db.read()
+        return store
+
+    def checked_receipts(self, role, protocol_hash, revision_id=None):
+        if protocol_hash != self.protocol.hash or role not in {
+            "calibration",
+            "dev",
+            "selection",
+            "final",
+        }:
+            raise ValueError("invalid receipt query origin")
+        state = self._db.read()
+        if revision_id is not None:
+            return self._checked(state, role, revision_id)
+        return tuple(
+            r
+            for revision in ("r0", "r1", "r2")
+            for r in self._checked(state, role, revision)
+        )
+
+    def checked_proposal_id(self):
+        proposal = self.load_proposal()
+        return proposal.proposal_id if proposal else None
+
+    def checked_train_profile(self):
+        return self._profiles(self._db.read())
+
+    def checked_dev_baseline_results(self):
+        return self.checked_receipts("dev", self.protocol.hash, "r0")
+
+    def _memory_digest(self, state):
+        for revision_id in state["journal"]:
+            self._checked(state, "dev", revision_id)
+        return canonical_digest(state["journal"])
+
+    def dev_memory_digest(self):
+        return self._memory_digest(self._db.read())
+
+    def _diagnosed_evidence(self, state, revision_id):
+        row = state["journal"].get(revision_id)
+        if not row or row["diagnosis"] is None:
+            raise ValueError("no admitted diagnosis for revision")
+        prior = dict(
+            state, journal={k: state["journal"][k] for k in row["prior_revision_ids"]}
+        )
+        evidence = self._export(prior, revision_id)
+        diagnosis = DevDiagnosis(**row["diagnosis"])
+        if evidence.hash != diagnosis.evidence_digest:
+            raise ValueError("admitted diagnosis evidence has changed")
+        return evidence, diagnosis
+
+    def load_diagnosis(self, revision_id):
+        return self._diagnosed_evidence(self._db.read(), revision_id)[1]
+
+    def load_diagnosed_evidence(self, revision_id):
+        return self._diagnosed_evidence(self._db.read(), revision_id)[0]
+
+    def seal_dev_memory(self):
+        with self._change() as state:
+            if (
+                not state["revisions"]
+                or state["journal"].keys() != state["revisions"].keys()
+            ):
+                raise ValueError(
+                    "seal requires an outcome for every registered revision"
+                )
+            for rev in ("r0", *state["revisions"]):
+                self._checked(state, "dev", rev)
+            digest = canonical_digest(state["journal"])
+            _immutable(state["seal"], "digest", digest)
+            return digest
+
+    def _selection(self, state):
+        if not state["seal"] or state["seal"]["digest"] != self._memory_digest(state):
+            raise ValueError("selection requires sealed DEV journal")
+        rows = {}
+        for key in sorted(state["revisions"]):
+            receipts = self._checked(state, "selection", key)
+            rows[key] = [
+                {
+                    "receipt_hash": r.hash,
+                    "spec_sha256": state["witnesses"][r.identity.hash]["spec_sha256"],
+                }
+                for r in receipts
+            ]
+        return canonical_digest(
+            {"protocol_hash": self.protocol.hash, "revisions": rows}
+        )
+
+    def selection_digest(self):
+        return self._selection(self._db.read())
+
+    def _frozen(self, state):
+        raw = state["frozen"].get("revision")
+        if raw is None:
+            return None
+        revision = self._registered(state, raw["revision_id"])
+        self._check_checkout(revision)
+        if (
+            raw["revision_hash"] != revision.hash
+            or raw["selection_digest"] != self._selection(state)
+            or raw["dev_journal_digest"] != state["seal"]["digest"]
+        ):
+            raise ValueError("frozen revision proof conflict")
+        return FrozenRevision(
+            revision,
+            raw["dev_journal_digest"],
+            raw["selection_digest"],
+            raw["exposure_token"],
+        )
+
+    def freeze(self, revision_id, selection_digest):
+        with self._change() as state:
+            revision = self._registered(state, revision_id)
+            self._check_checkout(revision)
+            if selection_digest != self._selection(state):
+                raise ValueError("selection digest conflicts with checked rows")
+            pairs = self._pairs(self._checked(state, "selection", revision_id))
+            expected = {
+                (b.dataset_id, seed)
+                for b in self.protocol.datasets
+                if b.role == "selection"
+                for seed in self.protocol.seeds
+            }
+            if (
+                not expected
+                or {(p.stock.identity.dataset_id, p.stock.identity.seed) for p in pairs}
+                != expected
+            ):
+                raise ValueError("chosen revision requires a complete selection matrix")
+            prior = state["frozen"].get("revision")
+            payload = dict(
+                revision_id=revision_id,
+                revision_hash=revision.hash,
+                selection_digest=selection_digest,
+                dev_journal_digest=state["seal"]["digest"],
+                exposure_token=prior["exposure_token"] if prior else uuid.uuid4().hex,
+            )
+            _immutable(state["frozen"], "revision", payload)
+            return self._frozen(state)
+
+    def load_frozen(self):
+        return self._frozen(self._db.read())
+
+    @staticmethod
+    def _lineage(binding):
+        descriptor = binding.descriptor
+        keys = [
+            ("dataset", binding.dataset_id),
+            ("group", binding.group_id),
+            ("source", binding.source_id),
+            ("task", descriptor.task_id),
+        ]
+        if descriptor.openml_data:
+            keys.append(("openml_data", descriptor.openml_data))
+        if descriptor.openml_task:
+            keys.append(("openml_task", descriptor.openml_task))
+        if descriptor.ts_dataset:
+            keys.append(("ts_source", [descriptor.source, descriptor.ts_dataset]))
+        return [canonical_digest({"kind": k, "id": v}) for k, v in keys]
+
+    def _check_prior_exposures(self, binding):
+        registry = self._registry()
+        if registry.absent():
+            return
+        wanted = set(self._lineage(binding))
+        for record in registry.read().values():
+            if (
+                binding.role == "final"
+                and record["workspace"] == str(self.workspace)
+                and record["protocol_hash"] == self.protocol.hash
+            ):
+                continue
+            if any(wanted.intersection(b["lineage"]) for b in record["datasets"]):
+                raise ValueError("binding aliases an exposed FINAL lineage")
+
+    def check_lineage(self):
+        """Read-only preflight before profiling/loading data or calling models."""
+        for binding in self.protocol.datasets:
+            self._check_prior_exposures(binding)
+
+    def _exposure_record(self, frozen):
+        bindings = [b for b in self.protocol.datasets if b.role == "final"]
+        if not bindings:
+            raise ValueError("no FINAL lineage to expose")
+        return dict(
+            workspace=str(self.workspace),
+            study_id=self.protocol.study_id,
+            protocol_hash=self.protocol.hash,
+            policy_hash=self.protocol.policy.hash,
+            revision_id=frozen.revision.revision_id,
+            frozen_hash=frozen.hash,
+            exposure_token=frozen.exposure_token,
+            datasets=[
+                {
+                    "dataset_id": b.dataset_id,
+                    "group_id": b.group_id,
+                    "source_id": b.source_id,
+                    "manifest_sha256": b.manifest_sha256,
+                    "split_digest": b.split_digest,
+                    "lineage": self._lineage(b),
+                }
+                for b in bindings
+            ],
+        )
+
+    def _registry(self):
+        return _Journal(
+            self.control_root,
+            "research-final-exposure",
+            canonical_digest({"schema": 1, "control_root": str(self.control_root)}),
+        )
+
+    def _exposed(self, state):
+        frozen = self._frozen(state)
+        if frozen is None:
+            return None
+        registry = self._registry()
+        if registry.absent() and not state["exposure"]:
+            return None
+        records = registry.read()
+        actual = records.get(frozen.exposure_token)
+        if actual is None:
+            if state["exposure"]:
+                raise ValueError("lost shared exposure record")
+            return None
+        if actual != self._exposure_record(frozen):
+            raise ValueError("shared exposure identity conflict")
+        if not state["exposure"]:
+            # The global reservation survived but its local acknowledgment did
+            # not. reserve_final replays that exact record before any FINAL plan.
+            return None
+        if state["exposure"].get("frozen_hash") != frozen.hash:
+            raise ValueError("local exposure acknowledgement conflict")
+        return frozen
+
+    def load_exposed(self):
+        return self._exposed(self._db.read())
+
+    def reserve_final(self, frozen):
+        # Always acquire workspace then dedicated exposure lock. The coordinator
+        # may already own controller.lock for its entire lifetime.
+        with self._change() as state:
+            checked = self._frozen(state)
+            if checked is None or checked != frozen:
+                raise ValueError("FINAL exposure differs from checked frozen revision")
+            for b in self.protocol.datasets:
+                if b.role == "final":
+                    prepare_data_contract(self.protocol, b, validate_fold=False)
+            record = self._exposure_record(checked)
+            wanted = {key for b in record["datasets"] for key in b["lineage"]}
+            registry = self._registry()
+            if state["exposure"]:
+                self._exposed(state)
+            with registry.transaction(initial={}) as records:
+                for token, prior in records.items():
+                    if token == checked.exposure_token:
+                        continue
+                    if any(
+                        wanted.intersection(b["lineage"]) for b in prior["datasets"]
+                    ):
+                        raise ValueError(
+                            "FINAL lineage exposed by another frozen study"
+                        )
+                _immutable(records, checked.exposure_token, record)
+            # A crash here leaves the shared entry authoritative and replayable.
+            _immutable(state["exposure"], "frozen_hash", checked.hash)
+            return checked
+
+
+def export_dev_evidence(store, protocol, *, revision_id=None):
+    if store.protocol.hash != protocol.hash:
+        raise ValueError("DEV export protocol mismatch")
+    return store._export(store._db.read(), revision_id)
