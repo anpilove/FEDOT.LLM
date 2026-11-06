@@ -600,6 +600,13 @@ def assert_cache_policy(model, flags: dict, attributes: tuple[str, ...], *, phas
 
 
 def load_worker_fold(spec: dict):
+    if "research_data_contract" in spec:
+        from fedotllm.agents.evolve.research.data import (
+            data_contract_from_spec, load_research_fold, verify_worker_checkout,
+        )
+
+        verify_worker_checkout(spec)
+        return load_research_fold(data_contract_from_spec(spec))
     from fedotllm.agents.evolve.evaluation.openml_fold import load_registered_fold
     from fedotllm.agents.evolve.evaluation.quality_registry import get_dataset, job_spec
     from fedotllm.agents.evolve.evaluation.smoke_data import (

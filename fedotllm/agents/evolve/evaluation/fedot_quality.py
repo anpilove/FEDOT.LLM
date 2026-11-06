@@ -665,11 +665,13 @@ def run_quality_side(
     artifact_root: Path | str | None = None,
     stock_cache_root: Path | str | None = None,
     worker_paths: dict[str, str] | None = None,
+    use_stock_cache: bool = True,
     _stock_lock_held: bool = False,
     _side_deadline: float | None = None,
     _side_started: float | None = None,
     on_worker_spawned: Callable[[int], None] | None = None,
     on_waiting: Callable[[str, float], None] | None = None,
+    research_data_contract=None,
 ) -> ScoreResult:
     _check_cancellation(cancellation_event)
     registry = registry or load_quality_registry()
@@ -679,7 +681,36 @@ def run_quality_side(
     side_deadline = side_started + side_timeout if _side_deadline is None else _side_deadline
     if isinstance(dataset, str):
         dataset = get_dataset(dataset, registry)
+    checked_contract = None
+    if research_data_contract is not None:
+        from fedotllm.agents.evolve.research.data import data_contract_from_spec
+        from fedotllm.agents.evolve.research.protocol import load_protocol
+        from fedotllm.agents.evolve.research.runner import registry_for_case
+
+        if use_stock_cache:
+            raise ValueError("research v1 forbids stock cache reuse")
+        raw_contract = (
+            research_data_contract.to_dict()
+            if hasattr(research_data_contract, "to_dict")
+            else research_data_contract
+        )
+        checked_contract = data_contract_from_spec({
+            "research_data_contract": raw_contract,
+            "evaluation_identity": evaluation_identity,
+        })
+        protocol = load_protocol(checked_contract.protocol_path)
+        binding = next(
+            b for b in protocol.datasets if b.dataset_id == checked_contract.binding_id
+        )
+        if (
+            dataset != checked_contract.descriptor
+            or registry != registry_for_case(protocol, binding, evaluation_identity["seed"])
+            or n_jobs != 4
+        ):
+            raise ValueError("research worker registry or dataset differs from approved case")
     spec = job_spec(dataset, n_jobs=n_jobs, registry=registry)
+    if checked_contract is not None:
+        spec["research_data_contract"] = checked_contract.to_dict()
     spec["side"] = side
     if evaluation_identity is not None:
         spec["evaluation_identity"] = dict(evaluation_identity)
@@ -689,7 +720,8 @@ def run_quality_side(
     python = python_executable or fedot_python(checkout)
     worker_runtime = interpreter_identity(checkout, executable=python)
     cache_path = (
-        _stock_cache_path(dataset, registry, spec["n_jobs"], stock_cache_root=stock_cache_root) if side == "stock" else None
+        _stock_cache_path(dataset, registry, spec["n_jobs"], stock_cache_root=stock_cache_root)
+        if side == "stock" and use_stock_cache else None
     )
     if side == "stock" and cache_path is not None and not _stock_lock_held:
         identity_key = hashlib.sha256(json.dumps(
@@ -722,6 +754,7 @@ def run_quality_side(
                     proposal_id=proposal_id,
                     attempt=attempt,
                     evaluation_identity=evaluation_identity,
+                    research_data_contract=research_data_contract,
                     artifact_root=artifact_root, stock_cache_root=stock_cache_root,
                     worker_paths=worker_paths,
                     _stock_lock_held=True,
@@ -747,7 +780,7 @@ def run_quality_side(
                 side_timeout=side_timeout,
                 error=exc,
             )
-    if side == "stock":
+    if side == "stock" and use_stock_cache:
         cached = _load_stock_cache(
             dataset,
             registry,
@@ -1115,7 +1148,7 @@ def run_quality_side(
     result.metric_observations.update(
         _stage_status_observations(out_path.with_suffix(".stages.json"))
     )
-    if side == "stock":
+    if side == "stock" and use_stock_cache:
         _store_stock_cache(
             result,
             dataset,

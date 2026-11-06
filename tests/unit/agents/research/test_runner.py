@@ -1,0 +1,591 @@
+"""The runner must send a real case registry to every physical side."""
+
+from fedotllm.agents.evolve.research.protocol import load_protocol
+
+
+def test_registry_locks_native_seed_and_profile(protocol_file, monkeypatch):
+    from dataclasses import asdict
+    from fedotllm.agents.evolve.research.runner import registry_for_case
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.evaluation.quality_registry import (
+        load_quality_registry,
+        job_spec,
+    )
+    from tests.unit.agents.research.data_utils import digest
+    from dataclasses import replace
+
+    baseline = load_quality_registry()
+    protocol = replace(
+        load_protocol(protocol_file), baseline_registry_hash=digest(asdict(baseline))
+    )
+    monkeypatch.setattr(runner, "load_quality_registry", lambda: baseline)
+    binding = protocol.datasets[10]
+    for seed in (11, 23, 42):
+        registry = registry_for_case(protocol, binding, seed)
+        spec = job_spec(binding.descriptor, registry=registry)
+        assert spec["seed"] == seed
+        assert spec["n_jobs"] == 4
+        assert spec["fedot_search_budget_seconds"] == 4500
+        assert spec["timeout_seconds"] == 5400
+        assert registry.watchdog_seconds == 10800
+        assert registry.datasets == (binding.descriptor,)
+
+
+# The external boundary writes a complete scripted artifact; it never claims native acceptance.
+import pytest  # noqa: E402
+
+
+@pytest.fixture
+def prepared_fold():
+    from tests.unit.agents.research.data_utils import prepared_fold
+
+    return prepared_fold()
+
+
+@pytest.fixture
+def protocol_binding(protocol_payload, tmp_path, monkeypatch, prepared_fold):
+    from tests.unit.agents.research.data_utils import bind_protocol
+
+    return bind_protocol(protocol_payload, tmp_path, monkeypatch, prepared_fold)
+
+
+class RecordingStore:
+    """Test-only plan/receipt recorder; Task4 owns artifact authentication."""
+
+    def __init__(self, workspace):
+        self.workspace = workspace
+        self.plans = {}
+        self.receipts = []
+        self.profiles = []
+
+    def plan_side(self, identity, *, worker_paths, ticket, queue_seconds):
+        self.plans[identity.hash] = (worker_paths, ticket, queue_seconds)
+
+    def record_side(self, identity, result_path):
+        import hashlib
+        from pathlib import Path
+        from fedotllm.agents.evolve.research.protocol import Receipt
+
+        paths, _, queue = self.plans[identity.hash]
+        result, log = Path(result_path), Path(paths["worker_log_path"])
+        receipt = Receipt(
+            identity,
+            result,
+            hashlib.sha256(result.read_bytes()).hexdigest(),
+            log,
+            hashlib.sha256(log.read_bytes()).hexdigest(),
+            0.8,
+            True,
+            True,
+            1,
+            queue,
+        )
+        self.receipts.append(receipt)
+        return receipt
+
+    def record_train_profile(self, profile):
+        self.profiles.append(profile)
+
+
+def runner_case(protocol_binding, tmp_path):
+    import json
+    from dataclasses import asdict
+    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+    from fedotllm.agents.evolve.evaluation.quality_registry import load_quality_registry
+    from tests.unit.agents.research.data_utils import digest
+
+    protocol, _ = protocol_binding
+    source = tmp_path / "source"
+    (source / "fedot").mkdir(parents=True)
+    (source / "fedot" / "module.py").write_text("value = 0\n")
+    (source / "fedot" / "api").mkdir()
+    (source / "fedot" / "api" / "main.py").write_text("# controlled API source\n")
+    payload = protocol.to_dict() | {
+        "source_hash": source_fingerprint(source),
+        "baseline_registry_hash": digest(asdict(load_quality_registry())),
+    }
+    path = tmp_path / "runner-protocol.json"
+    path.write_text(json.dumps(payload))
+    return load_protocol(path), source
+
+
+def scripted_runner(executed, scheduler):
+    def side_runner(
+        dataset,
+        *,
+        checkout,
+        side,
+        registry,
+        n_jobs,
+        use_stock_cache,
+        research_data_contract,
+        evaluation_identity,
+        artifact_root,
+        worker_paths,
+        proposal_id,
+        attempt,
+    ):
+        import json
+        from pathlib import Path
+        from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
+        from fedotllm.agents.evolve.evaluation._fedot_quality_worker import (
+            load_worker_fold,
+        )
+
+        assert scheduler.active_pair_slots >= 1
+        assert use_stock_cache is False
+        assert n_jobs == 4
+        spec = job_spec(dataset, registry=registry, n_jobs=n_jobs) | {
+            "research_data_contract": research_data_contract.to_dict(),
+            "evaluation_identity": evaluation_identity,
+            "side": side,
+            "registry_identity": registry.identity,
+            "worker_invocation_id": worker_paths["worker_invocation_id"],
+        }
+        import sys
+
+        sys.modules["fedot.api.main"].__file__ = str(
+            checkout / "fedot" / "api" / "main.py"
+        )
+        _, fold = load_worker_fold(spec)
+        Path(worker_paths["worker_spec_path"]).parent.mkdir(parents=True)
+        Path(worker_paths["worker_spec_path"]).write_text(json.dumps(spec))
+        Path(worker_paths["worker_result_path"]).write_text(
+            json.dumps({"score": 0.8, "n_train": fold["n_train"]})
+        )
+        Path(worker_paths["worker_log_path"]).write_text("scripted external boundary\n")
+        executed.append((evaluation_identity, worker_paths, spec, checkout))
+
+    return side_runner
+
+
+def test_aa_two_physical_sides_order_and_paths(protocol_binding, tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.budget import BudgetLedger
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    revision = runner.stock_control_revision(protocol, source)
+    assert revision.candidate is None
+    assert revision.source_checkout == revision.checkout == source
+    scheduler = SharedPairScheduler(1)
+    store = RecordingStore(tmp_path / "store")
+    ledger = BudgetLedger(tmp_path / "control", protocol)
+    executed = []
+    monkeypatch.setattr(
+        runner, "run_quality_side", scripted_runner(executed, scheduler)
+    )
+    try:
+        pairs = runner.evaluate_pairs(
+            protocol=protocol,
+            revision=revision,
+            role="calibration",
+            scheduler=scheduler,
+            ledger=ledger,
+            store=store,
+        )
+    finally:
+        scheduler.shutdown()
+    assert len(pairs) == 30
+    assert len(executed) == 60
+    assert len({x[1]["worker_invocation_id"] for x in executed}) == 60
+    assert len({x[1]["worker_result_path"] for x in executed}) == 60
+    assert all(
+        p.stock.identity.checkout_hash
+        == p.patch.identity.checkout_hash
+        == protocol.source_hash
+        for p in pairs
+    )
+    order = [
+        tuple(x[0]["side"] for x in executed[i : i + 2])
+        for i in range(0, len(executed), 2)
+    ]
+    assert set(order) == {("stock", "patch"), ("patch", "stock")}
+    assert abs(order.count(("stock", "patch")) - order.count(("patch", "stock"))) <= 1
+    for _, _, spec, _ in executed:
+        assert spec["seed"] in (11, 23, 42)
+        assert (
+            spec["n_jobs"],
+            spec["fedot_search_budget_seconds"],
+            spec["timeout_seconds"],
+        ) == (4, 4500, 5400)
+    assert ledger.snapshot()["spent"]["sides"] == 60
+
+
+def test_profiling_only_dev_stock_before_any_proposal(
+    protocol_binding, tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.budget import BudgetLedger
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    scheduler = SharedPairScheduler(2)
+    store = RecordingStore(tmp_path / "store")
+    ledger = BudgetLedger(tmp_path / "control", protocol)
+    executed = []
+    monkeypatch.setattr(
+        runner, "run_quality_side", scripted_runner(executed, scheduler)
+    )
+    try:
+        assert (
+            runner.profile_development(
+                protocol=protocol,
+                source=source,
+                scheduler=scheduler,
+                ledger=ledger,
+                store=store,
+            )
+            is None
+        )
+    finally:
+        scheduler.shutdown()
+    assert len(executed) == 6
+    assert len(store.profiles) == 2
+    assert all(p.n_train == 80 for p in store.profiles)
+    assert {x[0]["seed"] for x in executed} == {11, 23, 42}
+    assert all(
+        x[0]["role"] == "dev"
+        and x[0]["side"] == "stock"
+        and x[0]["stage"] == "profile_development"
+        and x[0]["revision_id"] == "r0"
+        and x[0]["proposal_id"] is None
+        for x in executed
+    )
+
+
+def test_worker_rejects_seed_tamper(protocol_binding):
+    import pytest
+    from fedotllm.agents.evolve.research.data import (
+        prepare_data_contract,
+        data_contract_from_spec,
+    )
+
+    # Independent worker must compare actual spec to protocol, not trust seed in identity.
+    protocol, binding = protocol_binding
+    contract = prepare_data_contract(protocol, binding)
+    identity = {
+        "study_id": protocol.study_id,
+        "protocol_hash": protocol.hash,
+        "role": binding.role,
+        "dataset_id": binding.dataset_id,
+        "group_id": binding.group_id,
+        "split_digest": binding.split_digest,
+        "source_hash": protocol.source_hash,
+        "environment_hash": protocol.environment_hash,
+        "profile_hash": protocol.profile.hash,
+        "seed": 11,
+    }
+    with pytest.raises(ValueError, match="worker profile"):
+        data_contract_from_spec(
+            {
+                "research_data_contract": contract.to_dict(),
+                "evaluation_identity": identity,
+                "source_dataset": binding.descriptor.task_id,
+                "seed": 999,
+            }
+        )
+
+
+def test_native_worker_fits_only_bound_train_and_scores_bound_evaluation(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import json
+    import logging
+    import sys
+    from dataclasses import asdict, replace
+    from types import ModuleType, SimpleNamespace
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.data import prepare_data_contract
+    from fedotllm.agents.evolve.evaluation import _fedot_quality_worker as worker
+    from fedotllm.agents.evolve.evaluation.quality_registry import (
+        load_quality_registry,
+        job_spec,
+    )
+    from tests.unit.agents.research.data_utils import digest
+
+    protocol, binding = protocol_binding
+    baseline = replace(
+        load_quality_registry(),
+        fedot_cache_policy="isolated-worker-v1",
+        candidate_dispatcher="golem-joblib-v1",
+        tuning_evaluation_policy="legacy",
+    )
+    payload = protocol.to_dict() | {"baseline_registry_hash": digest(asdict(baseline))}
+    path = tmp_path / "worker-protocol.json"
+    path.write_text(json.dumps(payload))
+    protocol = load_protocol(path)
+    binding = next(b for b in protocol.datasets if b.dataset_id == binding.dataset_id)
+    monkeypatch.setattr(runner, "load_quality_registry", lambda: baseline)
+    contract = prepare_data_contract(protocol, binding)
+    observed = []
+
+    class FedotBoundary:
+        def __init__(self, **kwargs):
+            observed.append({"kwargs": kwargs})
+            self.api_composer = SimpleNamespace(was_optimised=True, was_tuned=True)
+            self.history = SimpleNamespace(generations=[1, 2])
+
+        def fit(self, *, features, target):
+            observed[-1]["fit_ids"] = features["a"].tolist()
+            observed[-1]["target"] = target.tolist()
+
+        def predict_proba(self, features):
+            observed[-1]["evaluation_ids"] = features["a"].tolist()
+            self.prediction = features["a"].to_numpy() % 2
+
+    module = ModuleType("fedot.api.main")
+    module.Fedot = FedotBoundary
+    module.__file__ = sys.modules["fedot.api.main"].__file__
+    monkeypatch.setitem(sys.modules, "fedot.api.main", module)
+    monkeypatch.setattr(worker, "configure_worker_runtime", lambda out: {})
+    logger = logging.getLogger()
+    before_handlers, before_level = list(logger.handlers), logger.level
+    try:
+        for seed in (11, 23, 42):
+            spec = job_spec(
+                binding.descriptor,
+                registry=runner.registry_for_case(protocol, binding, seed),
+            )
+            spec.update(
+                research_data_contract=contract.to_dict(),
+                evaluation_identity={
+                    "study_id": protocol.study_id,
+                    "protocol_hash": protocol.hash,
+                    "role": "dev",
+                    "dataset_id": binding.dataset_id,
+                    "group_id": binding.group_id,
+                    "split_digest": binding.split_digest,
+                    "source_hash": protocol.source_hash,
+                    "environment_hash": protocol.environment_hash,
+                    "profile_hash": protocol.profile.hash,
+                    "checkout_hash": protocol.source_hash,
+                    "seed": seed,
+                },
+            )
+            spec_path, result_path = (
+                tmp_path / f"native-{seed}.json",
+                tmp_path / f"result-{seed}.json",
+            )
+            spec_path.write_text(json.dumps(spec))
+            rc = worker.main(["--spec-json", str(spec_path), "--out", str(result_path)])
+            result = json.loads(result_path.read_text())
+            assert rc == 0, result.get("detail")
+            assert result["score"] == 1.0
+            assert result["n_train"] == 80
+    finally:
+        logger.handlers[:] = before_handlers
+        logger.setLevel(before_level)
+    assert [o["kwargs"]["seed"] for o in observed] == [11, 23, 42]
+    for o in observed:
+        assert (
+            o["kwargs"]["n_jobs"],
+            o["kwargs"]["timeout"],
+            o["kwargs"]["preset"],
+            o["kwargs"]["with_tuning"],
+        ) == (4, 75.0, "best_quality", True)
+        assert set(o["fit_ids"]).isdisjoint(o["evaluation_ids"])
+        assert set(o["fit_ids"] + o["evaluation_ids"]) == set(range(100))
+        assert all(row < 100 for row in o["evaluation_ids"])
+
+
+def test_patch_pairs_execute_checkout_and_reject_r0_outside_calibration(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import pytest
+    from dataclasses import replace
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.protocol import FrozenCandidate
+    from fedotllm.agents.evolve.types import PatchEdit
+    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+    from fedotllm.agents.evolve.research.budget import BudgetLedger
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    revision = runner.stock_control_revision(protocol, source)
+    checkout = tmp_path / "patch"
+    (checkout / "fedot").mkdir(parents=True)
+    (checkout / "fedot" / "module.py").write_text("value = 1\n")
+    (checkout / "fedot" / "api").mkdir()
+    (checkout / "fedot" / "api" / "main.py").write_text("# controlled API source\n")
+    patched = replace(
+        revision,
+        proposal_id="p1",
+        revision_id="r1",
+        kind="patch",
+        checkout=checkout,
+        checkout_hash=source_fingerprint(checkout),
+        patch_hash="d" * 64,
+        candidate=FrozenCandidate(
+            "candidate", edits=(PatchEdit("fedot/module.py", "value = 0", "value = 1"),)
+        ),
+    )
+    scheduler = SharedPairScheduler(1)
+    store, ledger = (
+        RecordingStore(tmp_path / "store"),
+        BudgetLedger(tmp_path / "control", protocol),
+    )
+    executed = []
+    monkeypatch.setattr(
+        runner, "run_quality_side", scripted_runner(executed, scheduler)
+    )
+    try:
+        with pytest.raises(ValueError, match="calibration"):
+            runner.evaluate_pairs(
+                protocol=protocol,
+                revision=revision,
+                role="dev",
+                scheduler=scheduler,
+                ledger=ledger,
+                store=store,
+            )
+        pairs = runner.evaluate_pairs(
+            protocol=protocol,
+            revision=patched,
+            role="dev",
+            scheduler=scheduler,
+            ledger=ledger,
+            store=store,
+        )
+    finally:
+        scheduler.shutdown()
+    assert len(pairs) == 6
+    assert all(
+        path == (source if identity["side"] == "stock" else checkout)
+        for identity, _, _, path in executed
+    )
+    assert all(
+        p.stock.identity.checkout_hash == protocol.source_hash
+        and p.patch.identity.checkout_hash == patched.checkout_hash
+        for p in pairs
+    )
+
+
+def test_real_quality_side_validates_contract_before_creating_spec(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import pytest
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.data import prepare_data_contract
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    binding = next(b for b in protocol.datasets if b.role == "dev")
+    revision = runner.stock_control_revision(protocol, source)
+    identity = runner._identity(
+        protocol, revision, binding, 11, "stock", "profile_development"
+    )
+    contract = prepare_data_contract(protocol, binding)
+    monkeypatch.setattr(
+        fedot_quality,
+        "job_spec",
+        lambda *a, **kw: pytest.fail("must reject before spec"),
+    )
+    kwargs = dict(
+        checkout=source,
+        side="stock",
+        registry=runner.registry_for_case(protocol, binding, 11),
+        n_jobs=4,
+        research_data_contract=contract,
+        evaluation_identity=identity.to_dict(),
+    )
+    with pytest.raises(ValueError, match="cache reuse"):
+        fedot_quality.run_quality_side(
+            binding.descriptor, **kwargs, use_stock_cache=True
+        )
+    with pytest.raises(ValueError, match="contract"):
+        fedot_quality.run_quality_side(
+            binding.descriptor,
+            **(
+                kwargs
+                | {
+                    "research_data_contract": contract.to_dict()
+                    | {"protocol_hash": "f" * 64}
+                }
+            ),
+            use_stock_cache=False,
+        )
+
+
+def test_real_quality_side_copies_contract_and_seed_into_physical_spec(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import json
+    import sys
+    from pathlib import Path
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.data import prepare_data_contract
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.execution.process import WorkerOutcome
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    binding = next(b for b in protocol.datasets if b.role == "dev")
+    revision = runner.stock_control_revision(protocol, source)
+    contract = prepare_data_contract(protocol, binding)
+    monkeypatch.setattr(
+        fedot_quality, "interpreter_identity", lambda *a, **kw: "fixture-python"
+    )
+    seen = []
+
+    def external_worker(
+        cmd, *, cwd, env, timeout, watchdog_timeout, log_path, **kwargs
+    ):
+        spec = json.loads(Path(cmd[cmd.index("--spec-json") + 1]).read_text())
+        seen.append(spec)
+        assert 0 < timeout <= 5400
+        assert watchdog_timeout == 10800
+        output = {
+            key: spec[key]
+            for key in (
+                "side",
+                "attempt",
+                "attempt_id",
+                "registry_identity",
+                "evaluation_identity",
+                "worker_invocation_id",
+            )
+        }
+        output.update(
+            task_id=binding.descriptor.task_id,
+            seed=spec["seed"],
+            status="ok",
+            score=0.8,
+            metric_observations={
+                "metric_valid": True,
+                "search_ran": True,
+                "was_tuned": True,
+            },
+        )
+        Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(output))
+        Path(log_path).write_text("scripted worker\n")
+        return WorkerOutcome(0, "", "")
+
+    monkeypatch.setattr(fedot_quality, "run_worker", external_worker)
+    for seed in (11, 23, 42):
+        identity = runner._identity(
+            protocol, revision, binding, seed, "stock", "profile_development"
+        )
+        result = fedot_quality.run_quality_side(
+            binding.descriptor,
+            checkout=source,
+            side="stock",
+            n_jobs=4,
+            registry=runner.registry_for_case(protocol, binding, seed),
+            python_executable=sys.executable,
+            use_stock_cache=False,
+            research_data_contract=contract,
+            evaluation_identity=identity.to_dict(),
+            artifact_root=tmp_path / "attempts",
+            stock_cache_root=tmp_path / "stock-cache",
+        )
+        assert result.status == "ok", result.detail
+        assert result.score == 0.8
+    assert [s["seed"] for s in seen] == [11, 23, 42]
+    assert all(
+        s["research_data_contract"] == contract.to_dict()
+        and s["n_jobs"] == 4
+        and s["with_tuning"] is True
+        and s["require_search_ran"] is True
+        for s in seen
+    )
+    assert len({s["worker_invocation_id"] for s in seen}) == 3
