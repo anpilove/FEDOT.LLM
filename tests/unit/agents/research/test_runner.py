@@ -79,6 +79,9 @@ class RecordingStore:
             True,
             1,
             queue,
+            metric_valid=True,
+            problem="classification",
+            metric_name="roc_auc",
         )
         self.receipts.append(receipt)
         return receipt

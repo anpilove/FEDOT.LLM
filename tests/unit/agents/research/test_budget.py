@@ -172,7 +172,10 @@ def test_unknown_cost_remains_reserved_until_matching_receipt(
         False,
         12,
         0,
-        "failed",
+        status="failed",
+        metric_valid=False,
+        problem="classification",
+        metric_name="roc_auc",
     )
     ledger.reconcile(ticket, receipt)
     ledger.reconcile(ticket, receipt)
@@ -405,6 +408,9 @@ def test_conflicting_reconciliation_is_rejected(ledger, identity, tmp_path):
         True,
         12,
         0,
+        metric_valid=True,
+        problem="classification",
+        metric_name="roc_auc",
     )
     ledger.reconcile(ticket, receipt)
     with pytest.raises(LedgerError):
@@ -601,6 +607,9 @@ def test_worker_receipt_requires_start_without_releasing_pending_charge(
         True,
         12,
         0,
+        metric_valid=True,
+        problem="classification",
+        metric_name="roc_auc",
     )
     before = ledger.snapshot()
     with pytest.raises(TicketStateError):

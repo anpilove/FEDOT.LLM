@@ -851,6 +851,9 @@ class Receipt(_Record):
     was_tuned: bool
     worker_seconds: int
     queue_seconds: float
+    metric_valid: bool
+    problem: str
+    metric_name: str
     status: str = "ok"
 
     def __post_init__(self):
@@ -867,6 +870,9 @@ class Receipt(_Record):
             # Guard metrics can be negative; scientific metric range checks belong to analysis.
             if type(self.metric) not in (int, float) or not math.isfinite(self.metric):
                 raise ValueError("metric must be finite or None")
+        _boolean(self.metric_valid, "metric_valid")
+        _text(self.problem, "problem")
+        _text(self.metric_name, "metric_name")
         _boolean(self.search_ran, "search_ran")
         _boolean(self.was_tuned, "was_tuned")
         _integer(self.worker_seconds, "worker_seconds")
@@ -882,6 +888,11 @@ class PairedObservation(_Record):
     def __post_init__(self):
         if not isinstance(self.stock, Receipt) or not isinstance(self.patch, Receipt):
             raise ValueError("paired observations require receipts")
+        if (self.stock.problem, self.stock.metric_name) != (
+            self.patch.problem,
+            self.patch.metric_name,
+        ):
+            raise ValueError("paired metric units mismatch")
         if self.stock.identity.side != "stock" or self.patch.identity.side != "patch":
             raise ValueError("paired receipt side mismatch")
         for name in (

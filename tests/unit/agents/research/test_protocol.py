@@ -321,6 +321,9 @@ def test_dev_records_only_accept_typed_dev_evidence(protocol_file, identity_fact
         was_tuned=True,
         worker_seconds=5,
         queue_seconds=0,
+        metric_valid=True,
+        problem="classification",
+        metric_name="roc_auc",
     )
     evidence = DevEvidence(
         study_id=protocol.study_id,
@@ -418,6 +421,9 @@ def test_pair_receipts_reject_cross_seed_identity(protocol_file, identity_factor
         True,
         5,
         0,
+        metric_valid=True,
+        problem="classification",
+        metric_name="roc_auc",
     )
     patch = replace(stock, identity=identity_factory(side="patch"), metric=0.8)
     assert PairedObservation(stock, patch).patch.metric == 0.8
@@ -513,6 +519,9 @@ def dev_receipt(protocol_file, identity_factory):
         True,
         5,
         0,
+        metric_valid=True,
+        problem="classification",
+        metric_name="roc_auc",
     )
 
 
