@@ -42,6 +42,14 @@ class ControllerBusy(LedgerError):
     """Another controller already owns this control root."""
 
 
+def _sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _directory(path):
     path = Path(os.path.abspath(path))
     for part in reversed((path, *path.parents)):
@@ -51,6 +59,10 @@ def _directory(path):
             pass
         if not stat.S_ISDIR(part.lstat().st_mode):
             raise LedgerError(f"not a regular directory: {part}")
+        if part != part.parent:
+            # Existing entries are also synced: a previous initialization may
+            # have failed after mkdir but before syncing this parent.
+            _sync_directory(part.parent)
     return path
 
 
@@ -140,11 +152,7 @@ def write_json_atomic(path, state):
             os.fsync(handle.fileno())
         _regular(path, missing=True)
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -270,10 +278,6 @@ class BudgetLedger:
                     record["actual"][name] > record["upper"][name]
                     for name in _DIMENSIONS
                 )
-        overrun |= any(
-            spent[name] + reserved[name] > getattr(self.protocol.limits.total, name)
-            for name in _DIMENSIONS
-        )
         return spent, reserved, nonfinal, starts, overrun
 
     def _read_checked_state(self):
@@ -340,12 +344,13 @@ class BudgetLedger:
             if type(state["closed"]) is not bool or state["closed"] != overrun:
                 raise LedgerError("closed state conflicts with accounting")
             if not overrun and any(
-                nonfinal[name]
+                spent[name] + reserved[name] > getattr(self.protocol.limits.total, name)
+                or nonfinal[name]
                 > getattr(self.protocol.limits.total, name)
                 - getattr(self.protocol.limits.reserved_final, name)
                 for name in _DIMENSIONS
             ):
-                raise LedgerError("nonfinal accounting used final reserve")
+                raise LedgerError("unfunded reservations without completed overrun")
             return state
         except LedgerError:
             raise
@@ -390,6 +395,8 @@ class BudgetLedger:
         receipt_hash = record["receipt_hash"]
         if receipt_hash is not None and (
             record["state"] != "complete"
+            or identity.kind != "fedot"
+            or record["starts"] != 1
             or not isinstance(receipt_hash, str)
             or len(receipt_hash) != 64
             or any(c not in "0123456789abcdef" for c in receipt_hash)
@@ -511,6 +518,10 @@ class BudgetLedger:
         actual = BudgetAmount(sides=1, worker_seconds=receipt.worker_seconds)
         with self._transaction() as state:
             record = self._record_for(state, ticket)
+            if record["starts"] != 1:
+                raise TicketStateError(
+                    "worker receipt requires recorded physical start"
+                )
             if record["receipt_hash"] not in (None, receipt.hash):
                 raise LedgerError("receipt conflicts with prior reconciliation")
             self._complete_checked(record, actual)

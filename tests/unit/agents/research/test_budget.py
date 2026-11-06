@@ -393,6 +393,7 @@ def test_llm_microdollar_accounting_and_unknown_cost(ledger, identity):
 
 def test_conflicting_reconciliation_is_rejected(ledger, identity, tmp_path):
     ticket = ledger.reserve(identity, BudgetAmount(sides=1, worker_seconds=10800))
+    ledger.start(ticket)
     receipt = Receipt(
         identity,
         tmp_path / "result",
@@ -517,9 +518,9 @@ def test_failure_after_start_replace_never_grants_a_retry(
     original_fsync = os.fsync
 
     def failed_directory_sync(fd):
-        import stat
-
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        root_info = ledger.root.stat()
+        if (info.st_dev, info.st_ino) == (root_info.st_dev, root_info.st_ino):
             raise OSError("injected directory fsync failure")
         return original_fsync(fd)
 
@@ -533,3 +534,115 @@ def test_failure_after_start_replace_never_grants_a_retry(
     assert ledger.snapshot()["reserved"]["sides"] == 1
     with pytest.raises(TicketStateError):
         ledger.start(ticket)
+
+
+def test_nested_ledger_parent_entries_are_synced_before_start(
+    tmp_path, protocol_file, identity, monkeypatch
+):
+    parent = tmp_path / "fresh-parent"
+    root = parent / "ledger"
+    synced = []
+    original_fsync = os.fsync
+
+    def observe(fd):
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+        return original_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe)
+    ledger = BudgetLedger(root, load_protocol(protocol_file))
+    ticket = ledger.reserve(identity, BudgetAmount(sides=1))
+    ledger.start(ticket)
+    for required in (tmp_path, parent, root):
+        info = required.stat()
+        assert (info.st_dev, info.st_ino) in synced
+
+
+def test_parent_sync_failure_and_retry_cannot_skip_existing_directory(
+    tmp_path, protocol_file, identity, monkeypatch
+):
+    parent = tmp_path / "fresh-parent"
+    root = parent / "ledger"
+    original_fsync = os.fsync
+
+    def fail_parent(fd):
+        info = os.fstat(fd)
+        if parent.exists() and (info.st_dev, info.st_ino) == (
+            parent.stat().st_dev,
+            parent.stat().st_ino,
+        ):
+            raise OSError("injected ledger parent fsync failure")
+        return original_fsync(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fsync", fail_parent)
+        for _ in range(2):
+            with pytest.raises(OSError, match="injected ledger parent"):
+                BudgetLedger(root, load_protocol(protocol_file))
+            assert root.is_dir()
+            assert not (root / "state.json").exists()
+    ledger = BudgetLedger(root, load_protocol(protocol_file))
+    ledger.start(ledger.reserve(identity, BudgetAmount(sides=1)))
+    assert ledger.snapshot()["physical_starts"] == 1
+
+
+def test_worker_receipt_requires_start_without_releasing_pending_charge(
+    ledger, identity, tmp_path
+):
+    ticket = ledger.reserve(identity, BudgetAmount(sides=1, worker_seconds=10800))
+    receipt = Receipt(
+        identity,
+        tmp_path / "result",
+        "a" * 64,
+        tmp_path / "log",
+        "b" * 64,
+        0.5,
+        True,
+        True,
+        12,
+        0,
+    )
+    before = ledger.snapshot()
+    with pytest.raises(TicketStateError):
+        ledger.reconcile(ticket, receipt)
+    assert ledger.snapshot() == before
+    ledger.start(ticket)
+    ledger.complete(ticket, None)
+    ledger.reconcile(ticket, receipt)
+    ledger.reconcile(ticket, receipt)
+    assert ledger.snapshot()["physical_starts"] == 1
+    assert ledger.snapshot()["spent"]["worker_seconds"] == 12
+
+
+@pytest.mark.parametrize("kind", ["fedot", "llm"])
+def test_stored_receipt_hash_requires_a_started_fedot_ticket(ledger, identity, kind):
+    identity = replace(
+        identity, kind=kind, role=None if kind == "llm" else identity.role
+    )
+    amount = (
+        BudgetAmount(sides=1)
+        if kind == "fedot"
+        else BudgetAmount(requests=1, usd_micros=1)
+    )
+    ticket = ledger.reserve(identity, amount)
+    if kind == "llm":
+        ledger.start(ticket)
+    ledger.complete(ticket, amount)
+    path = ledger.root / "state.json"
+    state = json.loads(path.read_text())
+    state["tickets"][identity.hash]["receipt_hash"] = "a" * 64
+    path.write_text(json.dumps(state))
+    with pytest.raises(LedgerError):
+        ledger.snapshot()
+
+
+def test_excess_pending_is_corruption_even_when_closed_true(ledger, identity):
+    ledger.reserve(identity, BudgetAmount(sides=1))
+    path = ledger.root / "state.json"
+    state = json.loads(path.read_text())
+    state["tickets"][identity.hash]["upper"]["worker_seconds"] = 2160001
+    state["reserved"]["worker_seconds"] = 2160001
+    state["closed"] = True
+    path.write_text(json.dumps(state))
+    with pytest.raises(LedgerError):
+        ledger.snapshot()
