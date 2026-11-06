@@ -1,0 +1,1074 @@
+"""Frozen research-domain contracts and strict, content-addressed protocol loading.
+
+These records describe evidence; constructing a record does not authenticate it.
+EvidenceStore and the coordinator own physical receipt checks and scientific gates.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from dataclasses import dataclass, field as dataclass_field, fields, is_dataclass
+from pathlib import Path
+
+from fedotllm.agents.evolve.evaluation.quality_registry import QualityDataset
+
+ROLES = frozenset({"calibration", "dev", "selection", "final"})
+MODEL = "z-ai/glm-5.3-flash"
+
+
+def _text(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a nonempty string")
+
+
+def _integer(value, name, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def _number(value, name, minimum=0):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < minimum:
+        raise ValueError(f"{name} must be finite and >= {minimum}")
+
+
+def _boolean(value, name):
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be boolean")
+
+
+def _digest(value, name):
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError(f"{name} must be a lowercase SHA256 hash")
+
+
+def _choice(value, allowed, name):
+    if value not in allowed:
+        raise ValueError(f"invalid {name}: {value!r}")
+
+
+def _plain(value):
+    if is_dataclass(value):
+        return {
+            field.name: _plain(getattr(value, field.name))
+            for field in fields(value)
+            if field.name != "origin_path"
+        }
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple):
+        return [_plain(item) for item in value]
+    return value
+
+
+def canonical_digest(payload: dict) -> str:
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class _Record:
+    def to_dict(self) -> dict:
+        return _plain(self)
+
+    @property
+    def hash(self) -> str:
+        return canonical_digest(self.to_dict())
+
+
+@dataclass(frozen=True)
+class BudgetAmount(_Record):
+    requests: int = 0
+    sides: int = 0
+    usd_micros: int = 0
+    worker_seconds: int = 0
+
+    def __post_init__(self):
+        for field in fields(self):
+            _integer(getattr(self, field.name), field.name)
+
+
+@dataclass(frozen=True)
+class BudgetLimits(_Record):
+    total: BudgetAmount
+    reserved_final: BudgetAmount
+
+    def __post_init__(self):
+        if not isinstance(self.total, BudgetAmount) or not isinstance(
+            self.reserved_final, BudgetAmount
+        ):
+            raise ValueError("budget limits require BudgetAmount")
+        for field in fields(self.total):
+            if getattr(self.reserved_final, field.name) > getattr(
+                self.total, field.name
+            ):
+                raise ValueError(f"reserved_final.{field.name} exceeds total")
+
+
+@dataclass(frozen=True)
+class GuardPolicy(_Record):
+    problem: str
+    metric: str
+    max_loss: float
+
+    def __post_init__(self):
+        _choice(
+            self.problem,
+            {"classification", "regression", "ts_forecasting"},
+            "guard problem",
+        )
+        _text(self.metric, "guard metric")
+        _number(self.max_loss, "guard max_loss")
+
+
+@dataclass(frozen=True)
+class AnalysisPolicy(_Record):
+    version: str
+    gain_margin: float
+    equivalence_margin: float
+    max_pair_loss: float
+    family_alpha: float
+    M: int
+    tol: float
+    guards: tuple[GuardPolicy, ...] = ()
+
+    def __post_init__(self):
+        _choice(self.version, {"group-sign-v1"}, "analysis policy")
+        _integer(self.M, "M", 1)
+        for name in (
+            "gain_margin",
+            "equivalence_margin",
+            "max_pair_loss",
+            "family_alpha",
+            "tol",
+        ):
+            _number(getattr(self, name), name)
+        if not 0 < self.equivalence_margin <= self.gain_margin:
+            raise ValueError("require 0 < equivalence_margin <= gain_margin")
+        if self.family_alpha != 0.05:
+            raise ValueError("family_alpha must be 0.05 in v1")
+        guards = tuple(self.guards)
+        if any(not isinstance(item, GuardPolicy) for item in guards):
+            raise ValueError("guards must contain GuardPolicy")
+        if len({(item.problem, item.metric) for item in guards}) != len(guards):
+            raise ValueError("duplicate guard policy")
+        object.__setattr__(self, "guards", guards)
+
+    @property
+    def test_alpha(self) -> float:
+        return self.family_alpha / (4 * self.M)
+
+
+@dataclass(frozen=True)
+class RunProfile(_Record):
+    api: str
+    preset: str
+    with_tuning: bool
+    fedot_search_budget_seconds: int
+    timeout_seconds: int
+    watchdog_seconds: int
+    n_jobs_per_job: int
+    max_parallel_pairs: int
+    require_search_ran: bool
+
+    def __post_init__(self):
+        _choice(self.api, {"fedot"}, "profile api")
+        _choice(self.preset, {"best_quality"}, "profile preset")
+        for name in ("with_tuning", "require_search_ran"):
+            _boolean(getattr(self, name), name)
+        for name in (
+            "fedot_search_budget_seconds",
+            "timeout_seconds",
+            "watchdog_seconds",
+            "n_jobs_per_job",
+            "max_parallel_pairs",
+        ):
+            _integer(getattr(self, name), name, 1)
+        if self.n_jobs_per_job != 4 or self.max_parallel_pairs > 7:
+            raise ValueError("profile requires 4 CPU per side and at most 7 pairs")
+        if (
+            not self.fedot_search_budget_seconds
+            < self.timeout_seconds
+            <= self.watchdog_seconds
+        ):
+            raise ValueError("profile time budgets are inconsistent")
+
+    @property
+    def is_research(self) -> bool:
+        return (
+            self.with_tuning
+            and self.require_search_ran
+            and self.fedot_search_budget_seconds == 4500
+            and self.timeout_seconds == 5400
+            and self.watchdog_seconds == 10800
+        )
+
+    @property
+    def is_smoke(self) -> bool:
+        return (
+            not self.with_tuning
+            and not self.require_search_ran
+            and self.fedot_search_budget_seconds == 150
+            and self.timeout_seconds == 180
+            and self.watchdog_seconds == 600
+        )
+
+
+def _absolute_path(value, name):
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{name} must be an absolute canonical path")
+    if any(parent.is_symlink() for parent in (path, *path.parents)):
+        raise ValueError(f"{name} must not contain a symlink")
+    return path
+
+
+def _validate_descriptor(descriptor):
+    from fedotllm.agents.evolve.evaluation.smoke_data import SMOKE_IDENTITY
+
+    if not isinstance(descriptor, QualityDataset):
+        raise ValueError("descriptor must be QualityDataset")
+    for name in (
+        "task_id",
+        "source",
+        "name",
+        "problem",
+        "metric",
+        "why_full",
+        "delta_mode",
+    ):
+        _text(getattr(descriptor, name), f"descriptor.{name}")
+    for name in ("openml_task", "openml_data", "fold", "repeat", "forecast_horizon"):
+        _integer(getattr(descriptor, name), f"descriptor.{name}")
+    _choice(
+        descriptor.source,
+        {"openml_task", "fedot_public_ts", "fedot_local_ts", SMOKE_IDENTITY},
+        "descriptor source",
+    )
+    _boolean(descriptor.higher_is_better, "descriptor.higher_is_better")
+    _number(descriptor.min_delta, "descriptor.min_delta")
+    _choice(
+        descriptor.problem,
+        {"classification", "regression", "ts_forecasting"},
+        "problem",
+    )
+    _choice(descriptor.delta_mode, {"absolute", "relative"}, "delta_mode")
+    if descriptor.fold != 0 or descriptor.repeat != 0:
+        raise ValueError("descriptor requires fold=0 repeat=0")
+    if type(descriptor.tags) is not tuple or any(
+        not isinstance(tag, str) for tag in descriptor.tags
+    ):
+        raise ValueError("descriptor.tags must be immutable strings")
+    for name in ("ts_dataset", "data_path", "target", "data_sha256"):
+        if not isinstance(getattr(descriptor, name), str):
+            raise ValueError(f"descriptor.{name} must be a string")
+    if descriptor.source == "openml_task" and (
+        descriptor.openml_task < 1 or descriptor.openml_data < 1
+    ):
+        raise ValueError("OpenML descriptor requires task and data IDs")
+    if descriptor.data_sha256:
+        _digest(descriptor.data_sha256, "descriptor.data_sha256")
+
+
+@dataclass(frozen=True)
+class DatasetBinding(_Record):
+    dataset_id: str
+    group_id: str
+    role: str
+    purpose: str
+    descriptor: QualityDataset
+    manifest_path: Path
+    manifest_sha256: str
+    split_digest: str
+    source_id: str
+    provenance: str
+    previously_exposed: bool
+
+    def __post_init__(self):
+        for name in ("dataset_id", "group_id", "source_id", "provenance"):
+            _text(getattr(self, name), name)
+        _choice(self.role, ROLES, "role")
+        _choice(self.purpose, {"primary", "guard"}, "purpose")
+        _validate_descriptor(self.descriptor)
+        if self.purpose == "primary" and (
+            self.descriptor.problem != "classification"
+            or self.descriptor.metric != "roc_auc"
+            or not self.descriptor.higher_is_better
+        ):
+            raise ValueError("primary v1 requires classification ROC-AUC")
+        object.__setattr__(
+            self, "manifest_path", _absolute_path(self.manifest_path, "manifest_path")
+        )
+        _digest(self.manifest_sha256, "manifest_sha256")
+        _digest(self.split_digest, "split_digest")
+        _boolean(self.previously_exposed, "previously_exposed")
+        if self.role == "final" and self.previously_exposed:
+            raise ValueError("FINAL source was previously exposed")
+
+
+@dataclass(frozen=True)
+class StudyProtocol(_Record):
+    schema_version: int
+    mode: str
+    study_id: str
+    source_hash: str
+    environment_hash: str
+    baseline_registry_hash: str
+    model: str
+    profile: RunProfile
+    seeds: tuple[int, ...]
+    datasets: tuple[DatasetBinding, ...]
+    policy: AnalysisPolicy
+    limits: BudgetLimits
+    M: int
+    origin_path: Path | None = dataclass_field(default=None, compare=False)
+
+    def __post_init__(self):
+        _integer(self.schema_version, "schema_version", 1)
+        if self.schema_version != 1:
+            raise ValueError("unsupported protocol schema_version")
+        _choice(self.mode, {"research", "engineering"}, "mode")
+        _text(self.study_id, "study_id")
+        for name in ("source_hash", "environment_hash", "baseline_registry_hash"):
+            _digest(getattr(self, name), name)
+        _choice(self.model, {MODEL}, "model")
+        if not isinstance(self.profile, RunProfile):
+            raise ValueError("profile requires RunProfile")
+        if not isinstance(self.policy, AnalysisPolicy) or not isinstance(
+            self.limits, BudgetLimits
+        ):
+            raise ValueError("protocol requires policy and limits")
+        _integer(self.M, "M", 1)
+        if self.M != self.policy.M:
+            raise ValueError("protocol and policy M disagree")
+        seeds = tuple(self.seeds)
+        for seed in seeds:
+            _integer(seed, "seed")
+        if not seeds or len(set(seeds)) != len(seeds):
+            raise ValueError("seeds must be nonempty and unique")
+        if self.mode == "research" and not self.profile.is_research:
+            raise ValueError(
+                "research profile must retain the fixed full budget and tuning"
+            )
+        if not self.profile.is_research and not self.profile.is_smoke:
+            raise ValueError("engineering profile must be full or exact native smoke")
+        if seeds != ((42,) if self.profile.is_smoke else (11, 23, 42)):
+            raise ValueError("profile requires fixed seeds")
+        datasets = tuple(self.datasets)
+        if not datasets or any(
+            not isinstance(item, DatasetBinding) for item in datasets
+        ):
+            raise ValueError("datasets must contain DatasetBinding")
+        seen = {
+            name: {}
+            for name in (
+                "dataset",
+                "group",
+                "source",
+                "OpenML",
+                "task",
+                "native_source",
+            )
+        }
+        for binding in datasets:
+            identifiers = {
+                "dataset": binding.dataset_id,
+                "group": binding.group_id,
+                "source": binding.source_id,
+                "task": binding.descriptor.task_id,
+            }
+            if binding.descriptor.source == "openml_task":
+                identifiers["OpenML"] = binding.descriptor.openml_data
+            elif binding.descriptor.ts_dataset:
+                identifiers["native_source"] = (
+                    binding.descriptor.source,
+                    binding.descriptor.ts_dataset,
+                )
+            for name, value in identifiers.items():
+                if value in seen[name]:
+                    raise ValueError(
+                        f"{name} reused across roles/groups; one representative required"
+                    )
+                seen[name][value] = binding.role
+            if binding.purpose == "guard" and not any(
+                (guard.problem, guard.metric)
+                == (binding.descriptor.problem, binding.descriptor.metric)
+                for guard in self.policy.guards
+            ):
+                raise ValueError("guard dataset requires explicit metric loss policy")
+        if not self.profile.is_smoke and {item.role for item in datasets} != ROLES:
+            raise ValueError(
+                "protocol requires calibration/dev/selection/final datasets"
+            )
+        if not self.profile.is_smoke:
+            if {item.role for item in datasets if item.purpose == "primary"} != ROLES:
+                raise ValueError(
+                    "primary classification roster must cover all required roles"
+                )
+            for guard in self.policy.guards:
+                guard_roles = {
+                    item.role
+                    for item in datasets
+                    if item.purpose == "guard"
+                    and (item.descriptor.problem, item.descriptor.metric)
+                    == (guard.problem, guard.metric)
+                }
+                if guard_roles != ROLES:
+                    raise ValueError("guard roster must cover all required roles")
+        if self.profile.is_smoke:
+            from fedotllm.agents.evolve.evaluation.smoke_data import smoke_registry
+
+            if any(
+                item.descriptor not in smoke_registry().datasets for item in datasets
+            ):
+                raise ValueError("native engineering requires exact smoke descriptors")
+        object.__setattr__(self, "seeds", seeds)
+        object.__setattr__(self, "datasets", datasets)
+        if self.origin_path is not None:
+            object.__setattr__(
+                self, "origin_path", _absolute_path(self.origin_path, "protocol path")
+            )
+
+    @property
+    def can_confirm(self) -> bool:
+        return self.mode == "research"
+
+
+def _construct(cls, payload, **overrides):
+    if type(payload) is not dict:
+        raise ValueError(f"{cls.__name__} must be an object")
+    allowed = {field.name for field in fields(cls)} - {"origin_path"}
+    unknown = payload.keys() - allowed
+    if unknown:
+        raise ValueError(f"unknown {cls.__name__} fields: {sorted(unknown)}")
+    try:
+        return cls(**(payload | overrides))
+    except TypeError as error:
+        raise ValueError(f"invalid {cls.__name__}: {error}") from error
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def load_protocol(path: Path | str) -> StudyProtocol:
+    path = _absolute_path(Path(path).absolute(), "protocol path")
+    payload = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object
+    )
+    if type(payload) is not dict:
+        raise ValueError("protocol must be an object")
+    # Check JSON finiteness recursively, including ignored/unknown content.
+    canonical_digest(payload)
+    try:
+        profile = _construct(RunProfile, payload["profile"])
+        policy_payload = payload["policy"]
+        if type(policy_payload) is not dict:
+            raise ValueError("policy must be an object")
+        if "guards" in policy_payload and type(policy_payload["guards"]) is not list:
+            raise ValueError("policy.guards must be an array")
+        policy = _construct(
+            AnalysisPolicy,
+            policy_payload,
+            M=payload["M"],
+            guards=tuple(
+                _construct(GuardPolicy, guard)
+                for guard in policy_payload.get("guards", ())
+            ),
+        )
+        if "M" in policy_payload:
+            _integer(policy_payload["M"], "policy.M", 1)
+        if "M" in policy_payload and policy_payload["M"] != payload["M"]:
+            raise ValueError("protocol and policy M disagree")
+        limits = _construct(
+            BudgetLimits,
+            payload["limits"],
+            **{
+                key: _construct(BudgetAmount, payload["limits"][key])
+                for key in ("total", "reserved_final")
+            },
+        )
+        bindings = []
+        if type(payload["datasets"]) is not list or type(payload["seeds"]) is not list:
+            raise ValueError("datasets and seeds must be arrays")
+        for row in payload["datasets"]:
+            if (
+                "tags" in row["descriptor"]
+                and type(row["descriptor"]["tags"]) is not list
+            ):
+                raise ValueError("descriptor.tags must be an array")
+            descriptor = _construct(
+                QualityDataset,
+                row["descriptor"],
+                tags=tuple(row["descriptor"].get("tags", ())),
+            )
+            binding = _construct(DatasetBinding, row, descriptor=descriptor)
+            actual = hashlib.sha256(binding.manifest_path.read_bytes()).hexdigest()
+            if actual != binding.manifest_sha256:
+                raise ValueError(f"manifest hash mismatch: {binding.manifest_path}")
+            bindings.append(binding)
+        return _construct(
+            StudyProtocol,
+            payload,
+            profile=profile,
+            policy=policy,
+            limits=limits,
+            datasets=tuple(bindings),
+            seeds=tuple(payload["seeds"]),
+            origin_path=path,
+        )
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"invalid protocol structure: {error}") from error
+
+
+@dataclass(frozen=True)
+class ExperimentIdentity(_Record):
+    kind: str
+    study_id: str
+    proposal_id: str | None
+    revision_id: str | None
+    protocol_hash: str
+    role: str | None
+    dataset_id: str | None
+    group_id: str | None
+    split_digest: str | None
+    seed: int | None
+    source_hash: str
+    patch_hash: str | None
+    checkout_hash: str | None
+    environment_hash: str
+    profile_hash: str
+    fidelity: str
+    side: str | None
+    stage: str
+    attempt: int
+
+    def __post_init__(self):
+        _choice(self.kind, {"llm", "fedot", "tests"}, "experiment kind")
+        for name in ("study_id", "fidelity", "stage"):
+            _text(getattr(self, name), name)
+        for name in (
+            "protocol_hash",
+            "source_hash",
+            "environment_hash",
+            "profile_hash",
+        ):
+            _digest(getattr(self, name), name)
+        _integer(self.attempt, "attempt", 1)
+        for name in ("proposal_id", "revision_id", "dataset_id", "group_id"):
+            if getattr(self, name) is not None:
+                _text(getattr(self, name), name)
+        for name in ("split_digest", "patch_hash", "checkout_hash"):
+            if getattr(self, name) is not None:
+                _digest(getattr(self, name), name)
+        if self.seed is not None:
+            _integer(self.seed, "seed")
+        if self.role is not None:
+            _choice(self.role, ROLES, "role")
+        if self.side is not None:
+            _choice(self.side, {"stock", "patch"}, "side")
+        if self.kind == "fedot":
+            for name in (
+                "revision_id",
+                "role",
+                "dataset_id",
+                "group_id",
+                "split_digest",
+                "seed",
+                "patch_hash",
+                "checkout_hash",
+                "side",
+            ):
+                if getattr(self, name) is None:
+                    raise ValueError(f"fedot identity requires {name}")
+
+
+@dataclass(frozen=True)
+class ResearchDecision(_Record):
+    status: str
+    mode: str
+    study_id: str
+    protocol_hash: str
+    revision_id: str | None = None
+    reason: str = ""
+    proof_digest: str | None = None
+
+    def __post_init__(self):
+        _choice(
+            self.status,
+            {"not_evaluated", "regressed", "confirmed", "no_effect", "inconclusive"},
+            "decision",
+        )
+        _choice(self.mode, {"research", "engineering"}, "mode")
+        _text(self.study_id, "study_id")
+        _digest(self.protocol_hash, "protocol_hash")
+        if self.mode == "engineering" and self.status == "confirmed":
+            raise ValueError("engineering cannot confirm scientific quality")
+
+
+@dataclass(frozen=True)
+class AssetReference(_Record):
+    name: str
+    path: Path
+    sha256: str
+
+    def __post_init__(self):
+        _text(self.name, "asset name")
+        _digest(self.sha256, "asset sha256")
+        object.__setattr__(self, "path", _absolute_path(self.path, "asset path"))
+
+
+@dataclass(frozen=True)
+class DataContract(_Record):
+    protocol_path: Path
+    protocol_hash: str
+    binding_id: str
+    role: str
+    manifest_path: Path
+    manifest_sha256: str
+    split_digest: str
+    descriptor: QualityDataset
+    assets: tuple[AssetReference, ...]
+    fit_row_ids: tuple[str, ...]
+    evaluation_row_ids: tuple[str, ...]
+    fit_content_hash: str
+    evaluation_content_hash: str
+
+    def __post_init__(self):
+        for name in ("protocol_path", "manifest_path"):
+            object.__setattr__(self, name, _absolute_path(getattr(self, name), name))
+        for name in (
+            "protocol_hash",
+            "manifest_sha256",
+            "split_digest",
+            "fit_content_hash",
+            "evaluation_content_hash",
+        ):
+            _digest(getattr(self, name), name)
+        _text(self.binding_id, "binding_id")
+        _choice(self.role, ROLES, "role")
+        _validate_descriptor(self.descriptor)
+        _typed_tuple(self, "assets", AssetReference)
+        for name in ("fit_row_ids", "evaluation_row_ids"):
+            _strings(self, name)
+            rows = getattr(self, name)
+            if not rows or len(set(rows)) != len(rows):
+                raise ValueError(f"{name} must contain unique nonempty row IDs")
+        if set(self.fit_row_ids) & set(self.evaluation_row_ids):
+            raise ValueError("fit and evaluation row IDs overlap")
+
+
+def _typed_tuple(record, name, cls):
+    values = tuple(getattr(record, name))
+    if any(not isinstance(value, cls) for value in values):
+        raise ValueError(f"{name} must contain {cls.__name__}")
+    object.__setattr__(record, name, values)
+
+
+def _strings(record, name):
+    values = tuple(getattr(record, name))
+    for value in values:
+        _text(value, name)
+    object.__setattr__(record, name, values)
+
+
+@dataclass(frozen=True)
+class FrozenCandidate(_Record):
+    """Snapshot after legacy Fixer/apply/test helpers have completed."""
+
+    candidate_id: str
+    file_path: str = ""
+    old_code: str = ""
+    new_code: str = ""
+    rationale: str = ""
+    hunks: tuple[tuple[str, str], ...] = ()
+    edits: tuple = ()
+    contract: str = ""
+    behavior_probe: str = ""
+    proposed_test_edits: tuple = ()
+
+    def __post_init__(self):
+        from fedotllm.agents.evolve.types import PatchEdit
+
+        _text(self.candidate_id, "candidate_id")
+        for name in (
+            "file_path",
+            "old_code",
+            "new_code",
+            "rationale",
+            "contract",
+            "behavior_probe",
+        ):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"candidate.{name} must be a string")
+        hunks = tuple(tuple(hunk) for hunk in self.hunks)
+        if any(
+            len(hunk) != 2 or any(not isinstance(code, str) for code in hunk)
+            for hunk in hunks
+        ):
+            raise ValueError("hunks require old/new code pairs")
+        object.__setattr__(self, "hunks", hunks)
+        for name in ("edits", "proposed_test_edits"):
+            _typed_tuple(self, name, PatchEdit)
+
+
+@dataclass(frozen=True)
+class Revision(_Record):
+    study_id: str
+    proposal_id: str | None
+    revision_id: str
+    protocol_hash: str
+    source_hash: str
+    patch_hash: str
+    checkout_hash: str
+    checkout: Path
+    kind: str
+    candidate: FrozenCandidate | None
+
+    def __post_init__(self):
+        from fedotllm.agents.evolve.types import PatchCandidate
+
+        _text(self.study_id, "study_id")
+        for name in ("protocol_hash", "source_hash", "patch_hash", "checkout_hash"):
+            _digest(getattr(self, name), name)
+        object.__setattr__(self, "checkout", _absolute_path(self.checkout, "checkout"))
+        _choice(self.kind, {"stock_control", "applied"}, "revision kind")
+        if isinstance(self.candidate, PatchCandidate):
+            object.__setattr__(
+                self,
+                "candidate",
+                FrozenCandidate(
+                    **{
+                        field.name: getattr(self.candidate, field.name)
+                        for field in fields(FrozenCandidate)
+                    }
+                ),
+            )
+        if self.kind == "stock_control":
+            if (
+                self.revision_id != "r0"
+                or self.candidate is not None
+                or self.checkout_hash != self.source_hash
+            ):
+                raise ValueError(
+                    "stock_control requires r0, candidate=None, unchanged source"
+                )
+        else:
+            _choice(self.revision_id, {"r1", "r2"}, "applied revision ID")
+            _text(self.proposal_id, "proposal_id")
+            if (
+                not isinstance(self.candidate, FrozenCandidate)
+                or not self.candidate.edits
+            ):
+                raise ValueError("applied revision requires frozen candidate edits")
+
+
+@dataclass(frozen=True)
+class Ticket(_Record):
+    ticket_id: str
+    identity: ExperimentIdentity
+    upper: BudgetAmount
+
+    def __post_init__(self):
+        _text(self.ticket_id, "ticket_id")
+        if not isinstance(self.identity, ExperimentIdentity) or not isinstance(
+            self.upper, BudgetAmount
+        ):
+            raise ValueError("ticket requires full identity and upper BudgetAmount")
+
+
+@dataclass(frozen=True)
+class Receipt(_Record):
+    identity: ExperimentIdentity
+    result_path: Path
+    result_sha256: str
+    worker_log_path: Path
+    worker_log_sha256: str
+    metric: float | None
+    search_ran: bool
+    was_tuned: bool
+    worker_seconds: int
+    queue_seconds: float
+    status: str = "ok"
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.identity, ExperimentIdentity)
+            or self.identity.kind != "fedot"
+        ):
+            raise ValueError("worker receipt requires FEDOT identity")
+        for name in ("result_path", "worker_log_path"):
+            object.__setattr__(self, name, _absolute_path(getattr(self, name), name))
+        for name in ("result_sha256", "worker_log_sha256"):
+            _digest(getattr(self, name), name)
+        if self.metric is not None:
+            # Guard metrics can be negative; scientific metric range checks belong to analysis.
+            if type(self.metric) not in (int, float) or not math.isfinite(self.metric):
+                raise ValueError("metric must be finite or None")
+        _boolean(self.search_ran, "search_ran")
+        _boolean(self.was_tuned, "was_tuned")
+        _integer(self.worker_seconds, "worker_seconds")
+        _number(self.queue_seconds, "queue_seconds")
+        _text(self.status, "receipt status")
+
+
+@dataclass(frozen=True)
+class PairedObservation(_Record):
+    stock: Receipt
+    patch: Receipt
+
+    def __post_init__(self):
+        if not isinstance(self.stock, Receipt) or not isinstance(self.patch, Receipt):
+            raise ValueError("paired observations require receipts")
+        if self.stock.identity.side != "stock" or self.patch.identity.side != "patch":
+            raise ValueError("paired receipt side mismatch")
+        for name in (
+            "study_id",
+            "proposal_id",
+            "revision_id",
+            "protocol_hash",
+            "role",
+            "dataset_id",
+            "group_id",
+            "split_digest",
+            "seed",
+            "source_hash",
+            "patch_hash",
+            "environment_hash",
+            "profile_hash",
+            "fidelity",
+            "stage",
+        ):
+            if getattr(self.stock.identity, name) != getattr(self.patch.identity, name):
+                raise ValueError(f"paired identity mismatch: {name}")
+
+
+@dataclass(frozen=True)
+class TrainProfile(_Record):
+    dataset_id: str
+    n_train: int
+    n_features: int
+    n_classes: int = 0
+    missing_fraction: float = 0.0
+    categorical_features: int = 0
+    constant_features: int = 0
+    forecast_horizon: int = 0
+
+    def __post_init__(self):
+        _text(self.dataset_id, "dataset_id")
+        for name in (
+            "n_train",
+            "n_features",
+            "n_classes",
+            "categorical_features",
+            "constant_features",
+            "forecast_horizon",
+        ):
+            _integer(getattr(self, name), name)
+        _number(self.missing_fraction, "missing_fraction")
+        if self.missing_fraction > 1:
+            raise ValueError("missing_fraction exceeds 1")
+
+
+@dataclass(frozen=True)
+class DevEvidence(_Record):
+    study_id: str
+    proposal_id: str | None
+    protocol_hash: str
+    train_profile: tuple[TrainProfile, ...]
+    baseline_results: tuple[Receipt, ...]
+    active_revision_id: str | None
+    observations: tuple[PairedObservation, ...]
+    memory_digest: str
+
+    def __post_init__(self):
+        _text(self.study_id, "study_id")
+        _digest(self.protocol_hash, "protocol_hash")
+        _digest(self.memory_digest, "memory_digest")
+        _typed_tuple(self, "train_profile", TrainProfile)
+        _typed_tuple(self, "baseline_results", Receipt)
+        _typed_tuple(self, "observations", PairedObservation)
+        receipts = (
+            *self.baseline_results,
+            *(
+                receipt
+                for pair in self.observations
+                for receipt in (pair.stock, pair.patch)
+            ),
+        )
+        for receipt in receipts:
+            identity = receipt.identity
+            if (
+                identity.role != "dev"
+                or identity.study_id != self.study_id
+                or identity.protocol_hash != self.protocol_hash
+            ):
+                raise ValueError("DEV evidence receipt has mismatched origin")
+        if any(receipt.identity.side != "stock" for receipt in self.baseline_results):
+            raise ValueError("baseline_results require stock receipts")
+        if self.observations and self.active_revision_id is None:
+            raise ValueError("DEV observations require active_revision_id")
+        if any(
+            pair.stock.identity.revision_id != self.active_revision_id
+            for pair in self.observations
+        ):
+            raise ValueError("DEV active revision mismatch")
+
+
+@dataclass(frozen=True)
+class ResearchProposal(_Record):
+    study_id: str
+    proposal_id: str
+    protocol_hash: str
+    source_hash: str
+    hypothesis: str
+    mechanism: str
+    intervention: str
+    expected_effect: str
+    scope_recommendation: tuple[str, ...]
+    falsification: str
+
+    def __post_init__(self):
+        for name in (
+            "study_id",
+            "proposal_id",
+            "hypothesis",
+            "mechanism",
+            "intervention",
+            "expected_effect",
+            "falsification",
+        ):
+            _text(getattr(self, name), name)
+        _digest(self.protocol_hash, "protocol_hash")
+        _digest(self.source_hash, "source_hash")
+        _strings(self, "scope_recommendation")
+
+
+@dataclass(frozen=True)
+class DevDiagnosis(_Record):
+    study_id: str
+    proposal_id: str
+    protocol_hash: str
+    revision_id: str
+    evidence_digest: str
+    outcome: str
+    observations: tuple[str, ...]
+    counterevidence: tuple[str, ...]
+    next_check: str
+
+    def __post_init__(self):
+        for name in ("study_id", "proposal_id", "revision_id", "next_check"):
+            _text(getattr(self, name), name)
+        _digest(self.protocol_hash, "protocol_hash")
+        _digest(self.evidence_digest, "evidence_digest")
+        _choice(self.outcome, {"support", "refute", "uncertain"}, "diagnosis outcome")
+        _strings(self, "observations")
+        _strings(self, "counterevidence")
+
+
+@dataclass(frozen=True)
+class Assessment(_Record):
+    signal: str
+    group_deltas: tuple[float, ...] = ()
+    gain_pvalue: float | None = None
+    harm_pvalue: float | None = None
+    equiv_lower_pvalue: float | None = None
+    equiv_upper_pvalue: float | None = None
+    guards_cleared: bool = False
+    reason: str = ""
+
+    def __post_init__(self):
+        _choice(
+            self.signal,
+            {"gain", "harm", "equivalent", "inconclusive", "invalid"},
+            "assessment signal",
+        )
+        object.__setattr__(self, "group_deltas", tuple(self.group_deltas))
+        for value in self.group_deltas:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError("group deltas must be finite")
+        for name in (
+            "gain_pvalue",
+            "harm_pvalue",
+            "equiv_lower_pvalue",
+            "equiv_upper_pvalue",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                _number(value, name)
+                if value > 1:
+                    raise ValueError("pvalue exceeds 1")
+        _boolean(self.guards_cleared, "guards_cleared")
+
+
+@dataclass(frozen=True)
+class CalibrationReceipt(_Record):
+    study_id: str
+    protocol_hash: str
+    profile_hash: str
+    policy_hash: str
+    observations_digest: str
+    forward: Assessment
+    reverse: Assessment
+
+    def __post_init__(self):
+        _text(self.study_id, "study_id")
+        for name in (
+            "protocol_hash",
+            "profile_hash",
+            "policy_hash",
+            "observations_digest",
+        ):
+            _digest(getattr(self, name), name)
+        if not isinstance(self.forward, Assessment) or not isinstance(
+            self.reverse, Assessment
+        ):
+            raise ValueError("calibration requires directional assessments")
+
+
+@dataclass(frozen=True)
+class FrozenRevision(_Record):
+    revision: Revision
+    dev_journal_digest: str
+    selection_digest: str
+    exposure_token: str
+
+    def __post_init__(self):
+        if not isinstance(self.revision, Revision) or self.revision.kind != "applied":
+            raise ValueError("FINAL requires frozen applied revision")
+        _digest(self.dev_journal_digest, "dev_journal_digest")
+        _digest(self.selection_digest, "selection_digest")
+        _text(self.exposure_token, "exposure_token")
+
+
+@dataclass(frozen=True)
+class StudyResult(_Record):
+    study_id: str
+    protocol_hash: str
+    decision: ResearchDecision
+    report_path: Path
+    spent: BudgetAmount
+
+    def __post_init__(self):
+        _text(self.study_id, "study_id")
+        _digest(self.protocol_hash, "protocol_hash")
+        if not isinstance(self.decision, ResearchDecision) or not isinstance(
+            self.spent, BudgetAmount
+        ):
+            raise ValueError("study result requires decision and spent BudgetAmount")
+        if (
+            self.decision.study_id != self.study_id
+            or self.decision.protocol_hash != self.protocol_hash
+        ):
+            raise ValueError("study result identity mismatch")
+        object.__setattr__(
+            self, "report_path", _absolute_path(self.report_path, "report_path")
+        )
