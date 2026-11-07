@@ -858,6 +858,7 @@ class Receipt(_Record):
     problem: str
     metric_name: str
     status: str = "ok"
+    exposure_token: str | None = None
 
     def __post_init__(self):
         if (
@@ -865,6 +866,10 @@ class Receipt(_Record):
             or self.identity.kind != "fedot"
         ):
             raise ValueError("worker receipt requires FEDOT identity")
+        if self.exposure_token is not None:
+            if self.identity.role != "final":
+                raise ValueError("only FINAL receipts may carry an exposure token")
+            _text(self.exposure_token, "exposure_token")
         for name in ("result_path", "worker_log_path"):
             object.__setattr__(self, name, _absolute_path(getattr(self, name), name))
         for name in ("result_sha256", "worker_log_sha256"):

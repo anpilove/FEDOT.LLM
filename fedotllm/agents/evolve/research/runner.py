@@ -194,6 +194,15 @@ def _cases(protocol, role):
 
 def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
     store.check_lineage()
+    if role == "final":
+        exposed = store.load_exposed()
+        if (
+            exposed is None
+            or exposed.revision != revision
+            or store.protocol.hash != protocol.hash
+            or store.protocol.origin_path != protocol.origin_path
+        ):
+            raise ValueError("FINAL fold requires exact protocol and revision exposure")
     _validate_revision(protocol, revision)
     if (role == "calibration") != (revision.kind == "stock_control") or role not in {
         "calibration",

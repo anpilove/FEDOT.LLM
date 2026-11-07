@@ -134,6 +134,21 @@ def _immutable(mapping, key, value):
     mapping[key] = value
 
 
+def _worker_attestations(observations, status):
+    if not isinstance(observations, dict):
+        raise ValueError("missing worker attestations")
+    metric_valid = observations.get("metric_valid")
+    search_ran = observations.get("search_ran")
+    tuned = observations.get("was_tuned")
+    if type(metric_valid) is not bool or type(search_ran) is not bool:
+        raise ValueError("metric and search attestations require explicit booleans")
+    if type(tuned) is not bool and not (
+        tuned is None and status != "ok" and not metric_valid
+    ):
+        raise ValueError("missing or invalid tuning attestation")
+    return {"metric_valid": metric_valid, "search_ran": search_ran, "was_tuned": tuned}
+
+
 def _revision(raw):
     data = dict(raw)
     candidate = dict(data.pop("candidate"))
@@ -413,9 +428,10 @@ class EvidenceStore:
             raise ValueError("superseded or missing physical attempt")
 
     def _mutable_side(self, state, identity):
+        exposed = None
         if identity.role == "final":
-            frozen = self._exposed(state)
-            if frozen is None or frozen.revision.revision_id != identity.revision_id:
+            exposed = self._exposed(state)
+            if exposed is None or exposed.revision.revision_id != identity.revision_id:
                 raise ValueError("FINAL requires a matching shared exposure")
         if identity.stage == "profile_development" and state["proposal"]:
             raise ValueError("profiling must precede the proposal")
@@ -425,6 +441,7 @@ class EvidenceStore:
             raise ValueError("DEV outcome is closed")
         if identity.role == "selection" and (not state["seal"] or state["frozen"]):
             raise ValueError("selection requires sealed DEV before freezing")
+        return exposed
 
     def plan_side(self, identity, *, worker_paths, ticket, queue_seconds):
         with self._change() as state:
@@ -531,6 +548,13 @@ class EvidenceStore:
                 raise ValueError(
                     "successful completion requires a clean exit and valid native metric"
                 )
+            attestations = _worker_attestations(obs, outcome.status)
+            result_bytes = _artifact(paths["worker_result_path"])
+            raw = _json(result_bytes)
+            if not isinstance(raw, dict) or attestations != _worker_attestations(
+                raw.get("metric_observations"), raw.get("status")
+            ):
+                raise ValueError("native parent and worker attestations differ")
             completion = {
                 "identity_hash": identity.hash,
                 "ticket_generation": plan["ticket"]["generation"],
@@ -539,18 +563,20 @@ class EvidenceStore:
                 "status": outcome.status,
                 "metric": outcome.score if outcome.status == "ok" else None,
                 "worker_elapsed_seconds": elapsed,
+                "worker_attestations": attestations,
                 "artifact_sha256": {
-                    key: _digest_bytes(_artifact(paths[key]))
-                    for key in (
-                        "worker_spec_path",
-                        "worker_result_path",
-                        "worker_log_path",
-                    )
+                    "worker_spec_path": _digest_bytes(
+                        _artifact(paths["worker_spec_path"])
+                    ),
+                    "worker_result_path": _digest_bytes(result_bytes),
+                    "worker_log_path": _digest_bytes(
+                        _artifact(paths["worker_log_path"])
+                    ),
                 },
             }
             _immutable(state.setdefault("completions", {}), identity.hash, completion)
 
-    def _physical(self, state, identity, result_path):
+    def _physical(self, state, identity, result_path, exposed):
         self._active(state, identity)
         plan = state["plans"][identity.hash]
         b = self._check_identity(state, identity)
@@ -635,6 +661,13 @@ class EvidenceStore:
             and (result["score"] is not None or flags.get("metric_valid") is not False)
         ):
             raise ValueError("invalid failed native measurement")
+        attestations = _worker_attestations(flags, status)
+        if completion.get("worker_attestations") != attestations:
+            raise ValueError("missing or conflicting native parent attestations")
+        if identity.role == "final" and (
+            exposed is None or exposed.revision.revision_id != identity.revision_id
+        ):
+            raise ValueError("FINAL witness requires matching shared exposure")
         receipt = Receipt(
             identity=identity,
             result_path=result_path,
@@ -642,14 +675,13 @@ class EvidenceStore:
             worker_log_path=paths["worker_log_path"],
             worker_log_sha256=hashes["worker_log_path"],
             metric=result["score"],
-            metric_valid=flags.get("metric_valid"),
             problem=b.descriptor.problem,
             metric_name=b.descriptor.metric,
-            search_ran=flags.get("search_ran"),
-            was_tuned=flags.get("was_tuned"),
             worker_seconds=math.ceil(completion["worker_elapsed_seconds"]),
             queue_seconds=plan["queue_seconds"],
             status=status,
+            exposure_token=exposed.exposure_token if exposed is not None else None,
+            **attestations,
         )
         if completion["status"] == "ok":
             if (
@@ -676,18 +708,19 @@ class EvidenceStore:
         with self._change() as state:
             if identity.hash not in state["plans"]:
                 raise ValueError("unplanned worker result origin")
+            exposed = None
             if identity.hash not in state["witnesses"] or identity.role == "final":
-                self._mutable_side(state, identity)
-            receipt, witness = self._physical(state, identity, result_path)
+                exposed = self._mutable_side(state, identity)
+            receipt, witness = self._physical(state, identity, result_path, exposed)
             _immutable(state["witnesses"], identity.hash, witness)
             return receipt
 
-    def _checked_artifact(self, state, identity):
+    def _checked_artifact(self, state, identity, exposed):
         witness = state["witnesses"].get(identity.hash)
         if witness is None:
             raise ValueError("no recorded physical evidence for identity")
         receipt, current = self._physical(
-            state, identity, witness["receipt"]["result_path"]
+            state, identity, witness["receipt"]["result_path"], exposed
         )
         if current != witness:
             raise ValueError("previously recorded physical evidence changed")
@@ -696,23 +729,26 @@ class EvidenceStore:
     def checked_artifacts(self, identity):
         """Reopen the human-only spec/result/log proof for one recorded side."""
         state = self._db.read()
-        if identity.role == "final" and self._exposed(state) is None:
-            raise ValueError("FINAL evidence has no matching shared exposure")
-        return self._checked_artifact(state, identity)[1]
+        exposed = self._exposed(state) if identity.role == "final" else None
+        return self._checked_artifact(state, identity, exposed)[1]
 
     def _checked(self, state, role, revision_id):
+        exposed = None
         if role == "final" and any(
             v["receipt"]["identity"]["role"] == "final"
             for v in state["witnesses"].values()
         ):
-            if self._exposed(state) is None:
+            exposed = self._exposed(state)
+            if exposed is None:
                 raise ValueError("recorded FINAL has no matching shared exposure")
         receipts = []
         for key in state["witnesses"]:
             origin = state["plans"][key]["identity"]
             if (origin["role"], origin["revision_id"]) != (role, revision_id):
                 continue
-            receipt, _ = self._checked_artifact(state, ExperimentIdentity(**origin))
+            receipt, _ = self._checked_artifact(
+                state, ExperimentIdentity(**origin), exposed
+            )
             receipts.append(receipt)
         return tuple(
             sorted(
