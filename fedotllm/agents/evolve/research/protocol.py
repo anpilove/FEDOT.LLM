@@ -389,6 +389,7 @@ class StudyProtocol(_Record):
                 "OpenML",
                 "task",
                 "native_source",
+                "checksum",
             )
         }
         from fedotllm.agents.evolve.evaluation.smoke_data import SMOKE_IDENTITY
@@ -406,6 +407,8 @@ class StudyProtocol(_Record):
                 "source": binding.source_id,
                 "task": binding.descriptor.task_id,
             }
+            if binding.descriptor.data_sha256:
+                identifiers["checksum"] = binding.descriptor.data_sha256
             if binding.descriptor.source == "openml_task":
                 identifiers["OpenML"] = binding.descriptor.openml_data
             elif binding.descriptor.ts_dataset:

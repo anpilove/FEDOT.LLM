@@ -58,8 +58,18 @@ class RecordingStore:
         self.receipts = []
         self.profiles = []
 
+    def check_lineage(self):
+        pass  # This recorder has no persisted cross-workspace exposure.
+
     def plan_side(self, identity, *, worker_paths, ticket, queue_seconds):
         self.plans[identity.hash] = (worker_paths, ticket, queue_seconds)
+
+    def acknowledge_side(self, identity, outcome):
+        paths, _, _ = self.plans[identity.hash]
+        assert (
+            outcome.metric_observations["worker_invocation_id"]
+            == paths["worker_invocation_id"]
+        )
 
     def record_side(self, identity, result_path):
         import hashlib
@@ -158,6 +168,17 @@ def scripted_runner(executed, scheduler):
         )
         Path(worker_paths["worker_log_path"]).write_text("scripted external boundary\n")
         executed.append((evaluation_identity, worker_paths, spec, checkout))
+        from fedotllm.agents.evolve.types import ScoreResult
+
+        return ScoreResult(
+            dataset.task_id,
+            "ok",
+            0.8,
+            seed=spec["seed"],
+            metric_observations={
+                "worker_invocation_id": worker_paths["worker_invocation_id"]
+            },
+        )
 
     return side_runner
 

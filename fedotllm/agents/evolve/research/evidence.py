@@ -8,12 +8,13 @@ import math
 import os
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from fedotllm.agents.evolve.evaluation.fedot_quality import worker_artifact_paths
 from fedotllm.agents.evolve.execution.checkout import source_fingerprint
 from fedotllm.agents.evolve.storage.hypothesis import normalized_patch_hash
-from fedotllm.agents.evolve.types import PatchEdit
+from fedotllm.agents.evolve.types import PatchEdit, ScoreResult
 
 from . import budget
 from .budget import _directory, _locked_file, _regular, write_json_atomic
@@ -230,6 +231,7 @@ class EvidenceStore:
     def _initial():
         return {
             "plans": {},
+            "completions": {},
             "witnesses": {},
             "profiles": {},
             "proposal": {},
@@ -465,6 +467,7 @@ class EvidenceStore:
                         raise ValueError("worker invocation is already planned")
                     if prior["slot"] == slot and (
                         key in state["witnesses"]
+                        or key in state.get("completions", {})
                         or prior["identity"]["attempt"] >= identity.attempt
                         or prior["ticket"]["generation"] >= ticket.generation
                     ):
@@ -473,6 +476,79 @@ class EvidenceStore:
                     raise ValueError("cannot authorize a previously used invocation")
             _immutable(state["plans"], identity.hash, plan)
             self._active(state, identity)
+
+    def acknowledge_side(
+        self, identity: ExperimentIdentity, outcome: ScoreResult
+    ) -> None:
+        """Persist the native parent's process outcome before any worker metric can enter evidence."""
+        if not isinstance(outcome, ScoreResult) or not isinstance(
+            outcome.metric_observations, dict
+        ):
+            raise ValueError("completion requires the native parent ScoreResult")
+        with self._change() as state:
+            self._active(state, identity)
+            binding = self._check_identity(state, identity)
+            self._mutable_side(state, identity)
+            plan = state["plans"][identity.hash]
+            paths = self._paths(binding, identity, plan["paths"])
+            obs = outcome.metric_observations
+            if (
+                outcome.task_id != binding.descriptor.task_id
+                or type(outcome.seed) is not int
+                or outcome.seed != identity.seed
+                or obs.get("worker_paths") != paths
+                or any(
+                    obs.get(k) != paths[k]
+                    for k in (
+                        "worker_invocation_id",
+                        "worker_result_path",
+                        "worker_log_path",
+                    )
+                )
+            ):
+                raise ValueError(
+                    "parent completion differs from planned worker invocation"
+                )
+            code = obs.get("worker_return_code")
+            elapsed = obs.get("worker_elapsed_seconds", obs.get("elapsed_seconds"))
+            if (
+                type(code) is not int
+                or type(elapsed) not in (int, float)
+                or not math.isfinite(elapsed)
+                or elapsed < 0
+            ):
+                raise ValueError(
+                    "completion requires a measured process duration and return code"
+                )
+            if outcome.status not in {"ok", "invalid", "crash", "timeout"}:
+                raise ValueError("invalid parent completion status")
+            if outcome.status == "ok" and (
+                code != 0
+                or obs.get("metric_valid") is not True
+                or type(outcome.score) not in (int, float)
+                or not math.isfinite(outcome.score)
+            ):
+                raise ValueError(
+                    "successful completion requires a clean exit and valid native metric"
+                )
+            completion = {
+                "identity_hash": identity.hash,
+                "ticket_generation": plan["ticket"]["generation"],
+                "worker_invocation_id": paths["worker_invocation_id"],
+                "return_code": code,
+                "status": outcome.status,
+                "metric": outcome.score if outcome.status == "ok" else None,
+                "worker_elapsed_seconds": elapsed,
+                "artifact_sha256": {
+                    key: _digest_bytes(_artifact(paths[key]))
+                    for key in (
+                        "worker_spec_path",
+                        "worker_result_path",
+                        "worker_log_path",
+                    )
+                },
+            }
+            _immutable(state.setdefault("completions", {}), identity.hash, completion)
 
     def _physical(self, state, identity, result_path):
         self._active(state, identity)
@@ -487,6 +563,20 @@ class EvidenceStore:
         spec_bytes = _artifact(paths["worker_spec_path"])
         result_bytes = _artifact(result_path)
         log_bytes = _artifact(paths["worker_log_path"])
+        completion = state.get("completions", {}).get(identity.hash)
+        hashes = {
+            "worker_spec_path": _digest_bytes(spec_bytes),
+            "worker_result_path": _digest_bytes(result_bytes),
+            "worker_log_path": _digest_bytes(log_bytes),
+        }
+        if (
+            completion is None
+            or completion["identity_hash"] != identity.hash
+            or completion["ticket_generation"] != plan["ticket"]["generation"]
+            or completion["worker_invocation_id"] != paths["worker_invocation_id"]
+            or completion["artifact_sha256"] != hashes
+        ):
+            raise ValueError("missing or conflicting physical completion proof")
         spec, result = _json(spec_bytes), _json(result_bytes)
         contract = data_contract_from_spec(spec, physical_worker=True)
         if (
@@ -548,23 +638,38 @@ class EvidenceStore:
         receipt = Receipt(
             identity=identity,
             result_path=result_path,
-            result_sha256=_digest_bytes(result_bytes),
+            result_sha256=hashes["worker_result_path"],
             worker_log_path=paths["worker_log_path"],
-            worker_log_sha256=_digest_bytes(log_bytes),
+            worker_log_sha256=hashes["worker_log_path"],
             metric=result["score"],
             metric_valid=flags.get("metric_valid"),
             problem=b.descriptor.problem,
             metric_name=b.descriptor.metric,
             search_ran=flags.get("search_ran"),
             was_tuned=flags.get("was_tuned"),
-            worker_seconds=math.ceil(duration),
+            worker_seconds=math.ceil(completion["worker_elapsed_seconds"]),
             queue_seconds=plan["queue_seconds"],
             status=status,
         )
+        if completion["status"] == "ok":
+            if (
+                receipt.status != "ok"
+                or not receipt.metric_valid
+                or receipt.metric != completion["metric"]
+                or completion["return_code"] != 0
+            ):
+                raise ValueError("parent completion conflicts with raw worker metric")
+        else:
+            # Preserve the original worker bytes and its search/tuning observations.
+            # A failed process cannot supply a usable metric, even if it wrote one.
+            receipt = replace(
+                receipt, status=completion["status"], metric_valid=False, metric=None
+            )
         return receipt, {
+            "completion": completion,
             "receipt": receipt.to_dict(),
             "spec_path": paths["worker_spec_path"],
-            "spec_sha256": _digest_bytes(spec_bytes),
+            "spec_sha256": hashes["worker_spec_path"],
         }
 
     def record_side(self, identity, result_path):
@@ -793,8 +898,11 @@ class EvidenceStore:
         proposal = self.load_proposal()
         return proposal.proposal_id if proposal else None
 
-    def checked_train_profile(self):
-        return self._profiles(self._db.read())
+    def checked_train_profile(self) -> dict:
+        return {
+            profile.dataset_id: profile.to_dict()
+            for profile in self._profiles(self._db.read())
+        }
 
     def checked_dev_baseline_results(self):
         return self.checked_receipts("dev", self.protocol.hash, "r0")
@@ -835,14 +943,20 @@ class EvidenceStore:
                 raise ValueError(
                     "seal requires an outcome for every registered revision"
                 )
-            for rev in ("r0", *state["revisions"]):
-                self._checked(state, "dev", rev)
-            digest = canonical_digest(state["journal"])
+            digest = self._sealed_inputs(state)
             _immutable(state["seal"], "digest", digest)
             return digest
 
+    def _sealed_inputs(self, state):
+        self._profiles(state)
+        self._checked(state, "dev", "r0")
+        for revision_id, row in state["journal"].items():
+            if row["diagnosis"] is not None:
+                self._diagnosed_evidence(state, revision_id)
+        return self._memory_digest(state)
+
     def _selection(self, state):
-        if not state["seal"] or state["seal"]["digest"] != self._memory_digest(state):
+        if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
             raise ValueError("selection requires sealed DEV journal")
         rows = {}
         for key in sorted(state["revisions"]):
@@ -926,9 +1040,20 @@ class EvidenceStore:
             keys.append(("openml_data", descriptor.openml_data))
         if descriptor.openml_task:
             keys.append(("openml_task", descriptor.openml_task))
+        if descriptor.data_sha256:
+            keys.append(("data_sha256", descriptor.data_sha256))
         if descriptor.ts_dataset:
             keys.append(("ts_source", [descriptor.source, descriptor.ts_dataset]))
         return [canonical_digest({"kind": k, "id": v}) for k, v in keys]
+
+    @staticmethod
+    def _overlaps_claim(wanted, *, pinned, prior):
+        # Earlier registry records contain no indication whether their underlying
+        # native descriptor was checksum-pinned. Renamed pins cannot be cleared
+        # against such history from mutable dataset IDs alone.
+        if pinned and any("data_sha256" not in row for row in prior["datasets"]):
+            raise ValueError("historical FINAL exposure lacks checksum provenance")
+        return any(wanted.intersection(row["lineage"]) for row in prior["datasets"])
 
     def _check_prior_exposures(self, binding):
         registry = self._registry()
@@ -942,7 +1067,9 @@ class EvidenceStore:
                 and record["protocol_hash"] == self.protocol.hash
             ):
                 continue
-            if any(wanted.intersection(b["lineage"]) for b in record["datasets"]):
+            if self._overlaps_claim(
+                wanted, pinned=bool(binding.descriptor.data_sha256), prior=record
+            ):
                 raise ValueError("binding aliases an exposed FINAL lineage")
 
     def check_lineage(self):
@@ -968,6 +1095,7 @@ class EvidenceStore:
                     "group_id": b.group_id,
                     "source_id": b.source_id,
                     "manifest_sha256": b.manifest_sha256,
+                    "data_sha256": b.descriptor.data_sha256 or None,
                     "split_digest": b.split_digest,
                     "lineage": self._lineage(b),
                 }
@@ -1008,7 +1136,7 @@ class EvidenceStore:
     def load_exposed(self):
         return self._exposed(self._db.read())
 
-    def reserve_final(self, frozen):
+    def reserve_final(self, frozen) -> str:
         # Always acquire workspace then dedicated exposure lock. The coordinator
         # may already own controller.lock for its entire lifetime.
         with self._change() as state:
@@ -1027,8 +1155,10 @@ class EvidenceStore:
                 for token, prior in records.items():
                     if token == checked.exposure_token:
                         continue
-                    if any(
-                        wanted.intersection(b["lineage"]) for b in prior["datasets"]
+                    if self._overlaps_claim(
+                        wanted,
+                        pinned=any(row["data_sha256"] for row in record["datasets"]),
+                        prior=prior,
                     ):
                         raise ValueError(
                             "FINAL lineage exposed by another frozen study"
@@ -1036,7 +1166,7 @@ class EvidenceStore:
                 _immutable(records, checked.exposure_token, record)
             # A crash here leaves the shared entry authoritative and replayable.
             _immutable(state["exposure"], "frozen_hash", checked.hash)
-            return checked
+            return checked.exposure_token
 
 
 def export_dev_evidence(store, protocol, *, revision_id=None):

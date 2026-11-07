@@ -158,7 +158,7 @@ def _run_side(
     )
     ledger.start(ticket)
     # The native timeout starts here, after scheduler slot acquisition.
-    run_quality_side(
+    outcome = run_quality_side(
         binding.descriptor,
         checkout=checkout,
         side=side,
@@ -172,6 +172,7 @@ def _run_side(
         proposal_id=revision.proposal_id,
         attempt=identity.attempt,
     )
+    store.acknowledge_side(identity, outcome)
     receipt = store.record_side(identity, paths["worker_result_path"])
     if receipt.identity != identity:
         raise ValueError("store returned a receipt for another side")
@@ -192,6 +193,7 @@ def _cases(protocol, role):
 
 
 def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
+    store.check_lineage()
     _validate_revision(protocol, revision)
     if (role == "calibration") != (revision.kind == "stock_control") or role not in {
         "calibration",
@@ -254,6 +256,7 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
 
 
 def profile_development(*, protocol, source, scheduler, ledger, store):
+    store.check_lineage()
     revision = stock_control_revision(protocol, source)
     if scheduler.max_pairs > protocol.profile.max_parallel_pairs:
         raise ValueError("scheduler exceeds protocol pair cap")

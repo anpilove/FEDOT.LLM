@@ -161,8 +161,43 @@ def open_store(tmp_path, protocol, name="workspace"):
     )
 
 
+def parent_outcome(identity, paths, *, score=0.7, status="ok", return_code=0):
+    from fedotllm.agents.evolve.types import ScoreResult
+
+    raw = json.loads(Path(paths["worker_result_path"]).read_bytes())
+    return ScoreResult(
+        raw["task_id"],
+        status,
+        score,
+        seed=identity.seed,
+        metric_observations={
+            "worker_return_code": return_code,
+            "worker_elapsed_seconds": 2.3,
+            "metric_valid": status == "ok",
+            "worker_paths": paths,
+            **{
+                k: paths[k]
+                for k in (
+                    "worker_invocation_id",
+                    "worker_log_path",
+                    "worker_result_path",
+                )
+            },
+        },
+    )
+
+
 def write_worker_result(
-    store, revision, binding, seed, side, *, attempt=1, score=0.7, stage=None
+    store,
+    revision,
+    binding,
+    seed,
+    side,
+    *,
+    attempt=1,
+    score=0.7,
+    stage=None,
+    acknowledge=True,
 ):
     p = store.protocol
     identity = replace(
@@ -216,6 +251,8 @@ def write_worker_result(
     Path(paths["worker_spec_path"]).write_text(json.dumps(spec))
     Path(paths["worker_result_path"]).write_text(json.dumps(result))
     Path(paths["worker_log_path"]).write_text("private log\n")
+    if acknowledge:
+        store.acknowledge_side(identity, parent_outcome(identity, paths, score=score))
     return identity, paths
 
 
@@ -240,6 +277,7 @@ def test_profile_record_and_checked_export(tmp_path, laboratory):
     b = next(b for b in p.datasets if b.role == "dev")
     profile = train_profile(b, load_research_fold(prepare_data_contract(p, b))[1])
     store.record_train_profile(profile)
+    assert store.checked_train_profile() == {b.dataset_id: profile.to_dict()}
     receipt = store.record_side(identity, paths["worker_result_path"])
     assert (
         receipt.worker_seconds,
@@ -277,11 +315,12 @@ def test_profile_record_and_checked_export(tmp_path, laboratory):
     ],
 )
 def test_rejects_wrong_artifact_origin(tmp_path, laboratory, component, mutate):
-    store, identity, paths = profile_attempt(tmp_path, laboratory)
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
     path = Path(paths[component])
     payload = json.loads(path.read_text())
     mutate(payload)
     path.write_text(json.dumps(payload))
+    store.acknowledge_side(identity, parent_outcome(identity, paths))
     with pytest.raises(ValueError):
         store.record_side(identity, paths["worker_result_path"])
     assert evidence.export_dev_evidence(store, store.protocol).baseline_results == ()
@@ -300,7 +339,7 @@ def test_export_rechecks_physical_bytes(tmp_path, laboratory, component):
 
 
 def test_late_attempt_cannot_replace_active_attempt(tmp_path, laboratory):
-    store, old, paths = profile_attempt(tmp_path, laboratory)
+    store, old, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
     _, active, new_paths = profile_attempt(tmp_path, laboratory, attempt=2)
     with pytest.raises(ValueError, match="attempt"):
         store.record_side(old, paths["worker_result_path"])
@@ -312,7 +351,7 @@ def test_late_attempt_cannot_replace_active_attempt(tmp_path, laboratory):
 
 
 def test_native_failed_measurement_is_preserved(tmp_path, laboratory):
-    store, identity, paths = profile_attempt(tmp_path, laboratory)
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
     path = Path(paths["worker_result_path"])
     raw = json.loads(path.read_text())
     raw.update(
@@ -321,6 +360,9 @@ def test_native_failed_measurement_is_preserved(tmp_path, laboratory):
         metric_observations={"metric_valid": False, "search_ran": False},
     )
     path.write_text(json.dumps(raw))
+    store.acknowledge_side(
+        identity, parent_outcome(identity, paths, status="timeout", score=float("nan"))
+    )
     receipt = store.record_side(identity, path)
     assert (
         receipt.status,
@@ -402,33 +444,64 @@ def test_journal_admits_partial_dev_outcome_including_unpaired_side(
 
 @pytest.mark.parametrize("field", ["metric_valid", "search_ran", "was_tuned"])
 def test_success_requires_each_observed_flag(tmp_path, laboratory, field):
-    store, identity, paths = profile_attempt(tmp_path, laboratory)
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
     path = Path(paths["worker_result_path"])
     raw = json.loads(path.read_text())
     raw["metric_observations"].pop(field)
     path.write_text(json.dumps(raw))
+    store.acknowledge_side(identity, parent_outcome(identity, paths))
     with pytest.raises(ValueError):
         store.record_side(identity, path)
 
 
-def selected_study(tmp_path, laboratory, name="workspace", selected="r1"):
+def selected_study(
+    tmp_path, laboratory, name="workspace", selected="r1", *, with_diagnosis=False
+):
     p, source = laboratory
     store = open_store(tmp_path, p, name)
+    if with_diagnosis:
+        b = next(b for b in p.datasets if b.role == "dev")
+        profile = train_profile(b, load_research_fold(prepare_data_contract(p, b))[1])
+        store.record_train_profile(profile)
+        if with_diagnosis == "baseline":
+            i, paths = write_worker_result(
+                store,
+                runner.stock_control_revision(p, source),
+                b,
+                p.seeds[0],
+                "stock",
+                stage="profile_development",
+            )
+            store.record_side(i, paths["worker_result_path"])
     rev = register_patch(store, source, selected)
-    dev = next(b for b in p.datasets if b.role == "dev")
-    for seed in p.seeds:
-        for side in ("stock", "patch"):
-            i, paths = write_worker_result(store, rev, dev, seed, side)
-            store.record_side(i, paths["worker_result_path"])
-    row = store.record_dev_outcome(selected)
-    assert row["coverage"] == "complete"
-    assert hasattr(store, "seal_dev_memory"), "missing DEV seal"
-    store.seal_dev_memory()
-    sel = next(b for b in p.datasets if b.role == "selection")
-    for seed in p.seeds:
-        for side in ("stock", "patch"):
-            i, paths = write_worker_result(store, rev, sel, seed, side)
-            store.record_side(i, paths["worker_result_path"])
+    for role in ("dev", "selection"):
+        for binding in (b for b in p.datasets if b.role == role):
+            if role == "dev" and with_diagnosis:
+                continue
+            for seed in p.seeds:
+                for side in ("stock", "patch"):
+                    i, paths = write_worker_result(store, rev, binding, seed, side)
+                    store.record_side(i, paths["worker_result_path"])
+        if role == "dev":
+            diagnosis = None
+            if with_diagnosis:
+                from fedotllm.agents.evolve.research.protocol import DevDiagnosis
+
+                snapshot = evidence.export_dev_evidence(store, p, revision_id=selected)
+                diagnosis = DevDiagnosis(
+                    p.study_id,
+                    rev.proposal_id,
+                    p.hash,
+                    selected,
+                    snapshot.hash,
+                    "uncertain",
+                    (),
+                    (),
+                    "repeat",
+                )
+            row = store.record_dev_outcome(selected, diagnosis=diagnosis)
+            assert row["coverage"] == ("incomplete" if with_diagnosis else "complete")
+            store.seal_dev_memory()
     frozen = store.freeze(rev.revision_id, selection_digest=store.selection_digest())
     return store, rev, frozen
 
@@ -455,9 +528,9 @@ def test_final_requires_paid_exposure_and_real_selection(tmp_path, laboratory):
     with pytest.raises(ValueError):
         store.freeze(rev.revision_id, selection_digest="0" * 64)
     assert store.load_frozen() == frozen and store.load_exposed() is None
-    assert store.reserve_final(frozen) == frozen
+    assert store.reserve_final(frozen) == frozen.exposure_token
     assert store.load_exposed() == frozen
-    assert store.reserve_final(frozen) == frozen
+    assert store.reserve_final(frozen) == frozen.exposure_token
     with pytest.raises(ValueError):
         store.reserve_final(replace(frozen, exposure_token="foreign"))
 
@@ -555,7 +628,7 @@ def test_documented_checked_readers_share_dev_export(tmp_path, laboratory):
         receipt,
     )
     assert store.checked_dev_baseline_results() == (receipt,)
-    assert store.checked_proposal_id() is None and store.checked_train_profile() == ()
+    assert store.checked_proposal_id() is None and store.checked_train_profile() == {}
     assert (
         store.dev_memory_digest()
         == evidence.export_dev_evidence(store, store.protocol).memory_digest
@@ -730,8 +803,9 @@ def test_exposed_group_cannot_be_renamed_as_dev_in_new_protocol(tmp_path, labora
         )
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
 def test_native_profile_reserves_starts_records_and_reconciles(
-    tmp_path, laboratory, monkeypatch
+    tmp_path, laboratory, monkeypatch, exit_code
 ):
     import sys
     from fedotllm.agents.evolve.evaluation import fedot_quality
@@ -769,7 +843,7 @@ def test_native_profile_reserves_starts_records_and_reconciles(
         )
         Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(raw))
         Path(log_path).write_text("physical integration fixture\n")
-        return WorkerOutcome(0, "", "")
+        return WorkerOutcome(exit_code, "", "")
 
     monkeypatch.setattr(fedot_quality, "fedot_python", lambda *a: sys.executable)
     monkeypatch.setattr(
@@ -785,8 +859,19 @@ def test_native_profile_reserves_starts_records_and_reconciles(
     )
     rows = store.checked_dev_baseline_results()
     snapshot = ledger.snapshot()
+    for row in rows:
+        if exit_code:
+            assert (row.status, row.metric_valid, row.metric) == (
+                "invalid",
+                False,
+                None,
+            )
+        else:
+            assert (row.status, row.metric_valid, row.metric) == ("ok", True, 0.85)
+        assert json.loads(row.result_path.read_text())["score"] == 0.85
     assert [r.identity.seed for r in rows] == [11, 23, 42]
-    assert snapshot["physical_starts"] == 3 and snapshot["spent"]["worker_seconds"] == 6
+    assert snapshot["physical_starts"] == 3
+    assert snapshot["spent"]["worker_seconds"] == sum(r.worker_seconds for r in rows)
     assert {r.hash for r in rows} == {
         t["receipt_hash"] for t in snapshot["tickets"].values()
     }
@@ -836,7 +921,7 @@ def test_human_proof_links_all_three_physical_artifacts(tmp_path, laboratory):
 
 
 def test_superseded_ticket_cannot_reauthorize_previous_plan(tmp_path, laboratory):
-    store, old, paths = profile_attempt(tmp_path, laboratory)
+    store, old, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
     profile_attempt(tmp_path, laboratory, attempt=2)
     from fedotllm.agents.evolve.research.protocol import Ticket
 
@@ -869,7 +954,7 @@ def test_crash_between_shared_exposure_and_workspace_ack_requires_exact_replay(
     final = next(b for b in store.protocol.datasets if b.role == "final")
     with pytest.raises(ValueError, match="expos"):
         write_worker_result(store, rev, final, 11, "stock")
-    assert store.reserve_final(frozen) == frozen
+    assert store.reserve_final(frozen) == frozen.exposure_token
     assert store.load_exposed() == frozen
 
 
@@ -883,3 +968,250 @@ def test_dangling_exposure_registry_fails_closed_on_readonly_preflight(
     )
     with pytest.raises(ValueError):
         store.check_lineage()
+
+
+def test_recovery_cannot_admit_worker_bytes_without_parent_completion(
+    tmp_path, laboratory
+):
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
+    reopened = open_store(tmp_path, store.protocol)
+    with pytest.raises(ValueError, match="completion"):
+        reopened.record_side(identity, paths["worker_result_path"])
+    assert reopened.checked_dev_baseline_results() == ()
+    ledger = BudgetLedger(store.workspace / "test-ledger", store.protocol)
+    assert ledger.snapshot()["tickets"][identity.hash]["state"] == "started"
+
+
+@pytest.mark.parametrize("already_reserved", [False, True])
+@pytest.mark.parametrize("dependency", ["baseline", "profile"])
+def test_exposure_reopens_sealed_diagnosis_dependencies(
+    tmp_path, laboratory, dependency, already_reserved
+):
+    store, _, frozen = selected_study(tmp_path, laboratory, with_diagnosis=dependency)
+    if already_reserved:
+        store.reserve_final(frozen)
+    if dependency == "baseline":
+        path = store.checked_dev_baseline_results()[0].worker_log_path
+    else:
+        manifest = next(
+            b.manifest_path for b in store.protocol.datasets if b.role == "dev"
+        )
+        path = Path(json.loads(manifest.read_text())["assets"][0]["path"])
+    with path.open("a") as handle:
+        handle.write(" ")
+    with pytest.raises(ValueError):
+        if already_reserved:
+            store.load_exposed()
+        else:
+            store.reserve_final(frozen)
+    if not already_reserved:
+        assert not (store.control_root / "research-final-exposure.json").exists()
+
+
+def with_pinned_series(laboratory, directory, suffix, shared_role):
+    import hashlib
+    from fedotllm.agents.evolve.evaluation.quality_registry import (
+        load_quality_registry,
+        QualityDataset,
+    )
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+    from tests.unit.agents.research.data_utils import make_manifest
+    from dataclasses import asdict
+
+    p, source = laboratory
+    directory.mkdir()
+    native = next(
+        d for d in load_quality_registry().datasets if d.source == "fedot_local_ts"
+    )
+    raw = p.to_dict()
+    raw["policy"]["guards"] = [
+        {"problem": native.problem, "metric": native.metric, "max_loss": 1}
+    ]
+    bindings = []
+    for j, b in enumerate(raw["datasets"]):
+        role = b["role"]
+        primary = QualityDataset(**b["descriptor"])
+        primary = replace(
+            primary,
+            task_id=f"primary-{suffix}-{role}",
+            name=f"primary-{suffix}-{role}",
+            openml_task=j + 1000 * (suffix + 1),
+            openml_data=j + 1000 * (suffix + 1),
+        )
+        guard = replace(
+            native,
+            task_id=f"task-{suffix}-{role}",
+            ts_dataset=f"series-{suffix}-{role}",
+            name=f"guard-{suffix}-{role}",
+            data_sha256=native.data_sha256
+            if role == shared_role
+            else hashlib.sha256(f"other-{suffix}-{role}".encode()).hexdigest(),
+        )
+        for purpose, desc in [("primary", primary), ("guard", guard)]:
+            new_id = desc.task_id
+            path = directory / (new_id + ".json")
+            split = make_manifest(path, desc, prepared_fold(), role)
+            bindings.append(
+                dict(
+                    b,
+                    dataset_id=new_id,
+                    group_id=new_id,
+                    source_id=new_id,
+                    descriptor=asdict(desc),
+                    purpose=purpose,
+                    split_digest=split,
+                    manifest_path=str(path),
+                    manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+    raw["datasets"] = bindings
+    path = directory / "protocol.json"
+    path.write_text(json.dumps(raw))
+    return load_protocol(path), source
+
+
+@pytest.mark.parametrize("second_role", ["dev", "final"])
+def test_registry_blocks_renamed_checksum_pinned_time_series(
+    tmp_path, laboratory, second_role
+):
+    a = with_pinned_series(laboratory, tmp_path / "assets-a", 1, "final")
+    b = with_pinned_series(laboratory, tmp_path / "assets-b", 2, second_role)
+    first, _, frozen = selected_study(tmp_path, a, "a")
+    first.reserve_final(frozen)
+    if second_role == "dev":
+        second = open_store(tmp_path, b[0], "b")
+        with pytest.raises(ValueError, match="expos"):
+            second.check_lineage()
+    else:
+        second, _, other = selected_study(tmp_path, b, "b")
+        with pytest.raises(ValueError, match="expos"):
+            second.reserve_final(other)
+
+
+def test_protocol_rejects_pinned_checksum_alias_before_any_data_load(
+    tmp_path, laboratory
+):
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+
+    protocol, _ = with_pinned_series(laboratory, tmp_path / "pin", 1, "final")
+    data = protocol.to_dict()
+    dev = next(
+        b for b in data["datasets"] if b["purpose"] == "guard" and b["role"] == "dev"
+    )
+    final = next(
+        b for b in data["datasets"] if b["purpose"] == "guard" and b["role"] == "final"
+    )
+    dev["descriptor"]["data_sha256"] = final["descriptor"]["data_sha256"]
+    path = tmp_path / "duplicate-pin.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="checksum"):
+        load_protocol(path)
+
+
+def test_completed_unrecorded_attempt_cannot_be_replaced(tmp_path, laboratory):
+    store, identity, paths = profile_attempt(tmp_path, laboratory)
+    with pytest.raises(ValueError, match="attempt"):
+        profile_attempt(tmp_path, laboratory, attempt=2)
+    assert store.record_side(identity, paths["worker_result_path"]).metric == 0.7
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "worker_return_code",
+        "worker_elapsed_seconds",
+        "worker_invocation_id",
+        "worker_result_path",
+    ],
+)
+def test_native_acknowledgment_requires_parent_origin_and_measured_duration(
+    tmp_path, laboratory, key
+):
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
+    parent = parent_outcome(identity, paths)
+    parent.metric_observations.pop(key)
+    with pytest.raises(ValueError):
+        store.acknowledge_side(identity, parent)
+    with pytest.raises(ValueError, match="completion"):
+        store.record_side(identity, paths["worker_result_path"])
+
+
+def test_acknowledged_bytes_are_pinned_across_recovery_and_charge_parent_duration(
+    tmp_path, laboratory
+):
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
+    parent = parent_outcome(identity, paths)
+    parent.metric_observations["worker_elapsed_seconds"] = 7.1
+    store.acknowledge_side(identity, parent)
+    reopened = open_store(tmp_path, store.protocol)
+    receipt = reopened.record_side(identity, paths["worker_result_path"])
+    assert receipt.worker_seconds == 8 and receipt.queue_seconds == 4.5
+    proof = reopened.checked_artifacts(identity)["completion"]
+    assert (
+        proof["worker_elapsed_seconds"] == 7.1
+        and proof["worker_invocation_id"] == paths["worker_invocation_id"]
+    )
+    changed = parent_outcome(identity, paths)
+    with pytest.raises(ValueError, match="immutable"):
+        reopened.acknowledge_side(identity, changed)
+
+
+def test_pinned_candidate_refuses_registry_without_historical_checksum_proof(
+    tmp_path, laboratory
+):
+    from fedotllm.agents.evolve.research.protocol import canonical_digest
+
+    a = with_pinned_series(laboratory, tmp_path / "assets-old", 1, "final")
+    b = with_pinned_series(laboratory, tmp_path / "assets-new", 2, "final")
+    first, _, frozen = selected_study(tmp_path, a, "a")
+    first.reserve_final(frozen)
+    path = first.control_root / "research-final-exposure.json"
+    old = json.loads(path.read_bytes())
+    for row in old["records"][frozen.exposure_token]["datasets"]:
+        row.pop("data_sha256", None)
+        descriptor = next(
+            x.descriptor for x in a[0].datasets if x.dataset_id == row["dataset_id"]
+        )
+        if descriptor.data_sha256:
+            digest = canonical_digest(
+                {"kind": "data_sha256", "id": descriptor.data_sha256}
+            )
+            row["lineage"].remove(digest)
+    old["digest"] = canonical_digest({"owner": old["owner"], "records": old["records"]})
+    path.write_text(json.dumps(old))
+    second = open_store(tmp_path, b[0], "b")
+    with pytest.raises(ValueError, match="checksum"):
+        second.check_lineage()
+
+
+def test_runner_refuses_known_exposed_alias_before_opening_any_fold(
+    tmp_path, laboratory, monkeypatch
+):
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    a = with_pinned_series(laboratory, tmp_path / "old-data", 1, "final")
+    b = with_pinned_series(laboratory, tmp_path / "new-data", 2, "dev")
+    first, _, frozen = selected_study(tmp_path, a, "a")
+    first.reserve_final(frozen)
+    second = open_store(tmp_path, b[0], "b")
+    monkeypatch.setattr(
+        runner,
+        "prepare_data_contract",
+        lambda *a, **kw: pytest.fail("opened exposed study data before preflight"),
+    )
+    scheduler = SharedPairScheduler(1)
+    ledger = BudgetLedger(tmp_path / "control" / "new-ledger", b[0])
+    with pytest.raises(ValueError, match="expos"):
+        runner.profile_development(
+            protocol=b[0], source=b[1], scheduler=scheduler, ledger=ledger, store=second
+        )
+    with pytest.raises(ValueError, match="expos"):
+        runner.evaluate_pairs(
+            protocol=b[0],
+            revision=runner.stock_control_revision(b[0], b[1]),
+            role="calibration",
+            scheduler=scheduler,
+            ledger=ledger,
+            store=second,
+        )
+    assert ledger.snapshot()["physical_starts"] == 0

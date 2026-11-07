@@ -137,15 +137,24 @@ def test_nonclassification_split_obeys_problem(
             forecast_horizon=12 if problem == "ts_forecasting" else 0,
         )
         if problem == "ts_forecasting":
+            series_path = tmp_path / f"{name}.csv"
+            values = (
+                np.concatenate((prepared_fold["y_train"], prepared_fold["y_test"]))
+                + index
+                - 1
+            )
+            series_path.write_text(
+                "value\n" + "".join(f"{value}\n" for value in values)
+            )
             descriptor = replace(
                 descriptor,
                 source="fedot_local_ts",
                 openml_data=0,
                 openml_task=0,
                 ts_dataset=("temperature", "traffic", "economic", "arctic")[index],
-                data_path=str(tmp_path / f"{name}.csv"),
+                data_path=series_path.name,
                 target="value",
-                data_sha256="a" * 64,
+                data_sha256=hashlib.sha256(series_path.read_bytes()).hexdigest(),
             )
         path = tmp_path / f"{name}.json"
         split_digest = make_manifest(path, descriptor, prepared_fold, role)
