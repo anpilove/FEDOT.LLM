@@ -492,3 +492,168 @@ def test_confirmation_rejects_calibration_with_wrong_group_count(confirmation_fa
     assert (
         confirm_revision(protocol, frozen, calibration, rows).status == "not_evaluated"
     )
+
+
+@pytest.mark.parametrize("patch_metric,cleared", [(0.495, True), (0.494, False)])
+def test_primary_hard_loss_limit_does_not_use_statistical_tolerance(
+    matrix_factory, patch_metric, cleared
+):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+
+    base, make = matrix_factory
+    protocol = replace(base, policy=replace(base.policy, tol=0.002))
+    rows = []
+    for row in make("calibration", "r0"):
+
+        def bind(receipt):
+            return replace(
+                receipt, identity=replace(receipt.identity, protocol_hash=protocol.hash)
+            )
+
+        rows.append(replace(row, stock=bind(row.stock), patch=bind(row.patch)))
+    rows[0] = replace(rows[0], patch=replace(rows[0].patch, metric=patch_metric))
+    assert assess_batch(protocol, tuple(rows)).guards_cleared is cleared
+
+
+@pytest.mark.parametrize("patch_metric,cleared", [(10.005, True), (10.006, False)])
+def test_guard_hard_loss_limit_does_not_use_statistical_tolerance(
+    matrix_factory, patch_metric, cleared
+):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+    from fedotllm.agents.evolve.research.protocol import GuardPolicy
+
+    base, make = matrix_factory
+    changed = set()
+    bindings = []
+    for binding in base.datasets:
+        if binding.role not in changed:
+            changed.add(binding.role)
+            binding = replace(
+                binding,
+                purpose="guard",
+                descriptor=replace(
+                    binding.descriptor,
+                    problem="regression",
+                    metric="rmse",
+                    higher_is_better=False,
+                ),
+            )
+        bindings.append(binding)
+    protocol = replace(
+        base,
+        datasets=tuple(bindings),
+        policy=replace(
+            base.policy, tol=0.002, guards=(GuardPolicy("regression", "rmse", 0.005),)
+        ),
+    )
+    rows = []
+    for row in make("calibration", "r0"):
+        guard = row.stock.identity.dataset_id == bindings[0].dataset_id
+
+        def bind(receipt, metric):
+            return replace(
+                receipt,
+                identity=replace(receipt.identity, protocol_hash=protocol.hash),
+                problem="regression" if guard else receipt.problem,
+                metric_name="rmse" if guard else receipt.metric_name,
+                metric=metric if guard else receipt.metric,
+            )
+
+        rows.append(
+            replace(
+                row, stock=bind(row.stock, 10.0), patch=bind(row.patch, patch_metric)
+            )
+        )
+    assert assess_batch(protocol, tuple(rows)).guards_cleared is cleared
+
+
+def test_selection_uses_lexical_tie_for_permuted_seed_effects(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import select_revision
+
+    protocol, make = matrix_factory
+
+    def set_effects(rows, effects):
+        return tuple(
+            replace(
+                row,
+                stock=replace(row.stock, metric=0.0),
+                patch=replace(row.patch, metric=effects[i % 3]),
+            )
+            for i, row in enumerate(rows)
+        )
+
+    r1 = set_effects(make("selection", "r1"), (0.3, 0.2, 0.1))
+    r2 = set_effects(make("selection", "r2"), (0.1, 0.2, 0.3))
+    assert select_revision(protocol, r1 + r2) == "r1"
+
+
+def test_selection_uses_lexical_tie_for_permuted_group_effects(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import select_revision
+
+    base, make = matrix_factory
+    original = next(b for b in base.datasets if b.role == "selection")
+    descriptor = replace(
+        original.descriptor,
+        task_id="third-selection",
+        openml_task=98765,
+        openml_data=98766,
+    )
+    third = replace(
+        original,
+        dataset_id="third-selection",
+        group_id="third-selection",
+        source_id="third-selection",
+        split_digest="1" * 64,
+        descriptor=descriptor,
+    )
+    protocol = replace(base, datasets=base.datasets + (third,))
+
+    def rows_for(revision, effects):
+        rows = list(make("selection", revision))
+        for row in rows[:3]:
+
+            def new_identity(receipt):
+                return replace(
+                    receipt,
+                    identity=replace(
+                        receipt.identity,
+                        dataset_id=third.dataset_id,
+                        group_id=third.group_id,
+                        split_digest=third.split_digest,
+                    ),
+                )
+
+            rows.append(
+                replace(
+                    row, stock=new_identity(row.stock), patch=new_identity(row.patch)
+                )
+            )
+        groups = {
+            name: effects[i]
+            for i, name in enumerate(sorted({r.stock.identity.group_id for r in rows}))
+        }
+        result = []
+        for row in rows:
+
+            def update(receipt, metric):
+                return replace(
+                    receipt,
+                    identity=replace(receipt.identity, protocol_hash=protocol.hash),
+                    metric=metric,
+                )
+
+            result.append(
+                replace(
+                    row,
+                    stock=update(row.stock, 0.0),
+                    patch=update(row.patch, groups[row.stock.identity.group_id]),
+                )
+            )
+        return tuple(result)
+
+    assert (
+        select_revision(
+            protocol, rows_for("r1", (0.3, 0.2, 0.1)) + rows_for("r2", (0.1, 0.2, 0.3))
+        )
+        == "r1"
+    )

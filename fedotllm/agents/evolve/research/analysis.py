@@ -65,6 +65,15 @@ def assess_effects(
     )
 
 
+def _exceeds_loss(delta, limit, stock, patch):
+    # Account only for half-ULP input representation and subtraction rounding,
+    # independently of the statistical tolerance used by the sign tests.
+    rounding = (
+        math.ulp(stock) + math.ulp(patch) + math.ulp(limit) + math.ulp(delta)
+    ) / 2
+    return -delta > limit + rounding
+
+
 def _matrix(protocol, observations, *, reverse=False):
     """Validate one complete role/revision matrix and derive group effects."""
     import hashlib
@@ -156,7 +165,9 @@ def _matrix(protocol, observations, *, reverse=False):
             delta = -delta
         if binding.purpose == "primary":
             deltas.setdefault(binding.group_id, []).append(delta)
-            if delta < -protocol.policy.max_pair_loss - protocol.policy.tol:
+            if _exceeds_loss(
+                delta, protocol.policy.max_pair_loss, row.stock.metric, row.patch.metric
+            ):
                 guards_cleared = False
         else:
             guard = next(
@@ -165,12 +176,12 @@ def _matrix(protocol, observations, *, reverse=False):
                 if (g.problem, g.metric)
                 == (binding.descriptor.problem, binding.descriptor.metric)
             )
-            if delta < -guard.max_loss - protocol.policy.tol:
+            if _exceeds_loss(delta, guard.max_loss, row.stock.metric, row.patch.metric):
                 guards_cleared = False
     if seen != expected or not deltas:
         raise ValueError("incomplete matrix")
     return tuple(
-        sum(deltas[group]) / len(deltas[group]) for group in sorted(deltas)
+        math.fsum(deltas[group]) / len(deltas[group]) for group in sorted(deltas)
     ), guards_cleared
 
 
@@ -232,7 +243,7 @@ def select_revision(protocol, observations):
         except (ValueError, TypeError):
             return None
         if guards:
-            scores.append((revision, sum(deltas) / len(deltas)))
+            scores.append((revision, math.fsum(deltas) / len(deltas)))
     return min(scores, key=lambda item: (-item[1], item[0]))[0] if scores else None
 
 
