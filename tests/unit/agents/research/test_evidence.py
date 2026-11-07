@@ -810,7 +810,9 @@ def test_exposed_group_cannot_be_renamed_as_dev_in_new_protocol(tmp_path, labora
         )
 
 
-def install_external_worker(monkeypatch, *, exit_code=0):
+def install_external_worker(
+    monkeypatch, *, exit_code=0, deadline=None, worker_timeout=False
+):
     import sys
     from fedotllm.agents.evolve.evaluation import fedot_quality
     from fedotllm.agents.evolve.execution.process import WorkerOutcome
@@ -840,9 +842,17 @@ def install_external_worker(monkeypatch, *, exit_code=0):
                 "was_tuned": True,
             },
         )
+        if worker_timeout:
+            raw.update(
+                status="timeout",
+                score=None,
+                metric_observations={"metric_valid": False, "search_ran": False},
+            )
         Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps(raw))
         Path(log_path).write_text("physical integration fixture\n")
-        return WorkerOutcome(exit_code, "", "")
+        return WorkerOutcome(
+            exit_code, "", "", timed_out=deadline is not None, timeout_kind=deadline
+        )
 
     monkeypatch.setattr(fedot_quality, "fedot_python", lambda *a: sys.executable)
     monkeypatch.setattr(
@@ -1445,3 +1455,169 @@ def test_matching_false_worker_flags_survive_recovery_and_legacy_ack_fails_close
     state_path.write_text(json.dumps(state))
     with pytest.raises(ValueError, match="attestation"):
         reopened.checked_dev_baseline_results()
+
+
+@pytest.mark.parametrize("kind", ["task_timeout", "watchdog_timeout"])
+def test_native_terminal_timeout_vetoes_valid_worker_and_reconciles_measured_time(
+    tmp_path, laboratory, monkeypatch, kind
+):
+    import hashlib
+    import math
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    protocol, source = laboratory
+    store = open_store(tmp_path, protocol)
+    ledger = BudgetLedger(store.control_root / "ledger", protocol)
+    install_external_worker(monkeypatch, exit_code=-9, deadline=kind)
+    scheduler = SharedPairScheduler(2)
+    try:
+        runner.profile_development(
+            protocol=protocol,
+            source=source,
+            scheduler=scheduler,
+            ledger=ledger,
+            store=store,
+        )
+    finally:
+        scheduler.shutdown()
+    reopened = open_store(tmp_path, protocol)
+    rows = reopened.checked_dev_baseline_results()
+    assert [r.identity.seed for r in rows] == [11, 23, 42]
+    snapshot = ledger.snapshot()
+    for r in rows:
+        assert (r.status, r.metric, r.metric_valid, r.search_ran, r.was_tuned) == (
+            "timeout",
+            None,
+            False,
+            False,
+            None,
+        )
+        assert json.loads(r.result_path.read_bytes())["score"] == 0.85
+        proof = reopened.checked_artifacts(r.identity)["completion"]
+        terminal = proof["parent_timeout"]
+        manifest_path = r.result_path.with_suffix(".timeout.json")
+        manifest = json.loads(manifest_path.read_bytes())
+        assert (
+            terminal["manifest_sha256"]
+            == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        )
+        assert terminal["timeout_kind"] == kind
+        assert proof["worker_invocation_id"] == manifest["worker_invocation_id"]
+        assert proof["return_code"] == manifest["worker_return_code"] == -9
+        assert proof["worker_elapsed_seconds"] == manifest["worker_elapsed_seconds"] > 0
+        assert r.worker_seconds == math.ceil(manifest["worker_elapsed_seconds"])
+        assert snapshot["tickets"][r.identity.hash]["receipt_hash"] == r.hash
+    assert snapshot["spent"]["worker_seconds"] == sum(r.worker_seconds for r in rows)
+    with rows[0].result_path.with_suffix(".timeout.json").open("a") as handle:
+        handle.write(" ")
+    with pytest.raises(ValueError):
+        reopened.checked_dev_baseline_results()
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "absent",
+        "nonce",
+        "return_code",
+        "elapsed",
+        "identity",
+        "result_path",
+        "metric_valid",
+        "kind",
+        "wrong_budget",
+        "absent_spec",
+        "absent_worker_result",
+        "absent_log",
+    ],
+)
+def test_native_deadline_needs_its_own_manifest_even_if_worker_flags_already_match(
+    tmp_path, laboratory, monkeypatch, damage
+):
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    protocol, source = laboratory
+    store = open_store(tmp_path, protocol)
+    ledger = BudgetLedger(store.control_root / "ledger", protocol)
+    install_external_worker(
+        monkeypatch, exit_code=-9, deadline="task_timeout", worker_timeout=True
+    )
+    write = fedot_quality.write_json_atomic
+
+    def damage_manifest(path, raw):
+        assert raw["event"] == "quality_worker_parent_timeout"
+        if damage == "absent":
+            return
+        if damage == "nonce":
+            raw["worker_invocation_id"] = "0" * 32
+        elif damage == "return_code":
+            raw["worker_return_code"] = 0
+        elif damage == "elapsed":
+            raw["worker_elapsed_seconds"] += 7
+        elif damage == "identity":
+            raw["evaluation_identity"] = dict(raw["evaluation_identity"], seed=999)
+        elif damage == "result_path":
+            raw["worker_result_path"] = "/foreign/result.json"
+        elif damage == "metric_valid":
+            raw["metric_valid"] = True
+        elif damage == "kind":
+            raw["timeout_kind"] = "watchdog_timeout"
+        elif damage == "wrong_budget":
+            raw["worker_timeout_budget_seconds"] = 1
+        elif damage in {"absent_spec", "absent_worker_result", "absent_log"}:
+            key = {
+                "absent_spec": "worker_spec_path",
+                "absent_worker_result": "worker_result_path",
+                "absent_log": "worker_log_path",
+            }[damage]
+            Path(raw[key]).unlink()
+        write(path, raw)
+
+    monkeypatch.setattr(fedot_quality, "write_json_atomic", damage_manifest)
+    scheduler = SharedPairScheduler(1)
+    try:
+        with pytest.raises(ValueError):
+            runner.profile_development(
+                protocol=protocol,
+                source=source,
+                scheduler=scheduler,
+                ledger=ledger,
+                store=store,
+            )
+    finally:
+        scheduler.shutdown()
+    assert store.checked_dev_baseline_results() == ()
+    assert ledger.snapshot()["physical_starts"] > 0
+    assert all(t["state"] == "started" for t in ledger.snapshot()["tickets"].values())
+
+
+def test_legacy_timeout_without_explicit_parent_or_worker_origin_cannot_recover(
+    tmp_path, laboratory
+):
+    from fedotllm.agents.evolve.research.protocol import canonical_digest
+
+    store, identity, paths = profile_attempt(tmp_path, laboratory, acknowledge=False)
+    path = Path(paths["worker_result_path"])
+    raw = json.loads(path.read_bytes())
+    raw.update(
+        status="timeout",
+        score=None,
+        metric_observations={"metric_valid": False, "search_ran": False},
+    )
+    path.write_text(json.dumps(raw))
+    store.acknowledge_side(
+        identity, parent_outcome(identity, paths, status="timeout", score=float("nan"))
+    )
+    # Previous implementations could accept a parent deadline without checking
+    # its manifest if worker flags coincidentally matched the parent's veto.
+    state_path = store.workspace / "research-evidence.json"
+    envelope = json.loads(state_path.read_bytes())
+    envelope["records"]["completions"][identity.hash].pop("parent_timeout", None)
+    envelope["digest"] = canonical_digest(
+        {"owner": envelope["owner"], "records": envelope["records"]}
+    )
+    state_path.write_text(json.dumps(envelope))
+    reopened = open_store(tmp_path, store.protocol)
+    with pytest.raises(ValueError, match="timeout"):
+        reopened.record_side(identity, path)

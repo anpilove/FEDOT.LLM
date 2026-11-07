@@ -494,6 +494,89 @@ class EvidenceStore:
             _immutable(state["plans"], identity.hash, plan)
             self._active(state, identity)
 
+    def _terminal_timeout(self, identity, binding, paths, outcome, worker_elapsed):
+        """Authenticate the native parent's separate terminal veto, not the worker's metric."""
+        obs = outcome.metric_observations
+        kind = obs.get("timeout_kind")
+        if (
+            outcome.status != "timeout"
+            or obs.get("failure_kind") != "timeout"
+            or obs.get("metric_outcome") != "not_measured"
+            or kind not in {"task_timeout", "watchdog_timeout"}
+            or obs.get("timeout_manifest_path") != paths["timeout_manifest_path"]
+            or "timeout_manifest_write_error" in obs
+            or "worker_elapsed_seconds" not in obs
+            or _worker_attestations(obs, "timeout")
+            != {"metric_valid": False, "search_ran": False, "was_tuned": None}
+        ):
+            raise ValueError("missing or inconsistent native terminal timeout evidence")
+        side_elapsed = obs.get("side_elapsed_seconds")
+        if (
+            type(side_elapsed) not in (int, float)
+            or not math.isfinite(side_elapsed)
+            or side_elapsed < worker_elapsed
+        ):
+            raise ValueError("invalid parent timeout elapsed time")
+        worker_budget = obs.get("worker_timeout_budget_seconds")
+        if (
+            type(worker_budget) not in (int, float)
+            or not math.isfinite(worker_budget)
+            or not 0 <= worker_budget <= self.protocol.profile.timeout_seconds
+        ):
+            raise ValueError("invalid parent timeout worker budget")
+        manifest_bytes = _artifact(paths["timeout_manifest_path"])
+        manifest = _json(manifest_bytes)
+        expected = {
+            "schema_version": 1,
+            "event": "quality_worker_parent_timeout",
+            "status": "timeout",
+            "failure_kind": "timeout",
+            "metric_outcome": "not_measured",
+            "metric_valid": False,
+            "timeout_kind": kind,
+            "worker_return_code": obs["worker_return_code"],
+            "worker_elapsed_seconds": worker_elapsed,
+            "side_elapsed_seconds": side_elapsed,
+            "worker_timeout_budget_seconds": worker_budget,
+            "side_timeout_seconds": float(self.protocol.profile.timeout_seconds),
+            "watchdog_timeout_seconds": float(self.protocol.profile.watchdog_seconds),
+            "evaluation_identity": identity.to_dict(),
+            "proposal_id": identity.proposal_id,
+            "side": identity.side,
+            "attempt": identity.attempt,
+            "attempt_id": paths["attempt_id"],
+            "worker_invocation_id": paths["worker_invocation_id"],
+            "task_id": binding.descriptor.task_id,
+            "source_dataset": binding.descriptor.task_id,
+            "registry_identity": registry_for_case(
+                self.protocol, binding, identity.seed
+            ).identity,
+            **{
+                k: paths[k]
+                for k in (
+                    "worker_spec_path",
+                    "worker_result_path",
+                    "worker_log_path",
+                    "stage_status_path",
+                    "stack_trace_path",
+                )
+            },
+        }
+        if (
+            not isinstance(manifest, dict)
+            or not set(expected) <= manifest.keys()
+            or canonical_digest({k: manifest[k] for k in expected})
+            != canonical_digest(expected)
+        ):
+            raise ValueError(
+                "terminal timeout manifest conflicts with planned invocation or native outcome"
+            )
+        return {
+            "manifest_path": paths["timeout_manifest_path"],
+            "manifest_sha256": _digest_bytes(manifest_bytes),
+            "timeout_kind": kind,
+        }
+
     def acknowledge_side(
         self, identity: ExperimentIdentity, outcome: ScoreResult
     ) -> None:
@@ -548,12 +631,24 @@ class EvidenceStore:
                 raise ValueError(
                     "successful completion requires a clean exit and valid native metric"
                 )
-            attestations = _worker_attestations(obs, outcome.status)
             result_bytes = _artifact(paths["worker_result_path"])
             raw = _json(result_bytes)
-            if not isinstance(raw, dict) or attestations != _worker_attestations(
+            if not isinstance(raw, dict):
+                raise ValueError("invalid native worker result")
+            attestations = _worker_attestations(
                 raw.get("metric_observations"), raw.get("status")
+            )
+            terminal = None
+            if (
+                "timeout_manifest_path" in obs
+                or obs.get("failure_kind") == "timeout"
+                or "timeout_kind" in obs
+                or (outcome.status == "timeout" and raw.get("status") != "timeout")
             ):
+                terminal = self._terminal_timeout(
+                    identity, binding, paths, outcome, elapsed
+                )
+            elif _worker_attestations(obs, outcome.status) != attestations:
                 raise ValueError("native parent and worker attestations differ")
             completion = {
                 "identity_hash": identity.hash,
@@ -574,6 +669,10 @@ class EvidenceStore:
                     ),
                 },
             }
+            if outcome.status == "timeout":
+                # None distinguishes a checked worker budget timeout from old
+                # timeout records that never established the origin of the veto.
+                completion["parent_timeout"] = terminal
             _immutable(state.setdefault("completions", {}), identity.hash, completion)
 
     def _physical(self, state, identity, result_path, exposed):
@@ -683,7 +782,31 @@ class EvidenceStore:
             exposure_token=exposed.exposure_token if exposed is not None else None,
             **attestations,
         )
-        if completion["status"] == "ok":
+        terminal = completion.get("parent_timeout")
+        if completion["status"] == "timeout" and (
+            "parent_timeout" not in completion
+            or (terminal is None and status != "timeout")
+        ):
+            raise ValueError("missing checked native timeout origin")
+        if terminal is not None:
+            if (
+                completion["status"] != "timeout"
+                or terminal["manifest_path"] != paths["timeout_manifest_path"]
+                or _digest_bytes(_artifact(paths["timeout_manifest_path"]))
+                != terminal["manifest_sha256"]
+            ):
+                raise ValueError("terminal timeout manifest proof changed")
+            # The process deadline is authoritative even if the child wrote a
+            # valid metric before hanging during shutdown.
+            receipt = replace(
+                receipt,
+                status="timeout",
+                metric=None,
+                metric_valid=False,
+                search_ran=False,
+                was_tuned=None,
+            )
+        elif completion["status"] == "ok":
             if (
                 receipt.status != "ok"
                 or not receipt.metric_valid
