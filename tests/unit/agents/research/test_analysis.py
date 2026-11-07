@@ -98,3 +98,397 @@ def test_parallel_assessments_preserve_immutable_inputs(policy):
     )
     assert policy == original_policy
     assert deltas == (0.02,) * 9 + (0.0,)
+
+
+@pytest.fixture
+def matrix_factory(protocol_file, identity_factory, tmp_path):
+    from fedotllm.agents.evolve.research.protocol import (
+        PairedObservation,
+        Receipt,
+        load_protocol,
+    )
+    import hashlib
+
+    protocol = load_protocol(protocol_file)
+
+    def make(role, revision="r1", delta=0.0):
+        rows = []
+        for binding in protocol.datasets:
+            if binding.role != role:
+                continue
+            for seed in protocol.seeds:
+                patch_hash = (
+                    hashlib.sha256(
+                        ("stock-control:" + protocol.source_hash).encode()
+                    ).hexdigest()
+                    if revision == "r0"
+                    else "d" * 64
+                )
+                fields = dict(
+                    binding=binding,
+                    seed=seed,
+                    revision_id=revision,
+                    proposal_id=None if revision == "r0" else "p1",
+                    patch_hash=patch_hash,
+                    stage=role,
+                )
+
+                def side(name, metric):
+                    identity = identity_factory(
+                        side=name,
+                        checkout_hash=(
+                            protocol.source_hash
+                            if name == "stock" or revision == "r0"
+                            else "e" * 64
+                        ),
+                        **fields,
+                    )
+                    return Receipt(
+                        identity=identity,
+                        result_path=tmp_path / (name + "-result"),
+                        result_sha256="f" * 64,
+                        worker_log_path=tmp_path / (name + "-log"),
+                        worker_log_sha256="f" * 64,
+                        metric=metric,
+                        search_ran=True,
+                        was_tuned=True,
+                        worker_seconds=1,
+                        queue_seconds=0,
+                        metric_valid=True,
+                        problem="classification",
+                        metric_name="roc_auc",
+                    )
+
+                rows.append(
+                    PairedObservation(side("stock", 0.5), side("patch", 0.5 + delta))
+                )
+        return tuple(rows)
+
+    return protocol, make
+
+
+def test_matrix_averages_three_seeds_without_inflating_groups(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+
+    protocol, make = matrix_factory
+    rows = make("calibration", "r0")
+    first = rows[0]
+    rows = (replace(first, patch=replace(first.patch, metric=0.53)),) + rows[1:]
+    assessment = assess_batch(protocol, rows)
+    assert len(assessment.group_deltas) == 10
+    assert assessment.group_deltas[0] == pytest.approx(0.01)
+    assert assessment.group_deltas[1:] == (0.0,) * 9
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "duplicate",
+        "seed",
+        "profile",
+        "source",
+        "unit",
+        "flag",
+        "invalid",
+        "range",
+        "role",
+        "revision",
+    ],
+)
+def test_matrix_rejects_incomplete_or_foreign_rows(matrix_factory, mutation):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+
+    protocol, make = matrix_factory
+    rows = list(make("calibration", "r0"))
+    row = rows[0]
+    if mutation == "missing":
+        rows.pop()
+    elif mutation == "duplicate":
+        rows[-1] = row
+    elif mutation in {"seed", "profile", "source", "role", "revision"}:
+        updates = {
+            "seed": {"seed": 99},
+            "profile": {"profile_hash": "1" * 64},
+            "source": {"source_hash": "1" * 64},
+            "role": {"role": "dev"},
+            "revision": {"revision_id": "r1"},
+        }[mutation]
+        rows[0] = replace(
+            row,
+            stock=replace(row.stock, identity=replace(row.stock.identity, **updates)),
+            patch=replace(row.patch, identity=replace(row.patch.identity, **updates)),
+        )
+    else:
+        updates = {
+            "unit": {"metric_name": "accuracy"},
+            "flag": {"search_ran": False},
+            "invalid": {"metric_valid": False},
+            "range": {"metric": 1.1},
+        }[mutation]
+        rows[0] = replace(
+            row,
+            stock=replace(row.stock, **updates),
+            patch=replace(row.patch, **updates),
+        )
+    assert assess_batch(protocol, tuple(rows)).signal == "invalid"
+
+
+def test_calibration_requires_both_equivalence_directions(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import calibrate_null
+
+    protocol, make = matrix_factory
+    receipt = calibrate_null(protocol, make("calibration", "r0"))
+    assert receipt.forward.signal == receipt.reverse.signal == "equivalent"
+    assert receipt.protocol_hash == protocol.hash
+    with pytest.raises(ValueError):
+        calibrate_null(protocol, make("calibration", "r0", 0.02))
+    with pytest.raises(ValueError):
+        calibrate_null(protocol, make("calibration", "r1"))
+
+
+def test_selection_chooses_best_complete_revision_and_breaks_ties(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import select_revision
+
+    protocol, make = matrix_factory
+    r1, r2 = make("selection", "r1", 0.01), make("selection", "r2", 0.02)
+    assert select_revision(protocol, r1 + r2) == "r2"
+    assert select_revision(protocol, r1 + make("selection", "r2", 0.01)) == "r1"
+    assert select_revision(protocol, r1 + r2[:-1]) is None
+
+
+def test_pair_loss_blocks_even_when_group_mean_is_positive(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+
+    protocol, make = matrix_factory
+    rows = list(make("calibration", "r0", 0.02))
+    rows[0] = replace(rows[0], patch=replace(rows[0].patch, metric=0.49))
+    result = assess_batch(protocol, tuple(rows))
+    assert result.signal == "inconclusive"
+    assert not result.guards_cleared
+
+
+def test_guard_uses_own_metric_direction_and_units(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+    from fedotllm.agents.evolve.research.protocol import GuardPolicy
+
+    protocol, make = matrix_factory
+    bindings = []
+    changed = set()
+    for binding in protocol.datasets:
+        if binding.role not in changed:
+            changed.add(binding.role)
+            descriptor = replace(
+                binding.descriptor,
+                problem="regression",
+                metric="rmse",
+                higher_is_better=False,
+            )
+            binding = replace(binding, purpose="guard", descriptor=descriptor)
+        bindings.append(binding)
+    protocol2 = replace(
+        protocol,
+        datasets=tuple(bindings),
+        policy=replace(
+            protocol.policy, guards=(GuardPolicy("regression", "rmse", 0.1),)
+        ),
+    )
+    rows = []
+    for row in make("calibration", "r0"):
+        guard = row.stock.identity.dataset_id == bindings[0].dataset_id
+
+        def update(receipt, metric):
+            return replace(
+                receipt,
+                identity=replace(receipt.identity, protocol_hash=protocol2.hash),
+                problem="regression" if guard else "classification",
+                metric_name="rmse" if guard else "roc_auc",
+                metric=metric if guard else receipt.metric,
+            )
+
+        rows.append(
+            replace(row, stock=update(row.stock, 10.0), patch=update(row.patch, 10.2))
+        )
+    result = assess_batch(protocol2, tuple(rows))
+    assert result.signal == "inconclusive"
+    assert result.guards_cleared is False
+    rows = [
+        replace(row, patch=replace(row.patch, metric=10.05))
+        if row.stock.problem == "regression"
+        else row
+        for row in rows
+    ]
+    assert assess_batch(protocol2, tuple(rows)).signal == "equivalent"
+
+
+def test_legacy_aa_payload_cannot_issue_receipt(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import calibrate_null
+
+    protocol, _ = matrix_factory
+    with pytest.raises(ValueError):
+        calibrate_null(protocol, ({"metric": "legacy Arctic A/A"},))
+
+
+@pytest.mark.parametrize(
+    "side,updates",
+    [
+        ("stock", {"was_tuned": False}),
+        ("patch", {"metric_valid": False, "status": "failed", "was_tuned": None}),
+    ],
+)
+def test_matrix_requires_observed_success_flags(matrix_factory, side, updates):
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+
+    protocol, make = matrix_factory
+    rows = list(make("calibration", "r0"))
+    rows[0] = replace(rows[0], **{side: replace(getattr(rows[0], side), **updates)})
+    assert assess_batch(protocol, tuple(rows)).signal == "invalid"
+
+
+def test_selection_accepts_single_complete_revision(matrix_factory):
+    from fedotllm.agents.evolve.research.analysis import select_revision
+
+    protocol, make = matrix_factory
+    rows = make("selection", "r1", 0.02)
+    assert select_revision(protocol, rows) == "r1"
+    assert select_revision(protocol, rows[:-1]) is None
+    assert select_revision(protocol, rows + make("selection", "r0")) is None
+
+
+@pytest.fixture
+def confirmation_factory(matrix_factory, tmp_path):
+    from fedotllm.agents.evolve.research.analysis import calibrate_null
+    from fedotllm.agents.evolve.research.protocol import (
+        FrozenCandidate,
+        FrozenRevision,
+        Revision,
+    )
+    from fedotllm.agents.evolve.types import PatchEdit
+
+    base, make = matrix_factory
+
+    def setup(mode="research", delta=0.02):
+        protocol = replace(base, mode=mode)
+
+        def bind(rows, token=None):
+            result = []
+            for row in rows:
+
+                def side(receipt):
+                    return replace(
+                        receipt,
+                        identity=replace(receipt.identity, protocol_hash=protocol.hash),
+                        exposure_token=token,
+                    )
+
+                result.append(
+                    replace(row, stock=side(row.stock), patch=side(row.patch))
+                )
+            return tuple(result)
+
+        calibration = calibrate_null(protocol, bind(make("calibration", "r0")))
+        candidate = FrozenCandidate(
+            "r1", edits=(PatchEdit("fedot/x.py", "old", "new"),)
+        )
+        revision = Revision(
+            protocol.study_id,
+            "p1",
+            "r1",
+            protocol.hash,
+            protocol.source_hash,
+            "d" * 64,
+            "e" * 64,
+            tmp_path / "patch",
+            tmp_path / "source",
+            "patch",
+            candidate,
+        )
+        frozen = FrozenRevision(revision, "f" * 64, "a" * 64, "token-1")
+        rows = bind(make("final", "r1", delta), "token-1")
+        return protocol, frozen, calibration, rows
+
+    return setup
+
+
+def test_confirmation_statuses_and_engineering_gate(confirmation_factory):
+    from fedotllm.agents.evolve.research.analysis import confirm_revision
+
+    protocol, frozen, calibration, rows = confirmation_factory()
+    assert confirm_revision(protocol, frozen, calibration, rows).status == "confirmed"
+    for delta, expected in [
+        (-0.01, "regressed"),
+        (0.0, "no_effect"),
+        (0.009, "inconclusive"),
+    ]:
+        p, f, c, r = confirmation_factory(delta=delta)
+        assert confirm_revision(p, f, c, r).status == expected
+    p, f, c, r = confirmation_factory(mode="engineering")
+    assert confirm_revision(p, f, c, r).status != "confirmed"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unattested",
+        "foreign_token",
+        "missing",
+        "foreign_frozen",
+        "foreign_calibration",
+        "invalid_calibration",
+        "checkout",
+    ],
+)
+def test_confirmation_rejects_missing_or_foreign_proof(confirmation_factory, case):
+    from fedotllm.agents.evolve.research.analysis import confirm_revision
+
+    protocol, frozen, calibration, rows = confirmation_factory()
+    if case == "unattested":
+        rows = tuple(
+            replace(
+                row,
+                stock=replace(row.stock, exposure_token=None),
+                patch=replace(row.patch, exposure_token=None),
+            )
+            for row in rows
+        )
+    elif case == "foreign_token":
+        rows = (
+            replace(
+                rows[0],
+                patch=replace(rows[0].patch, exposure_token="another-workspace"),
+            ),
+        ) + rows[1:]
+    elif case == "missing":
+        rows = rows[:-1]
+    elif case == "foreign_frozen":
+        frozen = replace(frozen, revision=replace(frozen.revision, patch_hash="1" * 64))
+    elif case == "foreign_calibration":
+        calibration = replace(calibration, policy_hash="1" * 64)
+    elif case == "invalid_calibration":
+        calibration = replace(
+            calibration, reverse=replace(calibration.reverse, signal="inconclusive")
+        )
+    else:
+        rows = (
+            replace(
+                rows[0],
+                patch=replace(
+                    rows[0].patch,
+                    identity=replace(rows[0].patch.identity, checkout_hash="1" * 64),
+                ),
+            ),
+        ) + rows[1:]
+    assert (
+        confirm_revision(protocol, frozen, calibration, rows).status == "not_evaluated"
+    )
+
+
+def test_confirmation_rejects_calibration_with_wrong_group_count(confirmation_factory):
+    from fedotllm.agents.evolve.research.analysis import confirm_revision
+
+    protocol, frozen, calibration, rows = confirmation_factory()
+    short = assess_effects(protocol.policy, (0.0,) * 9, guards_cleared=True)
+    calibration = replace(calibration, forward=short, reverse=short)
+    assert (
+        confirm_revision(protocol, frozen, calibration, rows).status == "not_evaluated"
+    )

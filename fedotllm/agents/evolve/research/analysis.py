@@ -63,3 +63,271 @@ def assess_effects(
         equiv_upper_pvalue=upper,
         guards_cleared=guards_cleared,
     )
+
+
+def _matrix(protocol, observations, *, reverse=False):
+    """Validate one complete role/revision matrix and derive group effects."""
+    import hashlib
+    from .protocol import PairedObservation, StudyProtocol
+
+    if not isinstance(protocol, StudyProtocol) or not observations:
+        raise ValueError("empty or invalid matrix")
+    if any(not isinstance(row, PairedObservation) for row in observations):
+        raise ValueError("matrix requires paired observations")
+    first = observations[0].stock.identity
+    role, revision = first.role, first.revision_id
+    if role == "calibration":
+        if revision != "r0":
+            raise ValueError("calibration requires stock control")
+    elif revision not in {"r1", "r2"}:
+        raise ValueError("matrix requires an applied revision")
+    bindings = {b.dataset_id: b for b in protocol.datasets if b.role == role}
+    expected = {(key, seed) for key in bindings for seed in protocol.seeds}
+    seen = set()
+    deltas = {}
+    guards_cleared = True
+    revision_identity = None
+    for row in observations:
+        identity = row.stock.identity
+        binding = bindings.get(identity.dataset_id)
+        key = (identity.dataset_id, identity.seed)
+        if binding is None or key not in expected or key in seen:
+            raise ValueError("missing, duplicate or foreign matrix cell")
+        seen.add(key)
+        if (
+            identity.study_id != protocol.study_id
+            or identity.protocol_hash != protocol.hash
+            or identity.role != role
+            or identity.revision_id != revision
+            or identity.group_id != binding.group_id
+            or identity.split_digest != binding.split_digest
+            or identity.source_hash != protocol.source_hash
+            or identity.environment_hash != protocol.environment_hash
+            or identity.profile_hash != protocol.profile.hash
+            or identity.stage != role
+            or identity.fidelity != ("smoke" if protocol.profile.is_smoke else "full")
+        ):
+            raise ValueError("foreign matrix identity")
+        signature = (
+            identity.proposal_id,
+            identity.patch_hash,
+            row.patch.identity.checkout_hash,
+        )
+        if revision_identity is None:
+            revision_identity = signature
+        if (
+            signature != revision_identity
+            or row.stock.identity.checkout_hash != protocol.source_hash
+        ):
+            raise ValueError("inconsistent revision identity")
+        if role == "calibration":
+            control_hash = hashlib.sha256(
+                ("stock-control:" + protocol.source_hash).encode()
+            ).hexdigest()
+            if (
+                identity.proposal_id is not None
+                or identity.patch_hash != control_hash
+                or row.patch.identity.checkout_hash != protocol.source_hash
+            ):
+                raise ValueError("invalid stock-control identity")
+        elif not identity.proposal_id:
+            raise ValueError("applied revision requires proposal")
+        for receipt in (row.stock, row.patch):
+            if (
+                (receipt.problem, receipt.metric_name)
+                != (binding.descriptor.problem, binding.descriptor.metric)
+                or receipt.status != "ok"
+                or receipt.metric_valid is not True
+                or receipt.metric is None
+                or not math.isfinite(receipt.metric)
+                or (
+                    protocol.profile.require_search_ran
+                    and receipt.search_ran is not True
+                )
+                or (protocol.profile.with_tuning and receipt.was_tuned is not True)
+            ):
+                raise ValueError("invalid or unattested measurement")
+            if binding.purpose == "primary" and not 0 <= receipt.metric <= 1:
+                raise ValueError("ROC-AUC outside range")
+        delta = row.patch.metric - row.stock.metric
+        if reverse:
+            delta = -delta
+        if not binding.descriptor.higher_is_better:
+            delta = -delta
+        if binding.purpose == "primary":
+            deltas.setdefault(binding.group_id, []).append(delta)
+            if delta < -protocol.policy.max_pair_loss - protocol.policy.tol:
+                guards_cleared = False
+        else:
+            guard = next(
+                g
+                for g in protocol.policy.guards
+                if (g.problem, g.metric)
+                == (binding.descriptor.problem, binding.descriptor.metric)
+            )
+            if delta < -guard.max_loss - protocol.policy.tol:
+                guards_cleared = False
+    if seen != expected or not deltas:
+        raise ValueError("incomplete matrix")
+    return tuple(
+        sum(deltas[group]) / len(deltas[group]) for group in sorted(deltas)
+    ), guards_cleared
+
+
+def assess_batch(protocol, observations):
+    try:
+        deltas, guards = _matrix(protocol, observations)
+    except (ValueError, TypeError):
+        return Assessment(signal="invalid", reason="invalid or incomplete matrix")
+    return assess_effects(protocol.policy, deltas, guards_cleared=guards)
+
+
+def calibrate_null(protocol, observations):
+    from .protocol import CalibrationReceipt, PairedObservation, canonical_digest
+
+    if (
+        not observations
+        or not isinstance(observations[0], PairedObservation)
+        or observations[0].stock.identity.role != "calibration"
+    ):
+        raise ValueError("calibration requires calibration observations")
+    forward_deltas, forward_guards = _matrix(protocol, observations)
+    reverse_deltas, reverse_guards = _matrix(protocol, observations, reverse=True)
+    forward = assess_effects(
+        protocol.policy, forward_deltas, guards_cleared=forward_guards
+    )
+    reverse = assess_effects(
+        protocol.policy, reverse_deltas, guards_cleared=reverse_guards
+    )
+    if forward.signal != "equivalent" or reverse.signal != "equivalent":
+        raise ValueError("calibration requires equivalence in both directions")
+    rows = sorted((row.stock.hash, row.patch.hash) for row in observations)
+    return CalibrationReceipt(
+        study_id=protocol.study_id,
+        protocol_hash=protocol.hash,
+        profile_hash=protocol.profile.hash,
+        policy_hash=protocol.policy.hash,
+        observations_digest=canonical_digest({"pairs": rows}),
+        forward=forward,
+        reverse=reverse,
+    )
+
+
+def select_revision(protocol, observations):
+    by_revision = {"r1": [], "r2": []}
+    for row in observations:
+        if (
+            not hasattr(row, "stock")
+            or row.stock.identity.role != "selection"
+            or row.stock.identity.revision_id not in by_revision
+        ):
+            return None
+        by_revision[row.stock.identity.revision_id].append(row)
+    scores = []
+    for revision, rows in by_revision.items():
+        if not rows:
+            continue
+        try:
+            deltas, guards = _matrix(protocol, rows)
+        except (ValueError, TypeError):
+            return None
+        if guards:
+            scores.append((revision, sum(deltas) / len(deltas)))
+    return min(scores, key=lambda item: (-item[1], item[0]))[0] if scores else None
+
+
+def confirm_revision(protocol, frozen, calibration, observations):
+    """Decide from fresh store-checked proof; typed records are not self-authenticating."""
+    from .protocol import (
+        CalibrationReceipt,
+        FrozenRevision,
+        ResearchDecision,
+        canonical_digest,
+    )
+
+    def decision(status, reason="", proof_digest=None):
+        return ResearchDecision(
+            status=status,
+            mode=protocol.mode,
+            study_id=protocol.study_id,
+            protocol_hash=protocol.hash,
+            revision_id=frozen.revision.revision_id
+            if isinstance(frozen, FrozenRevision)
+            else None,
+            reason=reason,
+            proof_digest=proof_digest,
+        )
+
+    if not isinstance(frozen, FrozenRevision) or not isinstance(
+        calibration, CalibrationReceipt
+    ):
+        return decision("not_evaluated", "missing frozen revision or calibration")
+    revision = frozen.revision
+    if (
+        revision.study_id != protocol.study_id
+        or revision.protocol_hash != protocol.hash
+        or revision.source_hash != protocol.source_hash
+        or revision.kind != "patch"
+        or calibration.study_id != protocol.study_id
+        or calibration.protocol_hash != protocol.hash
+        or calibration.profile_hash != protocol.profile.hash
+        or calibration.policy_hash != protocol.policy.hash
+    ):
+        return decision("not_evaluated", "foreign protocol, revision or calibration")
+    calibration_groups = {
+        b.group_id
+        for b in protocol.datasets
+        if b.role == "calibration" and b.purpose == "primary"
+    }
+    if not calibration_groups or len(calibration.forward.group_deltas) != len(
+        calibration_groups
+    ):
+        return decision("not_evaluated", "calibration group count mismatch")
+    for result in (calibration.forward, calibration.reverse):
+        if (
+            result.signal != "equivalent"
+            or not result.guards_cleared
+            or assess_effects(protocol.policy, result.group_deltas, guards_cleared=True)
+            != result
+        ):
+            return decision("not_evaluated", "invalid calibration assessment")
+    if calibration.reverse.group_deltas != tuple(
+        -d for d in calibration.forward.group_deltas
+    ):
+        return decision("not_evaluated", "calibration directions disagree")
+    try:
+        deltas, guards = _matrix(protocol, observations)
+        for row in observations:
+            identity = row.stock.identity
+            if (
+                identity.role != "final"
+                or identity.revision_id != revision.revision_id
+                or identity.proposal_id != revision.proposal_id
+                or identity.patch_hash != revision.patch_hash
+                or row.patch.identity.checkout_hash != revision.checkout_hash
+                or any(
+                    side.exposure_token != frozen.exposure_token
+                    for side in (row.stock, row.patch)
+                )
+            ):
+                raise ValueError("FINAL evidence does not match frozen exposure")
+    except (ValueError, TypeError):
+        return decision("not_evaluated", "invalid or incomplete FINAL evidence")
+    assessment = assess_effects(protocol.policy, deltas, guards_cleared=guards)
+    proof = canonical_digest(
+        {
+            "protocol_hash": protocol.hash,
+            "frozen_hash": frozen.hash,
+            "calibration_hash": calibration.hash,
+            "pairs": sorted((row.stock.hash, row.patch.hash) for row in observations),
+        }
+    )
+    status = {
+        "harm": "regressed",
+        "equivalent": "no_effect",
+        "inconclusive": "inconclusive",
+        "invalid": "not_evaluated",
+    }.get(assessment.signal)
+    if assessment.signal == "gain":
+        status = "confirmed" if protocol.can_confirm else "inconclusive"
+    return decision(status, proof_digest=proof)
