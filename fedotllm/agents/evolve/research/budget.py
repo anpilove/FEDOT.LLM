@@ -6,6 +6,9 @@ permission to launch: only a successful ``start`` call grants that permission.
 """
 
 from contextlib import contextmanager
+import contextvars
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from numbers import Real
 import fcntl
 import json
 import os
@@ -550,3 +553,273 @@ class BudgetLedger:
                 if record["state"] == "unknown"
             )
             return state
+
+
+# The transport shim is installed only for active bridges. Context-local capture
+# makes unrelated calls pass through and isolates simultaneously active calls.
+_provider_capture = contextvars.ContextVar("research_provider_capture", default=None)
+_provider_proxy_lock = threading.RLock()
+_provider_proxy_users = 0
+_provider_original_transport = None
+_provider_active_proxy = None
+
+
+class ProviderAttemptUnknown(RuntimeError):
+    """A started provider attempt failed; its charge and completion are unknown."""
+
+
+class ProviderBridgeError(ValueError):
+    """The provider configuration or bridge ownership is unsafe."""
+
+
+def _make_provider_transport_proxy(original):
+    def proxy(messages, params):
+        response = original(messages, params)
+        capture = _provider_capture.get()
+        if capture is not None:
+            capture.append(response)
+        return response
+
+    return proxy
+
+
+def _field(obj, name):
+    if isinstance(obj, dict):
+        return (name in obj, obj.get(name))
+    return (
+        (hasattr(obj, name), getattr(obj, name, None))
+        if obj is not None
+        else (False, None)
+    )
+
+
+def _raw_observation(response):
+    usage = getattr(response, "usage", None)
+    hidden = getattr(response, "_hidden_params", None)
+    present, cost = _field(usage, "cost")
+    source = "usage.cost" if present else None
+    if not present:
+        present, cost = _field(hidden, "response_cost")
+        source = "_hidden_params.response_cost" if present else None
+    micros = None
+    if present and isinstance(cost, Real) and not isinstance(cost, bool):
+        try:
+            value = Decimal(str(cost))
+            if value.is_finite() and value >= 0:
+                micros = int(
+                    (value * 1000000).to_integral_value(rounding=ROUND_CEILING)
+                )
+        except (InvalidOperation, ValueError, OverflowError):
+            pass
+    _, details = _field(usage, "prompt_tokens_details")
+
+    def token(obj, name):
+        found, value = _field(obj, name)
+        return value if found and type(value) is int and value >= 0 else None
+
+    return {
+        "cost_present": present,
+        "cost_source": source,
+        "usd_micros": micros,
+        "prompt_tokens": token(usage, "prompt_tokens"),
+        "completion_tokens": token(usage, "completion_tokens"),
+        "cached_tokens": token(details, "cached_tokens"),
+    }
+
+
+class ProviderBudgetBridge:
+    """Account each actual AIInference._complete call.
+
+    identity_factory(client) returns a fresh complete LLM ExperimentIdentity for
+    every attempt. upper and max_output_tokens must come from approved immutable
+    protocol configuration, not pricing estimates made here. observations holds
+    raw per-response evidence; unknown cost keeps the full durable reservation.
+
+    For process caps, enter this bridge first, then EvolveRunBudget. Exit in the
+    reverse order. Never mutate wrappers or transport while the context is live.
+    """
+
+    def __init__(self, clients, *, ledger, upper, max_output_tokens, identity_factory):
+        from fedotllm.llm import AIInference
+
+        if (
+            not isinstance(upper, BudgetAmount)
+            or upper != BudgetAmount(requests=1, usd_micros=upper.usd_micros)
+            or type(upper.usd_micros) is not int
+            or upper.usd_micros <= 0
+        ):
+            raise ProviderBridgeError("positive fixed provider upper required")
+        if type(max_output_tokens) is not int or max_output_tokens <= 0:
+            raise ProviderBridgeError("positive output token cap required")
+        if not callable(identity_factory):
+            raise ProviderBridgeError("identity_factory must be callable")
+        self.clients = list({id(client): client for client in clients}.values())
+        if not self.clients or any(
+            not isinstance(client, AIInference) for client in self.clients
+        ):
+            raise ProviderBridgeError("AIInference clients required")
+        self.ledger, self.upper = ledger, upper
+        self.max_output_tokens, self.identity_factory = (
+            max_output_tokens,
+            identity_factory,
+        )
+        self.observations = []
+        self._saved = []
+        self._observation_lock = threading.Lock()
+        self._entered = False
+
+    def _validate(self, client):
+        expected = "z-ai/glm-5.3-flash"
+        cap = client.completion_params.get("max_tokens")
+        if (
+            client._primary_model() != expected
+            or client.completion_params.get("model") != expected
+            or client._model_chain() != [expected]
+            or client.config.fallback_models
+            or os.environ.get("FEDOTLLM_LLM_FALLBACK")
+            or client.completion_params.get("fallbacks")
+            or client.completion_params.get("num_retries", 0) != 0
+        ):
+            raise ProviderBridgeError("pinned model and no fallback required")
+        alternate = client.completion_params.get("max_completion_tokens")
+        if alternate is not None and (
+            type(alternate) is not int or not 0 < alternate <= self.max_output_tokens
+        ):
+            raise ProviderBridgeError(
+                "effective max_completion_tokens exceeds approved cap"
+            )
+        if type(cap) is not int or not 0 < cap <= self.max_output_tokens:
+            raise ProviderBridgeError(
+                "effective max_tokens exceeds approved cap or is missing"
+            )
+
+    def _call(self, client, original, messages):
+        self._validate(client)
+        identity = self.identity_factory(client)
+        if not isinstance(identity, ExperimentIdentity) or identity.kind != "llm":
+            raise ProviderBridgeError("identity_factory must return an LLM identity")
+        ticket = self.ledger.reserve(identity, self.upper)
+        ticket = self.ledger.start(ticket)
+        captured = []
+        token = _provider_capture.set(captured)
+        try:
+            result = original(messages)
+        except BaseException as exc:
+            self.ledger.complete(ticket, None)
+            with self._observation_lock:
+                self.observations.append(
+                    {
+                        "identity": identity,
+                        "model": client.completion_params.get("model"),
+                        "status": "unknown",
+                        "error": type(exc).__name__,
+                    }
+                )
+            if isinstance(exc, Exception):
+                raise ProviderAttemptUnknown(
+                    "provider attempt ended without a reliable response"
+                ) from exc
+            raise
+        finally:
+            _provider_capture.reset(token)
+        observation = (
+            _raw_observation(captured[0])
+            if len(captured) == 1
+            else {
+                "cost_present": False,
+                "cost_source": None,
+                "usd_micros": None,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "cached_tokens": None,
+            }
+        )
+        actual = observation["usd_micros"]
+        self.ledger.complete(
+            ticket,
+            None if actual is None else BudgetAmount(requests=1, usd_micros=actual),
+        )
+        observation.update(
+            identity=identity,
+            model=client.completion_params.get("model"),
+            status="complete" if actual is not None else "unknown",
+            error=None,
+        )
+        with self._observation_lock:
+            self.observations.append(observation)
+        return result
+
+    def __enter__(self):
+        global \
+            _provider_proxy_users, \
+            _provider_original_transport, \
+            _provider_active_proxy
+        from fedotllm import llm
+
+        with _provider_proxy_lock:
+            if self._entered:
+                raise ProviderBridgeError("bridge already entered")
+            acquired = False
+            try:
+                if (
+                    _provider_proxy_users
+                    and llm.completion_with_timeout is not _provider_active_proxy
+                ):
+                    raise ProviderBridgeError("transport ownership changed")
+                if not _provider_proxy_users:
+                    _provider_original_transport = llm.completion_with_timeout
+                    _provider_active_proxy = _make_provider_transport_proxy(
+                        _provider_original_transport
+                    )
+                    llm.completion_with_timeout = _provider_active_proxy
+                _provider_proxy_users += 1
+                acquired = True
+                for client in self.clients:
+                    if getattr(client, "_research_budget_owner", None) is not None:
+                        raise ProviderBridgeError(
+                            "client already has a research bridge"
+                        )
+                    original = client._complete
+                    if (
+                        getattr(original, "__func__", None)
+                        is not llm.AIInference._complete
+                    ):
+                        raise ProviderBridgeError(
+                            "enter research bridge before other client wrappers"
+                        )
+                    had_instance = "_complete" in client.__dict__
+                    previous = client.__dict__.get("_complete")
+                    self._saved.append((client, had_instance, previous))
+                    client._research_budget_owner = self
+                    client._complete = (
+                        lambda messages, client=client, original=original: self._call(
+                            client, original, messages
+                        )
+                    )
+            except BaseException:
+                if acquired:
+                    self._restore()
+                raise
+            self._entered = True
+        return self
+
+    def _restore(self):
+        global _provider_proxy_users, _provider_original_transport
+        from fedotllm import llm
+
+        for client, had_instance, previous in reversed(self._saved):
+            if had_instance:
+                client._complete = previous
+            else:
+                del client._complete
+            del client._research_budget_owner
+        self._saved.clear()
+        self._entered = False
+        _provider_proxy_users -= 1
+        if not _provider_proxy_users:
+            llm.completion_with_timeout = _provider_original_transport
+
+    def __exit__(self, exc_type, exc, tb):
+        with _provider_proxy_lock:
+            self._restore()
+        return False
