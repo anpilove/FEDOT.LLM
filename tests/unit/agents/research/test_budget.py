@@ -687,3 +687,17 @@ def test_search_only_preprovisioned_ancestor_needs_no_read_access(
     ticket = ledger.reserve(identity, BudgetAmount(sides=1))
     ledger.start(ticket)
     assert ledger.snapshot()["physical_starts"] == 1
+
+
+def test_ledger_persists_provider_attempt_limits_exactly(tmp_path, protocol_file):
+    raw = json.loads(protocol_file.read_text())
+    raw["limits"]["provider_attempt"] = {
+        "max_output_tokens": 512,
+        "max_cost_usd_micros": 100,
+    }
+    protocol_file.write_text(json.dumps(raw))
+    protocol = load_protocol(protocol_file)
+    root = tmp_path / "ledger"
+    BudgetLedger(root, protocol)
+    reopened = BudgetLedger(root, protocol)
+    assert reopened.protocol.limits.provider_attempt.max_output_tokens == 512

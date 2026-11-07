@@ -387,6 +387,7 @@ def register_patch(store, source, revision_id="r1"):
     from fedotllm.agents.evolve.storage.hypothesis import normalized_patch_hash
     from fedotllm.agents.evolve.research.protocol import (
         FrozenCandidate,
+        FrozenSourceSite,
         Revision,
         ResearchProposal,
     )
@@ -404,6 +405,16 @@ def register_patch(store, source, revision_id="r1"):
             "e",
             ("classification",),
             "f",
+            "obs",
+            ("condition",),
+            "noise",
+            ("one", "two"),
+            FrozenSourceSite(
+                "fedot/module.py",
+                1,
+                (source / "fedot/module.py").read_text(),
+                p.source_hash,
+            ),
         )
     )
     checkout = store.workspace / revision_id
@@ -1621,3 +1632,19 @@ def test_legacy_timeout_without_explicit_parent_or_worker_origin_cannot_recover(
     reopened = open_store(tmp_path, store.protocol)
     with pytest.raises(ValueError, match="timeout"):
         reopened.record_side(identity, path)
+
+
+def test_proposal_roundtrip_preserves_opened_site_and_causal_fields(
+    tmp_path, laboratory
+):
+    protocol, source = laboratory
+    store = open_store(tmp_path, protocol)
+    register_patch(store, source)
+    proposal = store.load_proposal()
+    assert proposal.observation == "obs"
+    assert proposal.conditions == ("condition",)
+    assert proposal.alternative == "noise"
+    assert proposal.revision_intents == ("one", "two")
+    assert proposal.opened_site.file_path == "fedot/module.py"
+    assert proposal.opened_site.source_text == (source / "fedot/module.py").read_text()
+    assert proposal.opened_site.source_hash == protocol.source_hash

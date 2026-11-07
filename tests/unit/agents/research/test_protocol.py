@@ -676,6 +676,16 @@ def test_proposal_scope_requires_a_sequence_container(collection):
             expected_effect="e",
             scope_recommendation=collection,
             falsification="f",
+            observation="obs",
+            conditions=("condition",),
+            alternative="noise",
+            revision_intents=("one", "two"),
+            opened_site={
+                "file_path": "fedot/x.py",
+                "line": 1,
+                "source_text": "x=1",
+                "source_hash": "b" * 64,
+            },
         )
 
 
@@ -754,3 +764,71 @@ def test_stock_checkout_must_equal_immutable_source(protocol_file, tmp_path):
             kind="stock_control",
             candidate=None,
         )
+
+
+def test_provider_attempt_limits_roundtrip_and_affect_protocol_hash(
+    protocol_payload, tmp_path
+):
+    from fedotllm.agents.evolve.research.protocol import ProviderAttemptLimits
+
+    before = load_protocol(write_payload(protocol_payload, tmp_path)).hash
+    protocol_payload["limits"]["provider_attempt"] = {
+        "max_output_tokens": 512,
+        "max_cost_usd_micros": 100,
+    }
+    protocol = load_protocol(write_payload(protocol_payload, tmp_path))
+    assert protocol.limits.provider_attempt == ProviderAttemptLimits(512, 100)
+    assert protocol.hash != before
+    assert protocol.to_dict()["limits"]["provider_attempt"]["max_output_tokens"] == 512
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "1"])
+def test_provider_attempt_limits_reject_invalid_values(value):
+    from fedotllm.agents.evolve.research.protocol import ProviderAttemptLimits
+
+    with pytest.raises(ValueError):
+        ProviderAttemptLimits(value, 5)
+
+
+def test_opened_source_site_rejects_invalid_paths_and_fingerprint():
+    from fedotllm.agents.evolve.research.protocol import FrozenSourceSite
+
+    for path in ("../fedot/x.py", "fedot/../outside.py", "fedot/x.txt", "/fedot/x.py"):
+        with pytest.raises(ValueError):
+            FrozenSourceSite(path, 1, "x = 1\n", "a" * 64)
+    with pytest.raises(ValueError):
+        FrozenSourceSite("fedot/x.py", True, "x = 1\n", "a" * 64)
+
+
+def test_proposal_deserializes_exact_opened_site_and_rejects_unknown_fields():
+    from fedotllm.agents.evolve.research.protocol import ResearchProposal
+
+    site = {
+        "file_path": "fedot/x.py",
+        "line": 1,
+        "source_text": "x=1\n",
+        "source_hash": "b" * 64,
+    }
+    args = dict(
+        study_id="s",
+        proposal_id="p",
+        protocol_hash="a" * 64,
+        source_hash="b" * 64,
+        hypothesis="h",
+        mechanism="m",
+        intervention="i",
+        expected_effect="e",
+        scope_recommendation=("classification",),
+        falsification="f",
+        observation="o",
+        conditions=("c",),
+        alternative="a",
+        revision_intents=("one", "two"),
+        opened_site=site,
+    )
+    proposal = ResearchProposal(**args)
+    assert ResearchProposal(**proposal.to_dict()) == proposal
+    with pytest.raises(ValueError):
+        ResearchProposal(**(args | {"opened_site": site | {"unexpected": 1}}))
+    with pytest.raises(ValueError):
+        ResearchProposal(**(args | {"opened_site": site | {"source_hash": "c" * 64}}))

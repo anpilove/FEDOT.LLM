@@ -19,6 +19,7 @@ import threading
 
 from .protocol import (
     BudgetAmount,
+    ProviderAttemptLimits,
     ExperimentIdentity,
     Receipt,
     StudyProtocol,
@@ -323,8 +324,17 @@ class BudgetLedger:
             if not isinstance(state["limits"], dict) or set(state["limits"]) != {
                 "total",
                 "reserved_final",
+                "provider_attempt",
             }:
                 raise LedgerError("invalid limits schema")
+            provider_attempt = state["limits"]["provider_attempt"]
+            if provider_attempt is not None:
+                if type(provider_attempt) is not dict:
+                    raise LedgerError("invalid provider attempt limits")
+                try:
+                    ProviderAttemptLimits(**provider_attempt)
+                except (TypeError, ValueError) as exc:
+                    raise LedgerError("invalid provider attempt limits") from exc
             _amount(state["limits"]["total"])
             _amount(state["limits"]["reserved_final"])
             generations = []

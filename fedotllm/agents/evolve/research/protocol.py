@@ -108,11 +108,26 @@ class BudgetAmount(_Record):
 
 
 @dataclass(frozen=True)
+class ProviderAttemptLimits(_Record):
+    max_output_tokens: int
+    max_cost_usd_micros: int
+
+    def __post_init__(self):
+        _integer(self.max_output_tokens, "max_output_tokens", 1)
+        _integer(self.max_cost_usd_micros, "max_cost_usd_micros", 1)
+
+
+@dataclass(frozen=True)
 class BudgetLimits(_Record):
     total: BudgetAmount
     reserved_final: BudgetAmount
+    provider_attempt: ProviderAttemptLimits | None = None
 
     def __post_init__(self):
+        if self.provider_attempt is not None and not isinstance(
+            self.provider_attempt, ProviderAttemptLimits
+        ):
+            raise ValueError("provider_attempt requires ProviderAttemptLimits")
         if not isinstance(self.total, BudgetAmount) or not isinstance(
             self.reserved_final, BudgetAmount
         ):
@@ -524,6 +539,11 @@ def load_protocol(path: Path | str) -> StudyProtocol:
                 key: _construct(BudgetAmount, payload["limits"][key])
                 for key in ("total", "reserved_final")
             },
+            provider_attempt=(
+                _construct(ProviderAttemptLimits, payload["limits"]["provider_attempt"])
+                if payload["limits"].get("provider_attempt") is not None
+                else None
+            ),
         )
         bindings = []
         if type(payload["datasets"]) is not list or type(payload["seeds"]) is not list:
@@ -1020,6 +1040,30 @@ class DevEvidence(_Record):
 
 
 @dataclass(frozen=True)
+class FrozenSourceSite(_Record):
+    file_path: str
+    line: int
+    source_text: str
+    source_hash: str
+
+    def __post_init__(self):
+        _text(self.file_path, "file_path")
+        path = Path(self.file_path)
+        if (
+            path.is_absolute()
+            or len(path.parts) < 2
+            or path.parts[0] != "fedot"
+            or any(part in {".", ".."} for part in self.file_path.split("/"))
+            or path.suffix not in {".py", ".json"}
+            or path.as_posix() != self.file_path
+        ):
+            raise ValueError("invalid opened runtime source path")
+        _integer(self.line, "line", 1)
+        _text(self.source_text, "source_text")
+        _digest(self.source_hash, "source_hash")
+
+
+@dataclass(frozen=True)
 class ResearchProposal(_Record):
     study_id: str
     proposal_id: str
@@ -1031,8 +1075,31 @@ class ResearchProposal(_Record):
     expected_effect: str
     scope_recommendation: tuple[str, ...]
     falsification: str
+    observation: str
+    conditions: tuple[str, ...]
+    alternative: str
+    revision_intents: tuple[str, str]
+    opened_site: FrozenSourceSite
 
     def __post_init__(self):
+        if type(self.opened_site) is dict:
+            try:
+                object.__setattr__(
+                    self, "opened_site", FrozenSourceSite(**self.opened_site)
+                )
+            except TypeError as exc:
+                raise ValueError("invalid opened source site") from exc
+        if (
+            not isinstance(self.opened_site, FrozenSourceSite)
+            or self.opened_site.source_hash != self.source_hash
+        ):
+            raise ValueError("opened site source mismatch")
+        _text(self.observation, "observation")
+        _text(self.alternative, "alternative")
+        _strings(self, "conditions")
+        _strings(self, "revision_intents")
+        if not self.conditions or len(self.revision_intents) != 2:
+            raise ValueError("conditions and exactly two revision intents required")
         for name in (
             "study_id",
             "proposal_id",
