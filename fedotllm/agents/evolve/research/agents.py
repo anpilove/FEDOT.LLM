@@ -1,0 +1,386 @@
+"""Research model boundaries, using only checked development evidence."""
+
+from __future__ import annotations
+
+import json
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from fedotllm.agents.evolve.model_contract import build_model_contract
+from fedotllm.agents.evolve.storage.llm_audit import capture_structured_create
+from fedotllm.agents.evolve.evaluation.judge import (
+    measure_fedot_tests,
+    confirm_candidate_tests,
+)
+from fedotllm.agents.evolve.agents.fixer import fix_lead
+from fedotllm.agents.evolve.controller.campaign import compare_behavior_probe
+from fedotllm.agents.evolve.controller.probes import _behavior_probe_blocks_candidate
+from fedotllm.agents.evolve.execution.checkout import (
+    source_fingerprint,
+    create_experiment_checkout,
+)
+from fedotllm.agents.evolve.storage.hypothesis import normalized_patch_hash
+from fedotllm.agents.evolve.types import MatchSite
+from .evidence import project_dev_evidence
+from .protocol import DevDiagnosis, DevEvidence, ResearchProposal
+
+
+class DevDiagnosisResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    outcome: Literal["support", "refute", "uncertain"]
+    observations: list[str]
+    counterevidence: list[str]
+    next_check: str = Field(min_length=1)
+
+
+def _client(inference, stage):
+    if inference is None or not hasattr(inference, "config"):
+        raise ValueError("configured inference required")
+    contract = build_model_contract({stage: inference})
+    if not contract["ok"]:
+        raise ValueError(
+            "model contract invalid: " + "; ".join(contract["diagnostics"])
+        )
+    return inference
+
+
+def _origin(proposal, evidence):
+    if not isinstance(proposal, ResearchProposal) or not isinstance(
+        evidence, DevEvidence
+    ):
+        raise ValueError("typed proposal and DEV evidence required")
+    if (proposal.study_id, proposal.proposal_id, proposal.protocol_hash) != (
+        evidence.study_id,
+        evidence.proposal_id,
+        evidence.protocol_hash,
+    ):
+        raise ValueError("proposal and evidence origin mismatch")
+
+
+def analyze_dev(
+    *, inference, proposal: ResearchProposal, evidence: DevEvidence
+) -> DevDiagnosis:
+    _origin(proposal, evidence)
+    if evidence.active_revision_id not in {"r1", "r2"}:
+        raise ValueError("diagnosis requires active DEV revision")
+    client = _client(inference, "scout")
+    prompt = (
+        "Diagnose the proposed intervention from DEV evidence only. "
+        "Return support, refute, or uncertain; give counterevidence and next check.\n"
+        + json.dumps(
+            {
+                "proposal": proposal.to_dict(),
+                "dev_evidence": project_dev_evidence(evidence),
+            },
+            sort_keys=True,
+        )
+    )
+    response, _ = capture_structured_create(
+        client, prompt, DevDiagnosisResponse, stage="research_diagnosis"
+    )
+    return DevDiagnosis(
+        evidence.study_id,
+        evidence.proposal_id,
+        evidence.protocol_hash,
+        evidence.active_revision_id,
+        evidence.hash,
+        response.outcome,
+        tuple(response.observations),
+        tuple(response.counterevidence),
+        response.next_check,
+    )
+
+
+def collect_source_context(source, file_path: str, *, line: int) -> str:
+    """Open a single runtime site; return its canonical, source-bound JSON."""
+    from pathlib import Path
+    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+
+    root = Path(source).absolute()
+    if any(part.is_symlink() for part in (root, *root.parents)):
+        raise ValueError("source checkout contains symlink")
+    path = Path(file_path)
+    if (
+        path.is_absolute()
+        or len(path.parts) < 2
+        or path.parts[0] != "fedot"
+        or any(part in {".", ".."} for part in path.parts)
+        or path.suffix not in {".py", ".json"}
+        or type(line) is not int
+        or line < 1
+    ):
+        raise ValueError("invalid runtime source site")
+    current = root
+    for part in path.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("source site contains symlink")
+    if not current.is_file():
+        raise ValueError("source site must exist")
+    lines = current.read_text(encoding="utf-8").splitlines(keepends=True)
+    if line > len(lines):
+        raise ValueError("source site line outside file")
+    return json.dumps(
+        dict(
+            file_path=path.as_posix(),
+            line=line,
+            source_text="".join(lines[line - 1 :]),
+            source_hash=source_fingerprint(root),
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+class ResearchProposalResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observation: str = Field(min_length=1)
+    hypothesis: str = Field(min_length=1)
+    mechanism: str = Field(min_length=1)
+    conditions: list[str] = Field(min_length=1)
+    intervention: str = Field(min_length=1)
+    expected_effect: str = Field(min_length=1)
+    alternative: str = Field(min_length=1)
+    falsification: str = Field(min_length=1)
+    scope_recommendation: list[str] = Field(min_length=1)
+    revision_intents: list[str] = Field(min_length=2, max_length=2)
+
+
+def propose_research(
+    *, inference, source_context: str, evidence: DevEvidence
+) -> ResearchProposal:
+    if not isinstance(evidence, DevEvidence):
+        raise ValueError("typed DEV evidence required")
+    if not evidence.baseline_results:
+        raise ValueError("checked baseline required")
+    from .protocol import FrozenSourceSite, canonical_digest, _unique_object
+
+    if evidence.proposal_id is not None or evidence.active_revision_id is not None:
+        raise ValueError("planner requires preproposal DEV evidence")
+    try:
+        site = FrozenSourceSite(
+            **json.loads(source_context, object_pairs_hook=_unique_object)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid source context") from exc
+    sources = [r.identity.source_hash for r in evidence.baseline_results]
+    sources += [
+        r.identity.source_hash
+        for pair in evidence.observations
+        for r in (pair.stock, pair.patch)
+    ]
+    if any(value != site.source_hash for value in sources):
+        raise ValueError("source context and DEV origin mismatch")
+    client = _client(inference, "scout")
+    prompt = (
+        "Propose one causal runtime intervention; give two revision intents, "
+        "conditions, alternative explanation and falsifier.\n"
+        + json.dumps(
+            {
+                "source_context": site.to_dict(),
+                "dev_evidence": project_dev_evidence(evidence),
+            },
+            sort_keys=True,
+        )
+    )
+    response, _ = capture_structured_create(
+        client, prompt, ResearchProposalResponse, stage="research_proposal"
+    )
+    data = response.model_dump()
+    for name in (
+        "observation",
+        "hypothesis",
+        "mechanism",
+        "intervention",
+        "expected_effect",
+        "alternative",
+        "falsification",
+    ):
+        if not data[name].strip():
+            raise ValueError("empty causal field")
+    for name in ("conditions", "scope_recommendation", "revision_intents"):
+        if any(not item.strip() for item in data[name]):
+            raise ValueError("empty causal field")
+        data[name] = tuple(data[name])
+    return ResearchProposal(
+        study_id=evidence.study_id,
+        proposal_id=canonical_digest(
+            {"evidence": evidence.hash, "source": site.to_dict(), "proposal": data}
+        ),
+        protocol_hash=evidence.protocol_hash,
+        source_hash=site.source_hash,
+        opened_site=site,
+        **data,
+    )
+
+
+def build_revision(
+    *,
+    source,
+    workspace,
+    proposal: ResearchProposal,
+    revision_id: str,
+    inference,
+    evidence: DevEvidence,
+    diagnosis: DevDiagnosis | None = None,
+):
+    if revision_id not in {"r1", "r2"}:
+        raise ValueError("unknown revision ID")
+    _origin(proposal, evidence)
+    if revision_id == "r2":
+        if (
+            not isinstance(diagnosis, DevDiagnosis)
+            or (
+                diagnosis.study_id,
+                diagnosis.proposal_id,
+                diagnosis.protocol_hash,
+                diagnosis.revision_id,
+                diagnosis.evidence_digest,
+            )
+            != (
+                evidence.study_id,
+                evidence.proposal_id,
+                evidence.protocol_hash,
+                "r1",
+                evidence.hash,
+            )
+            or evidence.active_revision_id != "r1"
+        ):
+            raise ValueError("r2 requires matching r1 diagnosis")
+    elif diagnosis is not None or evidence.active_revision_id is not None:
+        raise ValueError("r1 requires pre-revision evidence and no diagnosis")
+    from pathlib import Path
+    import shutil
+    import tempfile
+    from .protocol import Revision
+
+    source = Path(source).absolute()
+    workspace = Path(workspace).absolute()
+    site = proposal.opened_site
+    if source_fingerprint(source) != proposal.source_hash:
+        raise ValueError("source fingerprint mismatch")
+    if collect_source_context(source, site.file_path, line=site.line) != json.dumps(
+        site.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ):
+        raise ValueError("opened source site mismatch")
+    origins = [r.identity.source_hash for r in evidence.baseline_results]
+    origins += [
+        r.identity.source_hash
+        for pair in evidence.observations
+        for r in (pair.stock, pair.patch)
+    ]
+    if not origins or any(h != proposal.source_hash for h in origins):
+        raise ValueError("DEV source origin mismatch")
+    _client(inference, "fixer")
+    feedback = render_dev_feedback(evidence, diagnosis)
+    run_id = proposal.proposal_id
+    destination = workspace / "experiments" / run_id / revision_id
+    if destination.exists():
+        raise ValueError("revision checkout already exists")
+    previous = workspace / "experiments" / run_id / "r1"
+    if revision_id == "r2" and not previous.is_dir():
+        raise ValueError("r2 requires existing r1 checkout")
+    baseline = measure_fedot_tests(source)
+    checkout = create_experiment_checkout(
+        source, workspace, run_id=run_id, candidate_id=revision_id
+    )
+    lead = MatchSite(
+        channel="research",
+        file_path=site.file_path,
+        line=site.line,
+        why=proposal.hypothesis,
+        mechanism=proposal.mechanism,
+        proposed_change=proposal.intervention,
+        expected_metric_effect=proposal.expected_effect,
+        hypothesis_kind="quality",
+    )
+    candidate = fix_lead(
+        checkout,
+        lead,
+        inference=inference,
+        workspace=workspace / revision_id,
+        max_edits=1,
+        feedback=feedback,
+        verification=render_proposal(proposal),
+        hypothesis_id=proposal.proposal_id,
+    )
+    if candidate is None or len(candidate.edits) != 1:
+        raise ValueError("Fixer did not produce one applied intervention")
+    edit = candidate.edits[0]
+    if edit.file_path != site.file_path:
+        raise ValueError("revision edit must target the frozen opened source site")
+    # The legacy patcher has already applied the edit. Reverse it only on a copy.
+    with tempfile.TemporaryDirectory(prefix="fedot-reverse-") as temp:
+        reverse = Path(temp) / "checkout"
+        shutil.copytree(checkout, reverse)
+        target = reverse / edit.file_path
+        current = target.read_text(encoding="utf-8")
+        if not edit.new_code or current.count(edit.new_code) != 1:
+            raise ValueError("intervention cannot be reversed unambiguously")
+        target.write_text(
+            current.replace(edit.new_code, edit.old_code, 1), encoding="utf-8"
+        )
+        if source_fingerprint(reverse) != proposal.source_hash:
+            raise ValueError("reverse intervention did not restore source")
+    checkout_hash = source_fingerprint(checkout)
+    if checkout_hash == proposal.source_hash:
+        raise ValueError("intervention did not change runtime source")
+    if revision_id == "r2" and source_fingerprint(previous) == checkout_hash:
+        raise ValueError("duplicate revision patch")
+    patch_hash = normalized_patch_hash(
+        candidate, proposal.source_hash, checkout=checkout
+    )
+    first = measure_fedot_tests(checkout)
+    _, blocked, _ = confirm_candidate_tests(
+        baseline, checkout, first=first, runner=measure_fedot_tests
+    )
+    if blocked is not None:
+        raise ValueError("comparative FEDOT tests failed: " + blocked.reason)
+    probe = compare_behavior_probe(source, checkout, candidate.behavior_probe)
+    if _behavior_probe_blocks_candidate(probe):
+        raise ValueError("behavior probe failed: " + probe["status"])
+    return Revision(
+        proposal.study_id,
+        proposal.proposal_id,
+        revision_id,
+        proposal.protocol_hash,
+        proposal.source_hash,
+        patch_hash,
+        checkout_hash,
+        checkout,
+        source,
+        "patch",
+        candidate,
+    )
+
+
+def render_proposal(proposal: ResearchProposal) -> str:
+    return json.dumps(proposal.to_dict(), sort_keys=True)
+
+
+def render_dev_feedback(evidence: DevEvidence, diagnosis: DevDiagnosis | None) -> str:
+    data = {"dev_evidence": project_dev_evidence(evidence)}
+    if diagnosis is not None:
+        if (
+            diagnosis.study_id,
+            diagnosis.proposal_id,
+            diagnosis.protocol_hash,
+            diagnosis.revision_id,
+            diagnosis.evidence_digest,
+        ) != (
+            evidence.study_id,
+            evidence.proposal_id,
+            evidence.protocol_hash,
+            evidence.active_revision_id,
+            evidence.hash,
+        ):
+            raise ValueError("diagnosis origin mismatch")
+        data["diagnosis"] = {
+            "outcome": diagnosis.outcome,
+            "observations": diagnosis.observations,
+            "counterevidence": diagnosis.counterevidence,
+            "next_check": diagnosis.next_check,
+        }
+    return json.dumps(data, sort_keys=True)
