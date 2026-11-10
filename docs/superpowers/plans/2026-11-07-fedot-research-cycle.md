@@ -59,7 +59,7 @@
 
 **Interfaces:** производит все frozen dataclasses спецификации и `load_protocol(path)`. `StudyProtocol`: schema_version/mode/study_id/source_hash/environment_hash/baseline_registry_hash/model/profile/seeds/datasets/policy/limits/M и вычисляемое свойство hash. `AnalysisPolicy`: version, gain_margin, equivalence_margin, max_pair_loss, family_alpha, M, tol. `BudgetAmount`: requests, sides, usd_micros, worker_seconds — целые неотрицательные числа с default=0. `BudgetLimits` содержит общие и reserved-final значения. `ExperimentIdentity` содержит kind, study/proposal/revision/protocol, role, dataset/group/split, seed, source/patch/environment/profile/fidelity, side/stage/attempt. `DevEvidence`: study_id, proposal_id (None до первой гипотезы), protocol_hash, train_profile, baseline_results, active_revision_id, observations, memory_digest; без поля arbitrary/raw. `ResearchProposal` содержит study_id/protocol_hash/source_hash для построителя ревизии. `DevDiagnosis`: study_id/proposal_id/protocol_hash/revision_id/evidence_digest, outcome support/refute/uncertain, observations, counterevidence и next_check; без доступа к закрытым bindings.
 
-- [ ] **Step 1: Написать поведенческие тесты протокола.** В `conftest.py` определить `protocol_payload(tmp_path)`: fixture возвращает полный JSON v1 с seeds `[11,23,42]`, фиксированным профилем спецификации, `M=1`, policy `{version:group-sign-v1,gain_margin:0.01,equivalence_margin:0.005,max_pair_loss:0.005,family_alpha:0.05,tol:1e-12}`, лимитами requests=100/sides=200/usd_micros=10000000/worker_seconds=2160000, резервом FINAL sides=60/worker_seconds=648000. Создать по 10 calibration/final и по 2 dev/selection bindings с разными group/data IDs, абсолютными manifest paths и действительными SHA256 содержимого test manifest. Descriptor — полный `QualityDataset` с classification/roc_auc/fold0/repeat0. Все fake IDs отмечены `mode=engineering`; они никогда не идут в научный запуск. Fixture `protocol_file` записывает этот payload в tmp_path/protocol.json; `policy` возвращает `AnalysisPolicy(**protocol_payload["policy"], M=1)`; `identity_factory` строит полный ExperimentIdentity из проверенного протокола и конкретного binding, side и attempt, не оставляя поля identity пустыми для FEDOT.
+- [x] **Step 1: Написать поведенческие тесты протокола.** В `conftest.py` определить `protocol_payload(tmp_path)`: fixture возвращает полный JSON v1 с seeds `[11,23,42]`, фиксированным профилем спецификации, `M=1`, policy `{version:group-sign-v1,gain_margin:0.01,equivalence_margin:0.005,max_pair_loss:0.005,family_alpha:0.05,tol:1e-12}`, лимитами requests=100/sides=200/usd_micros=10000000/worker_seconds=2160000, резервом FINAL sides=60/worker_seconds=648000. Создать по 10 calibration/final и по 2 dev/selection bindings с разными group/data IDs, абсолютными manifest paths и действительными SHA256 содержимого test manifest. Descriptor — полный `QualityDataset` с classification/roc_auc/fold0/repeat0. Все fake IDs отмечены `mode=engineering`; они никогда не идут в научный запуск. Fixture `protocol_file` записывает этот payload в tmp_path/protocol.json; `policy` возвращает `AnalysisPolicy(**protocol_payload["policy"], M=1)`; `identity_factory` строит полный ExperimentIdentity из проверенного протокола и конкретного binding, side и attempt, не оставляя поля identity пустыми для FEDOT.
 
 ```python
 def test_same_source_cannot_hide_behind_another_role(protocol_payload, tmp_path):
@@ -73,8 +73,8 @@ def test_same_source_cannot_hide_behind_another_role(protocol_payload, tmp_path)
 
 Дополнить literal cases: повтор OpenML data ID под другим именем, `True` вместо integer, NaN/Infinity, пустой/повтор seed, M=0, нестандартный профиль research, изменённый hash, отрицательный резерв и резерв больше общего лимита. Порядок ключей JSON не меняет hash; значение поля меняет. Инженерный протокол не может подтверждать качество.
 
-- [ ] **Step 2: Проверить RED.** Run: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_protocol.py --tb=short`. Ожидается отсутствие нового модуля до реализации, затем конкретные нарушения контракта.
-- [ ] **Step 3: Реализовать строгие frozen types и canonical hash.** Использовать `dataclasses`, явные validators, `json.dumps(...,sort_keys=True,separators=(",",":"),allow_nan=False)`. `mode=research` требует весь фиксированный профиль; неизвестные поля отвергаются. Фактический scope принадлежит протоколу, а proposal хранит только рекомендацию.
+- [x] **Step 2: Проверить RED.** Run: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_protocol.py --tb=short`. Ожидается отсутствие нового модуля до реализации, затем конкретные нарушения контракта.
+- [x] **Step 3: Реализовать строгие frozen types и canonical hash.** Использовать `dataclasses`, явные validators, `json.dumps(...,sort_keys=True,separators=(",",":"),allow_nan=False)`. `mode=research` требует весь фиксированный профиль; неизвестные поля отвергаются. Фактический scope принадлежит протоколу, а proposal хранит только рекомендацию.
 
 ```python
 def canonical_digest(payload: dict) -> str:
@@ -83,8 +83,8 @@ def canonical_digest(payload: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 ```
 
-- [ ] **Step 4: Проверить GREEN** той же командой; протестировать round-trip и отказ при изменении immutable manifest после создания study.
-- [ ] **Step 5: Commit только файлы задачи** с сообщением `feat(evolve): define immutable research protocol`; перед commit проверить staged diff, не добавлять соседние пользовательские изменения.
+- [x] **Step 4: Проверить GREEN** той же командой; протестировать round-trip и отказ при изменении immutable manifest после создания study.
+- [x] **Step 5: Commit только файлы задачи** с сообщением `feat(evolve): define immutable research protocol`; перед commit проверить staged diff, не добавлять соседние пользовательские изменения.
 
 ### Task 2: Контракт данных и настоящий worker
 
@@ -92,7 +92,7 @@ def canonical_digest(payload: dict) -> str:
 
 **Interfaces:** consumes StudyProtocol/DatasetBinding/ExperimentIdentity; produces `prepare_data_contract`, `data_contract_from_spec`, `load_research_fold`, `registry_for_case`, `stock_control_revision`, `profile_development`, `evaluate_pairs` из спецификации. `DataContract` включает полный descriptor, роль, asset/split hashes, row IDs, train/evaluation content hashes, protocol path/hash и binding ID. `data_contract_from_spec` проверяет manifest по этому пути и соответствие ожидаемой evaluation identity; hash произвольного словаря недостаточен. `Revision` содержит kind, revision_id, proposal_id, source_hash, patch_hash, checkout, candidate. Для r0 kind=stock_control/candidate=None; для r1/r2 kind=patch и кандидат обязателен. Revision.checkout_hash — полный fingerprint исполняемого checkout; он не заменяется normalized patch hash. `PairedObservation` содержит identity группы/dataset/seed, stock/patch Receipt и исходную метрику.
 
-- [ ] **Step 1: Написать тесты фактических разбиений и порядка сторон.** Мокать только границу получения подготовленного official fold; splitter, hashing и worker branch исполнять реально.
+- [x] **Step 1: Написать тесты фактических разбиений и порядка сторон.** Мокать только границу получения подготовленного official fold; splitter, hashing и worker branch исполнять реально.
 
 ```python
 def test_dev_uses_only_official_training_rows(prepared_fold, protocol_binding):
@@ -105,8 +105,8 @@ def test_dev_uses_only_official_training_rows(prepared_fold, protocol_binding):
 
 Определить `prepared_fold` в test utilities: DataFrame с row IDs 0–99 в official train, 100–119 в official test, двумя сбалансированными классами и двумя числовыми признаками; assets/manifest хэшируются реально в tmp_path. Fixture `protocol_binding` возвращает tuple `(load_protocol(protocol_file), dev_binding)` после привязки этих assets. Проверить, что изменение targets строк 100–119 не меняет DEV split/train-profile. Проверить подмену descriptor/hash, пересечение индексов, недостаток классов для stratified split/CV. Для runner передавать scripted **side runner** через отдельный тестовый monkeypatch внешней функции; записывать исполненные side IDs и получить обе реальные ветви порядка, уникальные artifact paths и отсутствие cache reuse. A/A r0 вызывает две физические стороны одного source hash и не создаёт кандидата. Проверить actual worker specs: seeds ровно 11/23/42, n_jobs=4, budgets=4500/5400/10800; seed только в имени результата тест не удовлетворяет. DEV profiling создаёт одну stock-сторону на dataset/seed до любого Planner и не экспортирует calibration.
 
-- [ ] **Step 2: Проверить RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_data.py tests/unit/agents/research/test_runner.py --tb=short`.
-- [ ] **Step 3: Реализовать loader и узкий hook.** DEV/calibration/selection splitter выбирается по problem: classification — StratifiedShuffleSplit(n_splits=1,test_size=0.2,random_state=20261107), regression — ShuffleSplit с теми же параметрами, TS — chronological tail длины forecast_horizon из official training series. FINAL использует official train/test или исходный временной holdout. Проверить CV/history minima из spec; неполные данные не превращать в значимый результат. Тестировать continuous regression target и TS sentinel future IDs, чтобы random shuffle не мог пройти. Asset manifest проверяется до загрузки, content hashes — после. Train-profile строится только из переданного train. Существующий loader сохраняется без исследовательского поля.
+- [x] **Step 2: Проверить RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_data.py tests/unit/agents/research/test_runner.py --tb=short`.
+- [x] **Step 3: Реализовать loader и узкий hook.** DEV/calibration/selection splitter выбирается по problem: classification — StratifiedShuffleSplit(n_splits=1,test_size=0.2,random_state=20261107), regression — ShuffleSplit с теми же параметрами, TS — chronological tail длины forecast_horizon из official training series. FINAL использует official train/test или исходный временной holdout. Проверить CV/history minima из spec; неполные данные не превращать в значимый результат. Тестировать continuous regression target и TS sentinel future IDs, чтобы random shuffle не мог пройти. Asset manifest проверяется до загрузки, content hashes — после. Train-profile строится только из переданного train. Существующий loader сохраняется без исследовательского поля.
 
 ```python
 # Добавление в load_worker_fold, до get_dataset из глобального реестра:
@@ -127,8 +127,8 @@ result = run_quality_side(binding.dataset, checkout=side_checkout, side=side,
 
 `stock_control_revision` сначала сверяет source_fingerprint с protocol.source_hash; r0 использует immutable source и стабильный SHA256("stock-control:" + source_hash). Только calibration принимает r0 как сравниваемую ревизию. `profile_development` использует r0 для одиночных stock receipts без ложной парной метрики. В engineering режиме registry_for_case использует только проверенный smoke_registry и точные smoke descriptors; load_research_fold вызывает load_smoke_fold, сверяя реальные content hashes. Research mode отвергает smoke source/profile. Порядок назначается заранее из hash(protocol,dataset,seed), а не из результата. У каждой стороны отдельный invocation nonce; время стороны начинается после слота. Не переписывать старый async pair executor.
 
-- [ ] **Step 4: Проверить GREEN и старую загрузку**: новые тесты плюс `.venv/bin/python -m pytest -q tests/unit/agents/test_evolve_quality_cache_policy.py tests/unit/agents/test_evolve_fedot_quality.py --tb=short`. Assertions должны проверять реальные параметры fit/scoring, а не наличие строк в исходниках.
-- [ ] **Step 5: Commit** `feat(evolve): bind research data to native quality workers` с добавлением только согласованных hunks в ранее изменённых файлах.
+- [x] **Step 4: Проверить GREEN и старую загрузку**: новые тесты плюс `.venv/bin/python -m pytest -q tests/unit/agents/test_evolve_quality_cache_policy.py tests/unit/agents/test_evolve_fedot_quality.py --tb=short`. Assertions должны проверять реальные параметры fit/scoring, а не наличие строк в исходниках.
+- [x] **Step 5: Commit** `feat(evolve): bind research data to native quality workers` с добавлением только согласованных hunks в ранее изменённых файлах.
 
 ### Task 3: Durable budget и один владелец
 
@@ -136,7 +136,7 @@ result = run_quality_side(binding.dataset, checkout=side_checkout, side=side,
 
 **Interfaces:** `BudgetLedger(root, protocol)`; `reserve(identity, upper)->Ticket`, `complete(ticket,actual)->None`, `reconcile(ticket,receipt)->None`, `snapshot()->dict`; `controller_lock(control_root)` context manager. Ticket содержит identity hash, reserved amount, generation и состояние. Unknown cost остаётся отдельным неразрешённым расходом; его нельзя превращать в ноль.
 
-- [ ] **Step 1: Написать race/crash тесты.** Создать два spawned процесса и Barrier; общий лимит sides=1. Оба вызывают reserve с разными identities; ровно один получает ticket. Повтор идентичного reserve возвращает тот же ticket, но не право второго физического запуска. Повтор complete с тем же actual ничего не списывает; с другим actual отвергается. Crash после reserve оставляет остаток занятым. Второй controller на том же control-root получает явный отказ.
+- [x] **Step 1: Написать race/crash тесты.** Создать два spawned процесса и Barrier; общий лимит sides=1. Оба вызывают reserve с разными identities; ровно один получает ticket. Повтор идентичного reserve возвращает тот же ticket, но не право второго физического запуска. Повтор complete с тем же actual ничего не списывает; с другим actual отвергается. Crash после reserve оставляет остаток занятым. Второй controller на том же control-root получает явный отказ.
 
 ```python
 def test_duplicate_completion_is_not_double_charged(ledger, identity):
@@ -148,8 +148,8 @@ def test_duplicate_completion_is_not_double_charged(ledger, identity):
 
 Fixtures `ledger/identity` создаются через реальные BudgetLedger(tmp_path / "ledger", load_protocol(protocol_file)) и `identity_factory` из Task 1. Добавить неисправный JSON, symlink lock/state, конфликт protocol, один control-root с двумя разными workspace, отказ atomic write и reservation FINAL, недоступный DEV.
 
-- [ ] **Step 2: RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_budget.py --tb=short`.
-- [ ] **Step 3: Реализовать read/check/write под одним RLock+flock.** Lockfile имеет стабильный inode; state публикуется atomic replace. Проверить regular paths, fsync и schema до изменения. Остаток = общий лимит минус известный расход и незавершённые reservations; DEV не использует final reserve. Счётчик физических запусков монотонный. Сбой не запускает автоматическое освобождение или повтор неизвестной работы.
+- [x] **Step 2: RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_budget.py --tb=short`.
+- [x] **Step 3: Реализовать read/check/write под одним RLock+flock.** Lockfile имеет стабильный inode; state публикуется atomic replace. Проверить regular paths, fsync и schema до изменения. Остаток = общий лимит минус известный расход и незавершённые reservations; DEV не использует final reserve. Счётчик физических запусков монотонный. Сбой не запускает автоматическое освобождение или повтор неизвестной работы.
 
 ```python
 with self._thread_lock:
@@ -165,8 +165,8 @@ with self._thread_lock:
 
 Определить `_read_checked_state` как строгую проверку schema/hash/ticket totals; `_reserve_checked` выполняет все проверки лимита до изменения state. Физический старт требует отдельного атомарного перевода ticket reserved→started, поэтому duplicate reserve не запускает второго worker. Числа USD хранятся в integer micro-USD. `MeasurementBudget` и `EvolveRunBudget` не менять на глобальные shared objects.
 
-- [ ] **Step 4: GREEN** и повтор multiprocess race 20 раз в одном pytest-тесте с разными отдельными каталогами; не полагаться на порядок завершения.
-- [ ] **Step 5: Commit** `feat(evolve): reserve research budgets durably`.
+- [x] **Step 4: GREEN** и повтор multiprocess race 20 раз в одном pytest-тесте с разными отдельными каталогами; не полагаться на порядок завершения.
+- [x] **Step 5: Commit** `feat(evolve): reserve research budgets durably`.
 
 ### Task 4: Проверенные свидетельства, DEV-export и FINAL exposure
 
@@ -174,7 +174,7 @@ with self._thread_lock:
 
 **Interfaces:** `EvidenceStore(workspace: Path, protocol: StudyProtocol, *, control_root: Path)` и методы из раздела интерфейсов; `export_dev_evidence(store,protocol,*,revision_id=None)->DevEvidence`. Receipt связывает identity, физические spec/result/log paths и hashes, status/score, metric_valid, search_ran/was_tuned и расход. Модельный вход не принимает Receipt/raw JSON напрямую.
 
-- [ ] **Step 1: Написать тесты подмены и независимости памяти.** Test utility `write_worker_result` пишет настоящий JSON result/spec в ожидаемые attempt paths с полной identity; это контроллерский fixture, а не утверждение интеллекта агента. Копия чужого результата, другой seed/роль/source, поздняя попытка или изменённые bytes после receipt отвергаются.
+- [x] **Step 1: Написать тесты подмены и независимости памяти.** Test utility `write_worker_result` пишет настоящий JSON result/spec в ожидаемые attempt paths с полной identity; это контроллерский fixture, а не утверждение интеллекта агента. Копия чужого результата, другой seed/роль/source, поздняя попытка или изменённые bytes после receipt отвергаются.
 
 ```python
 def test_final_payload_cannot_be_relabelled_as_dev(store_with_final):
@@ -186,8 +186,8 @@ def test_final_payload_cannot_be_relabelled_as_dev(store_with_final):
 
 Определить fixture с отдельными dev_identity/final_identity, записать FINAL worker result и вызвать record_side с DEV identity. Не искать слово FINAL в сериализации как единственную проверку: сравнить полный экспорт и captured Planner/Fixer contexts при двух разных FINAL payload. Проверить, что журнал DEV имеет одинаковые записи и admission digest при противоположных закрытых исходах и уже sealed до первого FINAL. Второй workspace не резервирует те же exposed группы для другой ревизии; resume той же frozen identity разрешён.
 
-- [ ] **Step 2: RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_evidence.py --tb=short`.
-- [ ] **Step 3: Реализовать immutable store и allowlisted projection.** Сверять физические manifests, hash и expected identity, а не доверять `role` из payload. Научный журнал хранит все DEV исходы, включая inconclusive, до FINAL. `reserve_final` атомарно проверяет sealed memory/frozen patch и общий exposure registry под control-root lock. Серверные журналы не перезаписываются. Агрегаты/вердикты FINAL доступны только human report.
+- [x] **Step 2: RED**: `.venv/bin/python -m pytest -q tests/unit/agents/research/test_evidence.py --tb=short`.
+- [x] **Step 3: Реализовать immutable store и allowlisted projection.** Сверять физические manifests, hash и expected identity, а не доверять `role` из payload. Научный журнал хранит все DEV исходы, включая inconclusive, до FINAL. `reserve_final` атомарно проверяет sealed memory/frozen patch и общий exposure registry под control-root lock. Серверные журналы не перезаписываются. Агрегаты/вердикты FINAL доступны только human report.
 
 ```python
 def export_dev_evidence(store, protocol, *, revision_id=None):
@@ -206,8 +206,8 @@ def export_dev_evidence(store, protocol, *, revision_id=None):
 
 `project_dev_fields` явно выбирает dataset/group/seed, metric/delta, технические факты поиска и расходы; не возвращает paths к закрытым данным, arbitrary logs или free-form human FINAL comments. `checked_dev_baseline_results` возвращает только receipts DEV profiling; calibration не превращается в DEV. revision_id=None не выбирает последнюю ревизию по mtime: initial export содержит baseline и пустой observations; явный revision_id выбирает ровно её DEV receipts.
 
-- [ ] **Step 4: GREEN**, включая `tests/unit/agents/test_evolve_final_firewall.py` и существующие procedure tests; новый exporter не расширяет старую память.
-- [ ] **Step 5: Commit** `feat(evolve): separate research evidence from hidden confirmation`.
+- [x] **Step 4: GREEN**, включая `tests/unit/agents/test_evolve_final_firewall.py` и существующие procedure tests; новый exporter не расширяет старую память.
+- [x] **Step 5: Commit** `feat(evolve): separate research evidence from hidden confirmation`.
 
 ### Task 5: Анализ, A/A и собственное подтверждение
 
@@ -275,11 +275,10 @@ candidate = fix_lead(
     checkout, proposal.lead, inference=inference, workspace=revision_workspace,
     feedback=render_dev_feedback(evidence, diagnosis), verification=render_proposal(proposal),
     hypothesis_id=proposal.proposal_id,
-    technical_identity={"run_id": evidence.study_id,
-                        "revision": {"r1": 1, "r2": 2}[revision_id],
-                        "source_hash": proposal.source_hash},
 )
 ```
+
+Уточнение при проверке коммитнутого API: `fix_lead` не принимает незакоммиченный `technical_identity`; исследовательский режим хранит эти identity в собственных Revision/Store/LLM audit и сохраняет существующий `hypothesis_id`. Legacy ProcedureLibrary и её незакоммиченные изменения не включаются в новый режим скрытой зависимостью.
 
 `build_revision` получает study/source/protocol identity через checked proposal/evidence; IDs первой версии фиксированы как r1/r2, неизвестный ID отвергается до создания checkout. Сверить совпадение proposal/evidence identity; не передавать скрытые bindings или произвольный dict с FINAL.
 

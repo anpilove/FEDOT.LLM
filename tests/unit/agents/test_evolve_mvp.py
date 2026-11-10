@@ -4458,6 +4458,229 @@ def test_shared_defaults_rejects_values_already_effective_at_runtime():
     assert _default_pick_changes_effective_value(inert, lead)
 
 
+@pytest.mark.parametrize("history_kind", ["source_proposal", "confirmed_defect"])
+def test_scout_can_pick_new_mechanism_in_a_remembered_file(tmp_path, history_kind):
+    from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
+
+    source = _source(tmp_path)
+    prior = [{
+        "history_kind": history_kind,
+        "file_path": "fedot/a.py",
+        "line": 1,
+        "mechanism": "prediction schema overwrites stored column types between requests",
+        "proposed_change": "copy column metadata before correcting prediction schema",
+    }]
+
+    class Inference:
+        def create(self, _prompt, _schema):
+            return SiteProposal(status="pick", **_causal_fields(1))
+
+    trace = {}
+    selected = _llm_pick(
+        Inference(), source,
+        [MatchSite("execution", "fedot/a.py", 1, "executed value")],
+        prior_hypotheses=prior, max_picks=1, max_actions=1, trace=trace,
+    )
+
+    assert [(row.file_path, row.line) for row in selected] == [("fedot/a.py", 1)]
+    assert trace["catalog_reviewed_paths"] == ["fedot/a.py"]
+    assert trace["scout_actions"] == 1
+
+
+def test_scout_catalog_plan_can_prioritize_a_remembered_file(tmp_path):
+    from fedotllm.agents.evolve.discovery.selection import (
+        CatalogPlan, SiteProposal, _llm_pick,
+    )
+
+    source = _source(tmp_path)
+
+    class Inference:
+        def query(self, _prompt):
+            return '{"selected_indices": [1], "rationale": "new mechanism"}'
+
+        def create(self, prompt, schema):
+            if schema is CatalogPlan:
+                # b is first in the catalog; index 1 must still refer to a.
+                return schema.model_validate_json(self.query(prompt))
+            return SiteProposal(status="pick", **_causal_fields(1))
+
+    trace = {}
+    selected = _llm_pick(
+        Inference(), source,
+        [MatchSite("execution", "fedot/b.py", 1, "executed value"),
+         MatchSite("execution", "fedot/a.py", 1, "executed value")],
+        prior_hypotheses=[{"file_path": "fedot/a.py", "mechanism": "old mechanism"}],
+        present_full_catalog=True, max_picks=1, max_actions=2, trace=trace,
+    )
+
+    assert [row.file_path for row in selected] == ["fedot/a.py"]
+    assert trace["catalog_plan"]["selected_indices"] == [1]
+    assert trace["catalog_reviewed_paths"] == ["fedot/a.py"]
+    assert trace["scout_actions"] == 2
+
+
+def test_scout_rejects_remembered_defect_then_accepts_a_different_mechanism(tmp_path):
+    from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
+
+    source = _source(tmp_path)
+    mechanism = (
+        "numeric inf target bypasses NaN row removal and reaches the regression "
+        "estimator during fit"
+    )
+    change = "replace non-finite target values with NaN before dropping target rows"
+
+    class Inference:
+        calls = 0
+
+        def create(self, _prompt, _schema):
+            self.calls += 1
+            if self.calls == 1:
+                return SiteProposal(
+                    status="pick", change_line=1, mechanism=mechanism,
+                    proposed_change=change,
+                    expected_metric_effect="prevent invalid estimator inputs",
+                )
+            return SiteProposal(status="pick", **_causal_fields(1))
+
+    trace = {}
+    selected = _llm_pick(
+        Inference(), source,
+        [MatchSite("execution", "fedot/a.py", 1, "executed value")],
+        prior_hypotheses=[{
+            "history_kind": "confirmed_defect", "file_path": "fedot/a.py",
+            "line": 2, "mechanism": mechanism, "proposed_change": change,
+        }],
+        max_picks=1, max_actions=2, trace=trace,
+    )
+
+    assert [row.mechanism for row in selected] == [
+        "the executed value changes model input"
+    ]
+    assert [row["status"] for row in trace["llm_pick_rounds"]] == [
+        "confirmed_defect_duplicate", "pick",
+    ]
+
+
+def test_scout_rejects_remembered_default_assignment_but_accepts_new_value(tmp_path):
+    from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
+
+    source = _source(tmp_path)
+    rel = "fedot/core/repository/data/default_operation_params.json"
+    defaults = source / rel
+    defaults.parent.mkdir(parents=True)
+    defaults.write_text('{\n  "logit": {"C": 1.0}\n}\n', encoding="utf-8")
+
+    class Inference:
+        calls = 0
+
+        def create(self, _prompt, _schema):
+            self.calls += 1
+            return SiteProposal(
+                status="pick", operation_id="logit", change_line=2,
+                mechanism="lower regularization changes fitted coefficients",
+                proposed_change='{"C": 0.5}' if self.calls == 1 else '{"C": 0.25}',
+                expected_metric_effect="reduce variance on small classifications",
+            )
+
+    trace = {}
+    selected = _llm_pick(
+        Inference(), source,
+        [MatchSite("configuration", rel, 2, "logit defaults",
+                   evidence=("executed operation: logit",))],
+        prior_hypotheses=[{
+            "file_path": rel, "line": 3, "proposed_change": '{"C": 0.5}',
+        }],
+        max_picks=1, max_actions=2, trace=trace,
+    )
+
+    assert [row.proposed_change for row in selected] == ['{"C": 0.25}']
+    assert [row["status"] for row in trace["llm_pick_rounds"]] == [
+        "recent_concrete_proposal_duplicate", "pick",
+    ]
+
+
+@pytest.mark.parametrize("present_full_catalog", [False, True])
+def test_scout_still_excludes_defaults_without_executed_operation(
+    tmp_path, present_full_catalog,
+):
+    from fedotllm.agents.evolve.discovery.selection import (
+        CatalogPlan, SiteProposal, _llm_pick,
+    )
+
+    source = _source(tmp_path)
+    rel = "fedot/core/repository/data/default_operation_params.json"
+    defaults = source / rel
+    defaults.parent.mkdir(parents=True)
+    defaults.write_text("{}\n", encoding="utf-8")
+
+    class Inference:
+        def query(self, _prompt):
+            return '{"selected_indices": [0], "rationale": "executed code"}'
+
+        def create(self, prompt, schema):
+            if schema is CatalogPlan:
+                return schema.model_validate_json(self.query(prompt))
+            return SiteProposal(status="pick", **_causal_fields(1))
+
+    trace = {}
+    selected = _llm_pick(
+        Inference(), source,
+        [MatchSite("configuration", rel, 1, "generic defaults"),
+         MatchSite("execution", "fedot/b.py", 1, "executed value")],
+        present_full_catalog=present_full_catalog,
+        max_picks=1, max_actions=2, trace=trace,
+    )
+
+    assert [row.file_path for row in selected] == ["fedot/b.py"]
+    assert trace["catalog_reviewed_paths"] == ["fedot/b.py"]
+
+
+def test_parallel_scout_walks_do_not_share_declines_or_mutate_history(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from threading import Barrier
+
+    from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
+
+    source = _source(tmp_path)
+    leads = [MatchSite("execution", "fedot/a.py", 1, "executed value"),
+             MatchSite("execution", "fedot/b.py", 1, "executed value")]
+    prior = [{"file_path": "fedot/a.py", "mechanism": "old schema mechanism"}]
+    original_leads, original_prior = deepcopy(leads), deepcopy(prior)
+    barrier = Barrier(2, timeout=10)
+
+    class Inference:
+        def __init__(self, decline_first):
+            self.decline_first = decline_first
+            self.calls = 0
+
+        def create(self, _prompt, _schema):
+            self.calls += 1
+            if self.calls == 1:
+                barrier.wait()
+                if self.decline_first:
+                    return SiteProposal(status="skip")
+            return SiteProposal(status="pick", **_causal_fields(1))
+
+    def walk(decline_first):
+        trace = {}
+        selected = _llm_pick(
+            Inference(decline_first), source, leads, prior_hypotheses=prior,
+            max_picks=1, max_actions=2, trace=trace,
+        )
+        return [row.file_path for row in selected], trace
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        declined, accepted = list(pool.map(walk, [True, False]))
+
+    assert declined[0] == ["fedot/b.py"]
+    assert declined[1]["scout_declined_files"] == ["fedot/a.py"]
+    assert accepted[0] == ["fedot/a.py"]
+    assert accepted[1]["scout_declined_files"] == []
+    assert leads == original_leads
+    assert prior == original_prior
+
+
 def test_scout_uses_declared_executed_change_line_as_match_site(tmp_path: Path):
     from fedotllm.agents.evolve.discovery.discover import SiteProposal, _llm_pick
 

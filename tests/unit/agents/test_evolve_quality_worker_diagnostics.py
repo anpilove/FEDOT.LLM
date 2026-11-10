@@ -412,14 +412,19 @@ def _install_fixture_dependencies(monkeypatch, *, fail_stage=None, problem="regr
             self.prediction = values
 
         def forecast(self):
-            self.prediction = None
+            self.prediction = [1]
 
-        def get_metrics(self, **kwargs):
+        @property
+        def prediction(self):
             if fail_stage == "metrics":
                 raise ValueError("fixture metric failure")
             if fail_stage == "storage":
                 raise OSError(errno.ENOSPC, "No space left on device")
-            return {"rmse": 0.125}
+            return self._prediction
+
+        @prediction.setter
+        def prediction(self, values):
+            self._prediction = values
 
     fixture_module = ModuleType("fedot.api.main")
     fixture_module.Fedot = FixtureFedot

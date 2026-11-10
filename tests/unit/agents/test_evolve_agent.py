@@ -1708,7 +1708,10 @@ def test_row_identity_invariant_ranks_unaligned_parent_join(tmp_path: Path):
     assert hints[0].line == 6
     assert "canonical index order" in hints[0].why
     assert hints[0].signals == ("data_plane", "row_identity_contract")
-    assert static_leads(tmp_path)[0].file_path == "fedot/core/data/join.py"
+    default_pool = static_leads(tmp_path)
+    assert all("row_identity_contract" not in lead.signals for lead in default_pool)
+    ablation = static_leads(tmp_path, rank_metadata_stale=True)
+    assert any("row_identity_contract" in lead.signals for lead in ablation)
 
 
 def test_row_identity_invariant_accepts_explicit_position_map(tmp_path: Path):

@@ -1,6 +1,7 @@
 """Pure statistical calculations for the research protocol."""
 
 import math
+from fractions import Fraction
 
 from .protocol import AnalysisPolicy, Assessment
 
@@ -17,6 +18,31 @@ def tail_pvalue(n: int, successes: int) -> float:
     return sum(math.comb(n, k) for k in range(successes, n + 1)) / (2**n)
 
 
+def _finite_number(value):
+    if type(value) is int:
+        return True
+    return type(value) is float and math.isfinite(value)
+
+
+def _finite_assessment_number(value):
+    if not _finite_number(value):
+        return False
+    if type(value) is int:
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return True
+
+
+def _as_fraction(value):
+    if type(value) is int:
+        return Fraction(value)
+    if type(value) is float and math.isfinite(value):
+        return Fraction.from_float(value)
+    raise ValueError("hard loss comparison requires finite numeric values")
+
+
 def assess_effects(
     policy: AnalysisPolicy, group_deltas: tuple[float, ...], *, guards_cleared: bool
 ) -> Assessment:
@@ -26,9 +52,7 @@ def assess_effects(
     if type(guards_cleared) is not bool:
         raise TypeError("guards_cleared must be a bool")
     deltas = tuple(group_deltas)
-    if not deltas or any(
-        type(value) not in (int, float) or not math.isfinite(value) for value in deltas
-    ):
+    if not deltas or any(not _finite_assessment_number(value) for value in deltas):
         return Assessment(
             signal="invalid",
             guards_cleared=guards_cleared,
@@ -66,12 +90,16 @@ def assess_effects(
 
 
 def _exceeds_loss(delta, limit, stock, patch):
-    # Account only for half-ULP input representation and subtraction rounding,
-    # independently of the statistical tolerance used by the sign tests.
-    rounding = (
-        math.ulp(stock) + math.ulp(patch) + math.ulp(limit) + math.ulp(delta)
-    ) / 2
-    return -delta > limit + rounding
+    # Preserve integer endpoints exactly; large integer losses need not fit in
+    # a float for this guard comparison to be exact.
+    if not all(_finite_number(value) for value in (limit, stock, patch)):
+        return True
+    if type(delta) not in (int, float) or (type(delta) is float and math.isnan(delta)):
+        return True
+    if delta >= 0:
+        return False
+    exact_loss = abs(_as_fraction(patch) - _as_fraction(stock))
+    return exact_loss > _as_fraction(limit)
 
 
 def _matrix(protocol, observations, *, reverse=False):
@@ -148,7 +176,7 @@ def _matrix(protocol, observations, *, reverse=False):
                 or receipt.status != "ok"
                 or receipt.metric_valid is not True
                 or receipt.metric is None
-                or not math.isfinite(receipt.metric)
+                or not _finite_number(receipt.metric)
                 or (
                     protocol.profile.require_search_ran
                     and receipt.search_ran is not True
@@ -188,7 +216,7 @@ def _matrix(protocol, observations, *, reverse=False):
 def assess_batch(protocol, observations):
     try:
         deltas, guards = _matrix(protocol, observations)
-    except (ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return Assessment(signal="invalid", reason="invalid or incomplete matrix")
     return assess_effects(protocol.policy, deltas, guards_cleared=guards)
 
@@ -240,7 +268,7 @@ def select_revision(protocol, observations):
             continue
         try:
             deltas, guards = _matrix(protocol, rows)
-        except (ValueError, TypeError):
+        except (OverflowError, ValueError, TypeError):
             return None
         if guards:
             scores.append((revision, math.fsum(deltas) / len(deltas)))
@@ -322,7 +350,7 @@ def confirm_revision(protocol, frozen, calibration, observations):
                 )
             ):
                 raise ValueError("FINAL evidence does not match frozen exposure")
-    except (ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return decision("not_evaluated", "invalid or incomplete FINAL evidence")
     assessment = assess_effects(protocol.policy, deltas, guards_cleared=guards)
     proof = canonical_digest(

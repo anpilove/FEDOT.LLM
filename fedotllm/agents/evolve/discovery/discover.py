@@ -12,10 +12,7 @@ from fedotllm.agents.evolve.discovery.context import (
     inspect_trace,
 )
 from fedotllm.agents.evolve.storage.replay import semantic_site_id
-from fedotllm.agents.evolve.discovery.invariants import (
-    invariant_leads,
-    row_identity_leads,
-)
+from fedotllm.agents.evolve.discovery.invariants import invariant_leads
 from fedotllm.agents.evolve.discovery.registry import registry_leads
 from fedotllm.agents.evolve.discovery.repo_map import (
     _area,
@@ -442,7 +439,7 @@ def static_leads(
                     signals=sigs,
                 )
             )
-    structural = _unique([*row_identity_leads(checkout), *structural])
+    structural = _unique(structural)
     seen = {lead.file_path for lead in structural}
     structural.extend(_extra_fedot_sites(checkout, seen))
     tree_files = [lead.file_path for lead in structural]

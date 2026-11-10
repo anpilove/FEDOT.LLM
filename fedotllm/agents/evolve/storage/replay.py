@@ -454,7 +454,7 @@ def _recent_completed_findings(
 
     seen: list[dict[str, Any]] = []
     for row in rows:
-        if row.get("record_type") != "finding":
+        if not _is_search_finding(row):
             continue
         if str(row.get("run_id") or "") not in selected_run_ids:
             continue
@@ -508,10 +508,74 @@ def recent_completed_semantic_sites_from_findings(
     }
 
 
+def _is_search_finding(row: Any) -> bool:
+    """Keep FINAL and append-only rejudgements out of model-facing context."""
+
+    if not isinstance(row, dict) or row.get("record_type") != "finding":
+        return False
+    dev = row.get("dev")
+    return (
+        row.get("event") != "final_outcome"
+        and str(row.get("stage") or "").lower() != "final"
+        and not (
+            isinstance(dev, dict)
+            and str(dev.get("stage") or "").lower() == "final"
+        )
+    )
+
+
+def _completed_test_gate(row: dict[str, Any]) -> bool:
+    """Require an explicit accepted gate and completed test evidence.
+
+    Current findings retain the candidate test result plus the controller's
+    comparative gate. Older technical findings may retain both sides instead.
+    A bare legacy gate flag does not establish that either side completed.
+    """
+
+    tests = row.get("tests")
+    if not isinstance(tests, dict) or tests.get("gate_passed") is not True:
+        return False
+    if any(
+        tests.get(field) is False
+        for field in ("completed", "baseline_completed", "patched_completed")
+    ):
+        return False
+    completed_statuses = ("passed", "test_failures")
+    if "baseline_status" in tests or "patched_status" in tests:
+        if not (
+            tests.get("baseline_status") in completed_statuses
+            and tests.get("patched_status") in completed_statuses
+        ):
+            return False
+        before = tests.get("baseline_failed_nodes")
+        after = tests.get("patched_failed_nodes")
+        return (
+            isinstance(before, list)
+            and isinstance(after, list)
+            and all(isinstance(node, str) for node in before + after)
+            and set(after) <= set(before)
+        )
+    status = tests.get("status")
+    return status in completed_statuses and tests.get("exit_code") in (
+        None, 0 if status == "passed" else 1
+    )
+
+
+def _technically_confirmed_defect(row: dict[str, Any]) -> bool:
+    reproduction = row.get("reproduction")
+    return (
+        isinstance(reproduction, dict)
+        and reproduction.get("status") in (None, "verified_bug")
+        and reproduction.get("stock") == "failed_as_predicted"
+        and reproduction.get("patched") == "resolved"
+        and _completed_test_gate(row)
+    )
+
+
 def confirmed_hypotheses_from_findings(
     findings_path: Path | None,
 ) -> list[dict[str, Any]]:
-    """Version-independent defect memory without blacklisting code locations."""
+    """Remember technically reproduced/resolved defects, independently of FINAL."""
 
     if not findings_path or not findings_path.is_file():
         return []
@@ -523,33 +587,15 @@ def confirmed_hypotheses_from_findings(
             continue
         if isinstance(row, dict):
             rows.append(row)
-    latest_rejudge = {
-        str(row.get("candidate_id")): row
-        for row in rows
-        if row.get("record_type") == "rejudge" and row.get("candidate_id")
-    }
-    successful = {
-        "correctness_keep",
-        "confirmed_fix_metric_neutral",
-        "functional_recovery",
-        "final_keep",
-        "maintenance_keep",
-        "affected_metric_keep",
-        "confirmed_fix_with_dev_signal",
-        "confirmed_small_metric_keep",
-    }
     hypotheses: list[dict[str, Any]] = []
     seen: set[str] = set()
     for row in reversed(rows):
-        if row.get("record_type") != "finding":
+        if not _is_search_finding(row) or not _technically_confirmed_defect(row):
             continue
-        candidate_id = str(row.get("candidate_id") or "")
-        effective = latest_rejudge.get(candidate_id, row)
-        if effective.get("outcome") not in successful:
-            continue
-        # Append-only corrections may supply metadata that was absent from the
-        # original finding while preserving its immutable historical record.
-        lead = effective.get("lead") or row.get("lead")
+        # Corrections must become explicit technical findings with their own
+        # evidence. Rejudge metadata cannot alter search context, even when its
+        # candidate identity happens to match a technically confirmed finding.
+        lead = row.get("lead")
         if not isinstance(lead, dict) or not lead.get("file_path"):
             continue
         hypothesis = {
@@ -725,9 +771,8 @@ def patch_feedback_from_findings(
 ) -> str:
     """Return compact measured feedback for an exact historical patch.
 
-    The model does not receive old free-form hypotheses. It receives only the
-    controller-owned verdict and the exact edits it just independently proposed,
-    allowing a new revision without paying to rerun the same experiment.
+    Only compatible technical/DEV findings supply feedback and edit fallbacks.
+    FINAL and rejudge records remain audit data and cannot replace that context.
     """
 
     if not findings_path or not findings_path.is_file() or not patch_hash:
@@ -741,7 +786,7 @@ def patch_feedback_from_findings(
             row = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        if row.get("record_type") not in {"finding", "rejudge"}:
+        if not _is_search_finding(row):
             continue
         if source_hash and row.get("source_hash") != source_hash:
             continue
@@ -788,7 +833,7 @@ def patch_feedback_from_findings(
         )[:12_000]
     return (
         "This exact normalized patch was already evaluated on the same frozen source.\n"
-        f"Historical outcome={matched.get('outcome')}; reason={dev.get('reason')}; "
+        f"Historical DEV reason={dev.get('reason')}; "
         f"target_delta={dev.get('target_delta')}; regressions="
         f"{json.dumps(regressions, ensure_ascii=False, sort_keys=True)}.\n"
         + (f"Exact duplicate edits:\n{edit_summary}\n" if edit_summary else "")

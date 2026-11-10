@@ -19,7 +19,10 @@ import traceback as tb_mod
 from pathlib import Path
 
 from fedotllm.agents.evolve.storage.journal import write_json_atomic
-from fedotllm.agents.evolve.evaluation.quality_registry import TUNING_EVALUATION_POLICIES
+from fedotllm.agents.evolve.evaluation.quality_registry import (
+    HOLDOUT_METRIC_POLICY,
+    TUNING_EVALUATION_POLICIES,
+)
 
 STACK_DUMP_INTERVAL_SECONDS = 60.0
 SUPPORTED_CANDIDATE_DISPATCHERS = {
@@ -465,10 +468,16 @@ def _score_classification(y_test, prediction, metric: str) -> float:
     from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
     from sklearn.preprocessing import LabelEncoder
 
-    y = np.asarray(y_test)
+    y = np.asarray(y_test).reshape(-1)
+    pred = np.asarray(getattr(prediction, "predict", prediction), dtype=float)
+    if pred.ndim not in {1, 2} or pred.shape[0] != len(y):
+        raise ValueError(
+            f"classification prediction shape mismatch: target={y.shape}, prediction={pred.shape}"
+        )
+    if not np.isfinite(pred).all() or (y.dtype.kind in "biufc" and not np.isfinite(y).all()):
+        raise ValueError("classification target or prediction contains non-finite values")
     if y.dtype.kind in "OUS":
         y = LabelEncoder().fit_transform(y)
-    pred = np.asarray(getattr(prediction, "predict", prediction))
     name = str(metric or "roc_auc")
     if name == "roc_auc":
         scores = _positive_class_scores(pred)
@@ -488,7 +497,14 @@ def _score_regression(y_test, prediction, metric: str) -> float:
     from sklearn.metrics import mean_absolute_error, mean_squared_error
 
     actual = np.asarray(y_test, dtype=float).reshape(-1)
-    predicted = np.asarray(getattr(prediction, "predict", prediction), dtype=float).reshape(-1)
+    raw_prediction = np.asarray(getattr(prediction, "predict", prediction), dtype=float)
+    if raw_prediction.ndim not in {1, 2} or (
+        raw_prediction.ndim == 2 and min(raw_prediction.shape) != 1
+    ):
+        raise ValueError(
+            f"regression prediction shape mismatch: target={actual.shape}, prediction={raw_prediction.shape}"
+        )
+    predicted = raw_prediction.reshape(-1)
     if actual.shape != predicted.shape:
         raise ValueError(
             f"regression prediction shape mismatch: target={actual.shape}, prediction={predicted.shape}"
@@ -522,20 +538,21 @@ def _predict_holdout(model, dataset, fold) -> str:
 
 
 def _holdout_metrics(model, dataset, fold) -> tuple[float, dict]:
-    metric_names = [dataset.metric]
-    try:
-        metrics = model.get_metrics(target=fold["y_test"], metric_names=metric_names)
-        return float(metrics[dataset.metric]), dict(metrics)
-    except Exception:
-        if getattr(model, "prediction", None) is None:
-            raise
-        if dataset.problem == "classification":
-            score = _score_classification(fold["y_test"], model.prediction, dataset.metric)
-            return score, {dataset.metric: score, "fallback": "sklearn_from_predict_proba"}
-        if dataset.problem == "regression":
-            score = _score_regression(fold["y_test"], model.prediction, dataset.metric)
-            return score, {dataset.metric: score, "fallback": "sklearn_from_prediction"}
-        raise
+    """Score the registered holdout directly, without FEDOT's display rounding."""
+    prediction = getattr(model, "prediction", None)
+    if prediction is None:
+        raise ValueError("holdout scoring requires model.prediction")
+    if dataset.problem == "classification":
+        score = _score_classification(fold["y_test"], prediction, dataset.metric)
+        source = "sklearn_from_predict_proba"
+    elif dataset.problem in {"regression", "ts_forecasting"}:
+        score = _score_regression(fold["y_test"], prediction, dataset.metric)
+        source = "sklearn_from_prediction"
+    else:
+        raise ValueError(f"unsupported holdout problem: {dataset.problem}")
+    if not math.isfinite(score):
+        raise ValueError(f"holdout {dataset.metric} score is non-finite")
+    return score, {dataset.metric: score, "source": source}
 
 
 def configure_worker_runtime(out_path: Path) -> dict:
@@ -713,7 +730,7 @@ def _evaluate_worker_with_logging(
         out_path.with_suffix(".stages.json"),
         identity={key: spec.get(key) for key in (
             "proposal_id", "attempt_id", "source_dataset", "side", "attempt",
-            "worker_invocation_id", "tuning_evaluation_policy",
+            "worker_invocation_id", "tuning_evaluation_policy", "metric_policy",
             "registry_identity", "evaluation_identity", "preset", "n_jobs", "timeout_seconds",
             "fedot_search_budget_seconds", "fedot_timeout_policy", "final_fit_reserve_seconds",
             "timeout_minutes", "seed",
@@ -743,6 +760,8 @@ def _evaluate_worker_with_logging(
     )
     try:
         with timings.measure("validate_spec"):
+            if spec.get("metric_policy", HOLDOUT_METRIC_POLICY) != HOLDOUT_METRIC_POLICY:
+                raise ValueError("unsupported holdout metric policy")
             if spec.get("tuning_evaluation_policy", "legacy") not in TUNING_EVALUATION_POLICIES:
                 raise ValueError("unsupported tuning evaluation policy")
             if not isinstance(raw_composer_options, dict):
@@ -920,6 +939,7 @@ def _evaluate_worker_with_logging(
         # when FEDOT skips composition (for example, its time-budget guard).
         # Keep optimizer activity as a separate diagnostic, not a validity gate.
         status = "ok"
+        final_pipeline = getattr(model, "current_pipeline", None)
         payload = {
             "task_id": dataset.task_id,
             "status": status,
@@ -934,6 +954,7 @@ def _evaluate_worker_with_logging(
                 "fedot_trace_dir": spec.get("fedot_trace_dir"),
                 "fedot_trace_interval_seconds": spec.get("fedot_trace_interval_seconds"),
                 "metric_valid": True,
+                "metric_policy": HOLDOUT_METRIC_POLICY,
                 "search_ran": search_ran,
                 "fedot_phase": log_stream.fedot_phase or None,
                 "fedot_phase_at": log_stream.fedot_phase_at or None,
@@ -946,6 +967,12 @@ def _evaluate_worker_with_logging(
                     getattr(getattr(model, "api_composer", None), "was_tuned", False)
                 ),
                 "history_generations": _history_generations(getattr(model, "history", None)),
+                "final_pipeline": getattr(final_pipeline, "descriptive_id", None),
+                "final_pipeline_operations": [
+                    operation for node in (getattr(final_pipeline, "nodes", None) or [])
+                    if (operation := getattr(getattr(node, "operation", None), "operation_type", None))
+                    is not None
+                ],
                 "metrics": metrics,
                 "loader": fold.get("loader"),
                 "preset": spec["preset"],
@@ -1018,6 +1045,7 @@ def _evaluate_worker_with_logging(
                 "final_fit_reserve_seconds": final_fit_reserve_seconds,
                 "metric_outcome": "not_measured",
                 "metric_valid": False,
+                "metric_policy": HOLDOUT_METRIC_POLICY,
                 "fedot_budget_phase": getattr(exc, "phase", None) if is_fedot_budget_timeout else None,
                 "fedot_budget_seconds": getattr(exc, "budget_seconds", None) if is_fedot_budget_timeout else None,
                 "fedot_budget_elapsed_seconds": getattr(exc, "elapsed_seconds", None)

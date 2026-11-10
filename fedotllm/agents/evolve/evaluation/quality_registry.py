@@ -24,6 +24,7 @@ _EXPECTED_PROBLEM_COUNTS = {
 _ALLOWED_SOURCES = frozenset({"openml_task", "fedot_public_ts", "fedot_local_ts"})
 _ALLOWED_PROBLEMS = frozenset({"classification", "regression", "ts_forecasting"})
 TUNING_EVALUATION_POLICIES = frozenset({"legacy", "isolated-objective-process-v1"})
+HOLDOUT_METRIC_POLICY = "independent-sklearn-full-precision-v1"
 _ALLOWED_TS_DATASETS = frozenset({"beer", "australia", "salaries"})
 _ALLOWED_LOCAL_TS_DATASETS = frozenset(
     {"temperature", "traffic", "economic", "arctic", "metocean"}
@@ -402,6 +403,7 @@ def job_spec(
         "repeat": dataset.repeat,
         "problem": dataset.problem,
         "metric": dataset.metric,
+        "metric_policy": HOLDOUT_METRIC_POLICY,
         "higher_is_better": dataset.higher_is_better,
         "min_delta": dataset.min_delta,
         "delta_mode": dataset.delta_mode,

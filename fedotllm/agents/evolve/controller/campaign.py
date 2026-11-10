@@ -210,6 +210,18 @@ def _render_candidate_patch(*args, **kwargs) -> str:
     )
 
 
+def _procedure_signals(workspace: Path, run_id: str, hypothesis_id: str) -> tuple[str, ...]:
+    """Use completed controller events from this branch as bounded conditions."""
+    from fedotllm.agents.evolve.storage.journal import read_jsonl
+    from fedotllm.agents.evolve.storage.procedures import project_technical_events
+    events = project_technical_events(read_jsonl(
+        workspace / "technical_events.jsonl", strict=True, ignore_incomplete_tail=True,
+    ))
+    return tuple(sorted({row["reason_code"] for row in events
+                         if row["run_id"] == run_id and row["hypothesis_id"] == hypothesis_id
+                         and row["origin"] == "controller" and row["status"] == "failed"}))
+
+
 def run_once(
     *,
     checkout: Path | None = None,
@@ -233,6 +245,8 @@ def run_once(
     policy: EvolveRunPolicy | None = None,
     run_id: str | None = None,
     config: EvolveAgentConfig | None = None,
+    procedure_library: Path | None = None,
+    procedure_snapshot: str | None = None,
 ) -> Decision:
     """Agent walks the library; a technical screen rejects crashes, FINAL judges quality."""
 
@@ -329,6 +343,21 @@ def run_once(
     journal = workspace / "journal.jsonl"
     run_id = run_id or uuid.uuid4().hex[:12]
     source_hash = source_fingerprint(source)
+    from fedotllm.agents.evolve.storage.procedures import (
+        CONTRACT_HASH, ProcedureLibrary, procedure_model_hash,
+    )
+    technical_model_hash = procedure_model_hash(fixer_inference)
+    if procedure_snapshot and procedure_library is None:
+        raise ValueError("procedure snapshot requires an explicit library")
+    procedure_context = (
+        ProcedureLibrary(procedure_library).snapshot(
+            source_hash=source_hash, contract_hash=CONTRACT_HASH,
+            model_hash=technical_model_hash, snapshot_id=procedure_snapshot,
+        ) if procedure_library is not None else None
+    )
+    if procedure_context is not None:
+        from fedotllm.agents.evolve.storage.journal import write_json_atomic
+        write_json_atomic(workspace / "procedure_snapshot.json", procedure_context)
     score_protocol_hash = score_protocol_fingerprint()
     # Keep the legacy field name in artifacts for schema compatibility.  Its
     # value is now explicitly the stricter candidate-acceptance identity;
@@ -344,6 +373,7 @@ def run_once(
         task_id for task_id in requested_lift_ids if task_id not in solved_lift_ids
     )
     campaign_config = {
+        "procedure_snapshot": procedure_context["id"] if procedure_context is not None else None,
         "lift_ids": list(lift_ids),
         "requested_lift_ids": list(requested_lift_ids),
         "known_solved_lift_ids": sorted(set(requested_lift_ids) & solved_lift_ids),
@@ -1369,6 +1399,14 @@ def run_once(
                             if i == 1 and revision == 1
                             else retry_saved_candidate
                         ),
+                        procedure_context=procedure_context,
+                        technical_identity={
+                            "source_hash": source_hash, "source_path": str(source),
+                            "contract_hash": CONTRACT_HASH, "model_hash": technical_model_hash,
+                            "run_id": run_id, "revision": revision,
+                            "signals": _procedure_signals(workspace, run_id, hypothesis.id)
+                            if procedure_context is not None else (),
+                        },
                     )
                     retry_saved_candidate = None
                 except AgentModelFailure as exc:

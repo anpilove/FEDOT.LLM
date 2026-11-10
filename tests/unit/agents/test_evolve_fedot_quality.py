@@ -1790,7 +1790,7 @@ def test_worker_scores_regression_rmse_from_prediction():
     assert _score_regression(actual, predicted, "rmse") == pytest.approx(0.816496580927726)
 
 
-def test_worker_uses_regression_fallback_when_fedot_metric_fails():
+def test_worker_scores_regression_independently_when_fedot_metric_fails():
     import numpy as np
 
     from fedotllm.agents.evolve.evaluation._fedot_quality_worker import _holdout_metrics
@@ -1809,7 +1809,7 @@ def test_worker_uses_regression_fallback_when_fedot_metric_fails():
         Model(), Dataset(), {"y_test": np.array([0.0, 1.0])}
     )
     assert score == pytest.approx(2**0.5)
-    assert metrics["fallback"] == "sklearn_from_prediction"
+    assert metrics["source"] == "sklearn_from_prediction"
 
 
 def test_regression_quality_delta_is_relative_and_scale_independent():

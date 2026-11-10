@@ -122,6 +122,12 @@ def test_confirmed_defect_memory_crosses_versions_without_blocking_a_site(tmp_pa
             "candidate_id": "old-fix",
             "source_hash": "same-source",
             "outcome": "confirmed_fix_metric_neutral",
+            "reproduction": {
+                "status": "verified_bug",
+                "stock": "failed_as_predicted",
+                "patched": "resolved",
+            },
+            "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
             "lead": {
                 "file_path": "fedot/preprocessing.py",
                 "line": 207,
@@ -132,6 +138,12 @@ def test_confirmed_defect_memory_crosses_versions_without_blocking_a_site(tmp_pa
             "candidate_id": "withdrawn-fix",
             "source_hash": "same-source",
             "outcome": "correctness_keep",
+            "reproduction": {
+                "status": "verified_bug",
+                "stock": "failed_as_predicted",
+                "patched": "resolved",
+            },
+            "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
             "lead": {"file_path": "fedot/other.py", "line": 10},
         },
         {
@@ -144,20 +156,29 @@ def test_confirmed_defect_memory_crosses_versions_without_blocking_a_site(tmp_pa
             "candidate_id": "other-source-fix",
             "source_hash": "other-source",
             "outcome": "correctness_keep",
+            "reproduction": {
+                "status": "verified_bug",
+                "stock": "failed_as_predicted",
+                "patched": "resolved",
+            },
+            "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
             "lead": {"file_path": "fedot/unrelated.py", "line": 1},
         },
     ]
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
 
     memory = confirmed_hypotheses_from_findings(path)
+    # A later semantic/FINAL withdrawal does not erase technical proof of the
+    # original defect and its repair, including across source versions.
     assert {row["file_path"] for row in memory} == {
         "fedot/preprocessing.py",
+        "fedot/other.py",
         "fedot/unrelated.py",
     }
     assert all(row["history_kind"] == "confirmed_defect" for row in memory)
 
 
-def test_confirmed_defect_memory_accepts_append_only_lead_correction(tmp_path):
+def test_confirmed_defect_memory_accepts_explicit_technical_lead_correction(tmp_path):
     from fedotllm.agents.evolve.storage.replay import (
         confirmed_hypotheses_from_findings,
     )
@@ -168,12 +189,24 @@ def test_confirmed_defect_memory_accepts_append_only_lead_correction(tmp_path):
             "record_type": "finding",
             "candidate_id": "fixed",
             "outcome": "correctness_keep",
+            "reproduction": {
+                "stock": "failed_as_predicted",
+                "patched": "resolved",
+            },
+            "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
             "lead": None,
         },
         {
-            "record_type": "rejudge",
+            # Metadata corrections are explicit technical findings carrying
+            # their own evidence; rejudge records remain outside search.
+            "record_type": "finding",
             "candidate_id": "fixed",
             "outcome": "correctness_keep",
+            "reproduction": {
+                "stock": "failed_as_predicted",
+                "patched": "resolved",
+            },
+            "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
             "lead": {
                 "file_path": "fedot/core/data/merge.py",
                 "line": 12,
@@ -267,6 +300,11 @@ def test_known_mechanism_registry_contains_all_seven_benchmark_defects(tmp_path)
                 "record_type": "finding",
                 "outcome": "correctness_keep",
                 "candidate_id": "new",
+                "reproduction": {
+                    "stock": "failed_as_predicted",
+                    "patched": "resolved",
+                },
+                "tests": {"status": "passed", "exit_code": 0, "gate_passed": True},
                 "lead": {
                     "file_path": "fedot/new.py",
                     "line": 8,

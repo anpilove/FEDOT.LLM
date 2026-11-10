@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import math
 
 import pytest
 
@@ -58,6 +59,10 @@ def test_insufficient_power_and_multiplicity(policy):
 )
 def test_nonfinite_or_empty_is_invalid(policy, deltas):
     assert assess_effects(policy, deltas, guards_cleared=True).signal == "invalid"
+
+
+def test_assess_effects_rejects_unrepresentable_integer_without_overflow(policy):
+    assert assess_effects(policy, (10**400,), guards_cleared=True).signal == "invalid"
 
 
 @pytest.mark.parametrize("deltas", [(0.02,) * 10, (0.0,) * 10])
@@ -494,9 +499,64 @@ def test_confirmation_rejects_calibration_with_wrong_group_count(confirmation_fa
     )
 
 
-@pytest.mark.parametrize("patch_metric,cleared", [(0.495, True), (0.494, False)])
+@pytest.mark.parametrize(
+    "delta,limit,stock,patch,exceeds",
+    [
+        (-0.125, 0.005, 1e15, 1e15 + 0.125, True),
+        (-float("inf"), 0.005, -1.7e308, 1.7e308, True),
+        (-0.005, 0.005, 0.0, 0.005, False),
+        (
+            -math.nextafter(0.005, math.inf),
+            0.005,
+            0.0,
+            math.nextafter(0.005, math.inf),
+            True,
+        ),
+    ],
+)
+def test_hard_loss_limit_compares_float_endpoints_without_scale_slack(
+    delta, limit, stock, patch, exceeds
+):
+    from fedotllm.agents.evolve.research.analysis import _exceeds_loss
+
+    assert _exceeds_loss(delta, limit, stock, patch) is exceeds
+
+
+@pytest.mark.parametrize(
+    "delta,limit,stock,patch",
+    [
+        (-1, 0.005, 10**16, 10**16 + 1),
+        (-(2 * 10**308), 0.005, -(10**308), 10**308),
+    ],
+)
+def test_hard_loss_limit_preserves_exact_integer_endpoints(delta, limit, stock, patch):
+    from fedotllm.agents.evolve.research.analysis import _exceeds_loss
+
+    assert _exceeds_loss(delta, limit, stock, patch) is True
+
+
+@pytest.mark.parametrize(
+    "delta,limit,stock,patch",
+    [
+        (True, 0.005, 0.0, 1.0),
+        (-1.0, True, 0.0, 1.0),
+        (-1.0, 0.005, float("nan"), 1.0),
+        (-1.0, 0.005, 0.0, float("inf")),
+    ],
+)
+def test_hard_loss_limit_rejects_boolean_or_nonfinite_numbers(
+    delta, limit, stock, patch
+):
+    from fedotllm.agents.evolve.research.analysis import _exceeds_loss
+
+    assert _exceeds_loss(delta, limit, stock, patch) is True
+
+
+@pytest.mark.parametrize(
+    "stock_metric,patch_metric,cleared", [(0.005, 0.0, True), (0.006, 0.0, False)]
+)
 def test_primary_hard_loss_limit_does_not_use_statistical_tolerance(
-    matrix_factory, patch_metric, cleared
+    matrix_factory, stock_metric, patch_metric, cleared
 ):
     from fedotllm.agents.evolve.research.analysis import assess_batch
 
@@ -511,13 +571,26 @@ def test_primary_hard_loss_limit_does_not_use_statistical_tolerance(
             )
 
         rows.append(replace(row, stock=bind(row.stock), patch=bind(row.patch)))
-    rows[0] = replace(rows[0], patch=replace(rows[0].patch, metric=patch_metric))
+    rows[0] = replace(
+        rows[0],
+        stock=replace(rows[0].stock, metric=stock_metric),
+        patch=replace(rows[0].patch, metric=patch_metric),
+    )
     assert assess_batch(protocol, tuple(rows)).guards_cleared is cleared
 
 
-@pytest.mark.parametrize("patch_metric,cleared", [(10.005, True), (10.006, False)])
+@pytest.mark.parametrize(
+    "stock_metric,patch_metric,cleared",
+    [
+        (0.0, 0.005, True),
+        (0.0, 0.006, False),
+        (1e15, 1e15 + 0.125, False),
+        (-1.7e308, 1.7e308, False),
+        (10**16, 10**16 + 1, False),
+    ],
+)
 def test_guard_hard_loss_limit_does_not_use_statistical_tolerance(
-    matrix_factory, patch_metric, cleared
+    matrix_factory, stock_metric, patch_metric, cleared
 ):
     from fedotllm.agents.evolve.research.analysis import assess_batch
     from fedotllm.agents.evolve.research.protocol import GuardPolicy
@@ -561,7 +634,9 @@ def test_guard_hard_loss_limit_does_not_use_statistical_tolerance(
 
         rows.append(
             replace(
-                row, stock=bind(row.stock, 10.0), patch=bind(row.patch, patch_metric)
+                row,
+                stock=bind(row.stock, stock_metric),
+                patch=bind(row.patch, patch_metric),
             )
         )
     assert assess_batch(protocol, tuple(rows)).guards_cleared is cleared

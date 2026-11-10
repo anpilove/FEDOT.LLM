@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 from fedotllm.agents.evolve.evaluation.quality_registry import (
+    HOLDOUT_METRIC_POLICY,
     QualityDataset,
     QualityRegistry,
     get_dataset,
@@ -253,6 +254,7 @@ def stock_cache_identity(
     )
     return {
         "task_id": dataset.task_id,
+        "metric_policy": HOLDOUT_METRIC_POLICY,
         "data_source": str(dataset.source),
         "openml_task": int(dataset.openml_task or 0),
         "openml_data": int(dataset.openml_data or 0),

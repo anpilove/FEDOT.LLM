@@ -115,9 +115,12 @@ change intentionally updates a documented public contract, you may describe the
 corresponding `test/**` update in `proposed_test_edits`; the controller preserves
 it for human review but never applies it to the checkout used by pytest.
 Do not import scoring harnesses, datasets, or case catalogs.
-Runtime evidence is measured ground truth. Form a causal hypothesis and prefer
-the smallest source change that directly tests it. Preserve public behavior and
-producer/consumer contracts that the evidence does not show to be broken.
+Runtime evidence is measured ground truth. Implement the stated mechanism.
+Use more than one edit when fit and predict must change together, and stop
+once that mechanism is testable. Do not shrink it to a comment, a rename, or a
+guard that leaves fitted state and predictions the same. Preserve public
+behavior and producer/consumer contracts that the evidence does not show to be
+broken.
 Respect source ownership: context labelled `Inherited runtime behavior` is shared
 by sibling operations. For operation-specific behavior, override the method in
 the named subclass instead of changing the shared base unless evidence shows all
@@ -169,8 +172,10 @@ the change intentionally updates a documented public contract, put the proposed
 `test/**` update in `proposed_test_edits`; it is review-only and cannot make the
 candidate pass its own pytest gate. Do not mention scoring harnesses, datasets,
 case catalogs, or bug names.
-Runtime evidence is measured ground truth. Form a causal hypothesis and prefer
-the smallest coordinated source change that directly tests it. Preserve public
+Runtime evidence is measured ground truth. Implement the stated mechanism
+with the fewest coordinated edits that make it testable. A fit/predict pair
+belongs in one candidate. Do not shrink the mechanism to a comment, a rename,
+or a guard that leaves fitted state and predictions the same. Preserve public
 behavior and producer/consumer contracts that the evidence does not show to be broken.
 Respect source ownership: context labelled `Inherited runtime behavior` is shared
 by sibling operations. If DEV feedback reports a sibling regression, move the
@@ -232,6 +237,7 @@ def propose_patch(
     max_edits: int = 1,
     checkout: Path | None = None,
     audit_metadata: dict | None = None,
+    tool_observer=None,
 ) -> PatchCandidate | None:
     if inference is None or not context.strip():
         return None
@@ -294,6 +300,8 @@ def propose_patch(
         if status == "run" and checkout is not None and (parsed.run_code or "").strip():
             last_run_code = parsed.run_code.strip()
             run_result = run_fedot_snippet(checkout, parsed.run_code)
+            if tool_observer is not None:
+                tool_observer("run_probe", run_result.status == "ok" and run_result.target_reached is True)
             from fedotllm.agents.evolve.discovery.research_tools import (
                 format_snippet_feedback,
             )
@@ -313,6 +321,8 @@ def propose_patch(
             opened = open_runtime(
                 checkout, parsed.file_path, line=int(parsed.line or 1)
             )
+            if tool_observer is not None:
+                tool_observer("read_source", bool(opened))
             if opened:
                 tool_history.append(
                     f"Step {step} action=read {parsed.file_path}:\n{opened[:8_000]}"
@@ -328,6 +338,9 @@ def propose_patch(
             _, opened = run_research_tool(
                 checkout, status, query=parsed.query, symbol=parsed.symbol
             )
+            if tool_observer is not None and status in {"symbol", "docs"}:
+                tool_observer("inspect_signature" if status == "symbol" else "inspect_docs",
+                              bool(opened) and not opened.lstrip().startswith("<"))
             tool_history.append(f"Step {step} action={status}:\n{opened[:8_000]}")
             continue
         break

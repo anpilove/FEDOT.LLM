@@ -137,6 +137,89 @@ HPO и часть `fedot/api/` сейчас покрыты хуже, потом�
 
 ## Архитектура
 
+### Проверяемые процедуры Fixer
+
+После завершения кампании можно собрать технические восстановления и предложить
+переиспользуемые процедуры. Curator получает типизированные действия и результаты
+технических проверок. FINAL, исходные патчи и закрытые примеры решений в его
+контекст не входят. Исторический feedback поиска также исключает FINAL/rejudge.
+
+```bash
+python -m fedotllm.agents.evolve procedures collect --workspace /absolute/completed-run
+python -m fedotllm.agents.evolve procedures curate \
+  --workspace /absolute/completed-run --library /absolute/procedures
+python -m fedotllm.agents.evolve procedures validate \
+  --library /absolute/procedures --proposal PROPOSAL_ID \
+  --cases /absolute/cases.json --workspace /absolute/validation \
+  --max-queries 30 --max-cost-usd 0.25
+python -m fedotllm.agents.evolve procedures approve \
+  --library /absolute/procedures --proposal PROPOSAL_ID --validation VALIDATION_ID
+```
+
+`collect` читает конкретный завершённый workspace. Старые журналы без manifest
+исходного вызова Fixer и связанных доказательств остаются `not_evaluated`.
+Curator выполняет максимум два модельных запроса с общим пределом $0.25.
+`validate` использует настоящий Fixer в изолированных локальных копиях исходников;
+его бюджет охватывает все сценарии и внутренние попытки.
+
+`cases.json` — список контроллерских сценариев с ролями `trigger`, `regression`
+и `transfer`. Пример одного элемента:
+
+```json
+{
+  "role": "trigger",
+  "source": "/absolute/immutable-source",
+  "manifest": "/absolute/completed-run/procedure_cases/CALL_ID.json",
+  "experience_workspace": "/absolute/completed-run",
+  "oracle": {
+    "target": {"file_path": "fedot/tiny.py", "symbol": "compute"},
+    "stock_observation": "2",
+    "patched_observation": "3",
+    "sensitivity_edit": {
+      "file_path": "fedot/tiny.py",
+      "old_code": "return value + 1",
+      "new_code": "return value + 9"
+    },
+    "sensitivity_observation": "10"
+  }
+}
+```
+
+Все сценарии относятся к одной версии исходников и модели. Для переноса нужна
+отдельная цель; переименование файла manifest или идентификатора задачи не делает
+случай независимым. Oracle хранится у контроллера и не передаётся Fixer.
+Проверка требует исполнения цели и правильных наблюдений на исходной версии,
+версии с патчем и отдельной контроллерской мутации. Постоянный print не проходит.
+Таймауты, ошибки доступа, модели или бюджета дают `not_evaluated`.
+
+После просмотра результатов approved-процедуры подключаются явно:
+
+```bash
+python -m fedotllm.agents.evolve run --fedot /absolute/FEDOT \
+  --workspace /absolute/new-campaign --procedure-library /absolute/procedures
+```
+
+Кампания сохраняет `procedure_snapshot.json`. При необходимости конкретный снимок
+выбирается через `--procedure-snapshot SNAPSHOT_ID`. Выдаются максимум две
+подходящие процедуры и 4096 байт инструкций. Активный снимок закреплён на время
+кампании; перед новым запуском проверяются текущие approval/revoke и совместимость.
+Для отзыва требуется доказательство неудачной технической проверки:
+
+```bash
+python -m fedotllm.agents.evolve procedures revoke \
+  --library /absolute/procedures --proposal PROPOSAL_ID \
+  --validation FAILED_VALIDATION_ID --reason apply_failed
+```
+
+Результаты проверки связаны с фактическими replay-артефактами и подписаны локальным
+ключом библиотеки. Флаг `validated=true` или самостоятельно составленный JSON не
+создаёт допуска. Библиотеку и её служебный ключ следует хранить вместе.
+`procedure_usage.jsonl` различает предложенную инструкцию и наблюдаемые действия;
+успешный запуск после подсказки сам по себе не доказывает её полезность.
+Команда `procedures compare` с аргументами `validate` выполняет экспериментальное
+сравнение кандидата в обоих порядках. Оно помечено `candidate_comparison`;
+неизвестные расходы извлечения и проверки не выдаются за полную экономию.
+
 | Каталог | Назначение |
 |---|---|
 | `agents/` | Verifier и Fixer |

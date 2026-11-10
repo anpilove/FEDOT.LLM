@@ -433,6 +433,7 @@ def test_registered_smoke_profile_reaches_fit_and_measures_holdout(
 ):
     from enum import Enum
     from types import ModuleType, SimpleNamespace
+    import numpy as np
 
     from fedotllm.agents.evolve.evaluation import _fedot_quality_worker as worker
     from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
@@ -462,11 +463,13 @@ def test_registered_smoke_profile_reaches_fit_and_measures_holdout(
 
         def predict(self, features):
             assert self.fitted
+            self.prediction = np.zeros(len(features))
 
         predict_proba = predict
 
         def forecast(self):
             assert self.fitted
+            self.prediction = np.zeros(12)
 
         def get_metrics(self, *, target, metric_names):
             assert self.fitted
@@ -490,7 +493,8 @@ def test_registered_smoke_profile_reaches_fit_and_measures_holdout(
     payload, _ = worker._evaluate_worker(job_spec(dataset, registry=registry), tmp_path / "result.json")
 
     assert payload["status"] == "ok", payload.get("detail")
-    assert payload["score"] == 0.75
+    assert np.isfinite(payload["score"])
+    assert payload["metric_observations"]["metric_policy"] == "independent-sklearn-full-precision-v1"
     assert payload["stage_timings"]["configure_fit_budget"]["status"] == "end"
     assert payload["stage_timings"]["fit"]["status"] == "end"
     assert payload["metric_observations"]["max_pipeline_fit_time_seconds"] == (

@@ -56,10 +56,15 @@ metric. Explain how data, fitted state or predictions would change across the af
 task family; the controller will choose suitable metrics after the hypothesis exists.
 
 "Use something newer" is not a mechanism. Compare the current behavior with a
-concrete alternative implementable with existing dependencies. Preserve unrelated
-task families and sibling operations. DEV decides whether it is better. If DEV is
-neutral, the change is useful only when an independent stock failure is reproduced
-and the same probe passes after patching. You do not have to pick this file.
+concrete alternative implementable with existing dependencies. A quality hypothesis
+names how fitted state, the information used at fit, or model selection would
+change for a task family. change_line is only the first insertion line; the
+mechanism may continue through that symbol. Skip the file when the only idea is a
+local constant, a renamed parameter, a log line, or a guard that leaves fitted
+state and predictions unchanged. Preserve unrelated task families and sibling
+operations. DEV decides whether it is better. If DEV is neutral, the change is
+useful only when an independent stock failure is reproduced and the same probe
+passes after patching. You do not have to pick this file.
 
 status=pick — record this file (or an opened neighbor) as a match site. The catalog
 walk continues with the next file; pick does not stop the scan. Fill `mechanism`,
@@ -252,12 +257,6 @@ def _impact(lead: MatchSite) -> int:
 
     score = 0
     sigs = set(lead.signals)
-    if "row_identity_contract" in sigs:
-        # This is a high-confidence silent-corruption pattern: independently
-        # filtered parent matrices are later joined by position. Put it before
-        # broad registry/default opportunities so Scout can inspect it within
-        # a small action and cost budget.
-        score += 6
     if "registry" in sigs or "defaults" in sigs:
         score += 3
     if "data_plane" in sigs or "pipeline" in sigs:
@@ -910,6 +909,46 @@ def _open_requested_runtime(
     return corrected, opened, bool(opened)
 
 
+def _catalog_plan_shortlist(
+    catalog: list[MatchSite],
+    *,
+    limit: int = 18,
+    deprioritized: set[str] | None = None,
+) -> list[MatchSite]:
+    """Spread a planning view across runtime areas.
+
+    The full catalog is too large for one planning request. Round-robin by
+    the third path component keeps composer, optimiser, data and operation
+    code visible together.
+    """
+
+    ordered = list(catalog)
+    if deprioritized:
+        fresh = [item for item in ordered if item.file_path not in deprioritized]
+        stale = [item for item in ordered if item.file_path in deprioritized]
+        ordered = fresh + stale
+    if len(ordered) <= limit:
+        return ordered
+    buckets: dict[str, list[MatchSite]] = {}
+    for item in ordered:
+        parts = item.file_path.split("/")
+        area = parts[2] if len(parts) > 2 else item.file_path
+        buckets.setdefault(area, []).append(item)
+    shortlist: list[MatchSite] = []
+    while len(shortlist) < limit:
+        progressed = False
+        for group in buckets.values():
+            if not group:
+                continue
+            shortlist.append(group.pop(0))
+            progressed = True
+            if len(shortlist) >= limit:
+                break
+        if not progressed:
+            break
+    return shortlist
+
+
 def _llm_pick(
     inference,
     checkout: Path,
@@ -1009,24 +1048,47 @@ def _llm_pick(
     budget_exhausted = False
     external_stop = ""
     catalog_plan: dict = {"presented": False, "selected_indices": []}
+    # Proposal history excludes repeated mechanisms, not their entire files.
+    # Keep the separate guard against defaults without runtime evidence.
+    unexecuted_default_files = {
+        item.file_path
+        for item in catalog
+        if item.file_path.endswith("/default_operation_params.json")
+        and not any(
+            str(evidence).startswith("executed operation:")
+            for evidence in item.evidence
+        )
+    }
     if present_full_catalog and catalog and action_limit > 1:
-        paths = tuple(item.file_path for item in catalog)
-        contexts = architecture_contexts(checkout, paths, max_chars_per_file=500)
+        plan_catalog = _catalog_plan_shortlist(
+            [item for item in catalog if item.file_path not in unexecuted_default_files],
+            limit=18,
+        )
+        paths = tuple(item.file_path for item in plan_catalog)
+        contexts = architecture_contexts(checkout, paths, max_chars_per_file=180)
         annotations = "\n".join(
             f"[{index}] {item.file_path}:{item.line} | {item.why[:180]} | "
             f"signals={','.join(item.signals)}"
-            for index, item in enumerate(catalog)
+            for index, item in enumerate(plan_catalog)
         )
         prompt = (
             "Review the complete FEDOT runtime catalog below before deep source "
             "inspection. Select up to three zero-based indices with the strongest "
-            "independent correctness or predictive-quality mechanisms. Do not infer "
-            "a solution from a filename alone; this is only a search order. Every "
-            "catalog entry remains eligible later.\n\nArchitecture contexts:\n"
+            "independent mechanisms that can change fitted representation, the "
+            "information used at fit, or which model is selected. A local guard or "
+            "constant is a weaker start. Do not infer a solution from a filename "
+            "alone; this is only a search order. Every catalog entry remains "
+            "eligible later.\n\nArchitecture contexts:\n"
             + contexts
             + "\n\nRuntime ranking annotations:\n"
             + annotations
         )
+        if prior_hypotheses:
+            prompt += (
+                "\n\nMechanisms already proposed. Do not repeat these mechanisms; "
+                "their files remain eligible for a substantively different mechanism:\n"
+                + json.dumps(prior_hypotheses, ensure_ascii=False)[:6_000]
+            )
         try:
             planned, raw = capture_structured_create(
                 inference,
@@ -1041,10 +1103,10 @@ def _llm_pick(
                 dict.fromkeys(
                     index
                     for index in planned.selected_indices
-                    if 0 <= index < len(catalog)
+                    if 0 <= index < len(plan_catalog)
                 )
             )
-            preferred = [catalog[index] for index in indices]
+            preferred = [plan_catalog[index] for index in indices]
             preferred_ids = {id(item) for item in preferred}
             catalog = preferred + [item for item in catalog if id(item) not in preferred_ids]
             catalog_plan = {
@@ -1071,8 +1133,6 @@ def _llm_pick(
                 }
             else:
                 failure = classify_model_failure(exc)
-                if failure.infrastructure:
-                    raise failure from exc
                 catalog_plan = {
                     "presented": True,
                     "selected_indices": [],
@@ -1086,11 +1146,12 @@ def _llm_pick(
     per_file_steps = research_steps + 1
     excluded_exact = set(excluded_sites or ())
     excluded_semantic = set(excluded_semantic_sites or ())
+    infra_failures = 0
     for lead in (() if external_stop else catalog):
         if len(found) >= want or actions >= action_limit:
             budget_exhausted = actions >= action_limit
             break
-        if lead.file_path in seen:
+        if lead.file_path in seen or lead.file_path in unexecuted_default_files:
             continue
         walked += 1
         # Scout ranks a symbol, not an entire module.  Whole 300–1000 line files
@@ -1255,8 +1316,7 @@ def _llm_pick(
                     picked = None
                     break
                 failure = classify_model_failure(exc)
-                if failure.infrastructure:
-                    raise failure from exc
+                infra_failures += 1
                 rounds.append(
                     {
                         "file_path": lead.file_path,
@@ -1265,8 +1325,14 @@ def _llm_pick(
                     }
                 )
                 logger.info(
-                    "evolve pick %s/%s error %s", walked, n_files, lead.file_path
+                    "evolve pick %s/%s infrastructure %s (%s)",
+                    walked,
+                    n_files,
+                    lead.file_path,
+                    failure.category,
                 )
+                if failure.infrastructure and infra_failures >= 2:
+                    external_stop = "llm_infrastructure"
                 picked = None
                 break
             if raw:
@@ -1545,6 +1611,9 @@ def _llm_pick(
                     picked.line,
                 )
                 picked = None
+                if reject_status in _DEFAULTS_GATE_STATUSES:
+                    declined_files.add(lead.file_path)
+                    break
                 if step < per_file_steps:
                     continue
                 break

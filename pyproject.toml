@@ -67,6 +67,7 @@ fedotllm = [
     "web/**/*.html",
     "web/**/*.js",
     "web/**/*.png",
+    "web/.streamlit/config.toml",
 ]
 
 [tool.ty.environment]

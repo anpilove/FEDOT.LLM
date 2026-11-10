@@ -17,7 +17,8 @@ from fedotllm.agents.evolve.evaluation.smoke_data import smoke_registry
 
 
 def run_fixture(tmp_path, monkeypatch, *, variant="operations", problem="regression",
-                policy="disabled-sqlite-v1", enabled_at=None, missing_attribute=False):
+                policy="disabled-sqlite-v1", enabled_at=None, missing_attribute=False,
+                final_pipeline=None):
     """Simulate the two public FEDOT cache APIs and their disk side effects."""
     enum = Enum("TaskTypesEnum", ["classification", "regression", "ts_forecasting"])
     flag_attrs = ({"use_operations_cache": "operations_cache",
@@ -39,6 +40,8 @@ def run_fixture(tmp_path, monkeypatch, *, variant="operations", problem="regress
             self.params = {key: kwargs.get(key, True) for key in flag_attrs}
             self.api_composer = SimpleNamespace(was_optimised=True, was_tuned=False)
             self.history = None
+            if final_pipeline is not None:
+                self.current_pipeline = final_pipeline
             for flag, attr in flag_attrs.items():
                 active = self.params[flag] or enabled_at == "constructor"
                 setattr(self.api_composer, attr, object() if active else None)
@@ -77,6 +80,8 @@ def run_fixture(tmp_path, monkeypatch, *, variant="operations", problem="regress
     dataset = SimpleNamespace(task_id="fixture", problem=problem, metric=metric, forecast_horizon=1)
     fold = {"X_train": [1], "y_train": [1], "X_test": [1], "y_test": [1],
             "n_train": 1, "n_test": 1, "loader": "fixture"}
+    if problem == "classification":
+        fold.update(X_test=[0.1, 0.9], y_test=[0, 1], n_test=2)
     monkeypatch.setattr(worker, "load_worker_fold", lambda spec: (dataset, fold))
     monkeypatch.setattr(worker, "configure_worker_runtime", lambda out: {"temp_dir": str(tmp_path)})
     spec = tmp_path / "spec.json"
@@ -110,6 +115,7 @@ def test_disabled_policy_creates_no_sqlite_cache_on_supported_task_and_runtime(
     assert payload["status"] == "ok"
     assert caches == []
     observations = payload["metric_observations"]
+    assert observations["metric_policy"] == "independent-sklearn-full-precision-v1"
     assert observations["fedot_cache_policy"] == "disabled-sqlite-v1"
     assert observations["fedot_cache_flags"] == (
         {"use_operations_cache": False, "use_preprocessing_cache": False, "use_predictions_cache": False}
@@ -130,6 +136,7 @@ def test_disabled_policy_rejects_runtime_that_keeps_or_reenables_a_cache(tmp_pat
     assert payload["score"] is None
     assert payload["metric_observations"]["metric_outcome"] == "not_measured"
     assert payload["metric_observations"]["metric_valid"] is False
+    assert payload["metric_observations"]["metric_policy"] == "independent-sklearn-full-precision-v1"
 
 
 def test_disabled_policy_rejects_missing_expected_composer_attribute(tmp_path, monkeypatch):
@@ -145,6 +152,23 @@ def test_explicit_legacy_policy_preserves_its_cache_behavior(tmp_path, monkeypat
     assert rc == 0, payload.get("detail")
     assert payload["metric_observations"]["fedot_cache_policy"] == "isolated-worker-v1"
     assert len(caches) == 3
+
+
+@pytest.mark.parametrize("pipeline,expected_id,expected_operations", [
+    (SimpleNamespace(descriptive_id="ar(forecast)",
+                     nodes=[SimpleNamespace(operation=SimpleNamespace(operation_type="ar")),
+                            SimpleNamespace(operation=SimpleNamespace(operation_type="lagged"))]),
+     "ar(forecast)", ["ar", "lagged"]),
+    (None, None, []),
+])
+def test_worker_records_final_pipeline_without_exporting_predictions(
+        tmp_path, monkeypatch, pipeline, expected_id, expected_operations):
+    rc, payload, _ = run_fixture(tmp_path, monkeypatch, final_pipeline=pipeline)
+    assert rc == 0, payload.get("detail")
+    observations = payload["metric_observations"]
+    assert observations["final_pipeline"] == expected_id
+    assert observations["final_pipeline_operations"] == expected_operations
+    assert "prediction" not in observations and "target" not in observations
 
 
 def test_new_production_and_smoke_protocols_cannot_reuse_legacy_stock_metrics():
