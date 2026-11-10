@@ -11,6 +11,7 @@ import shutil
 import sys
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ from fedotllm.agents.evolve.controller.quality_queue import (
 )
 from fedotllm.agents.evolve.evaluation.fedot_quality import (
     _score_from_payload,
+    _worker_binding_matches,
     create_worker_artifact_plan,
     decision_from_quality_jobs,
     run_quality_jobs,
@@ -428,6 +430,83 @@ def quality_queue_lock(workspace: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+_ACTIVE_SIDE_EVENTS = frozenset({
+    "quality_task_side_started", "quality_task_worker_spawned", "quality_task_side_waiting_stock_cache",
+})
+_TERMINAL_SIDE_EVENTS = frozenset({
+    "quality_task_side_finished", "quality_task_side_reused", "quality_task_side_interrupted",
+})
+
+
+def _shared_stock_result(observations: dict) -> bool:
+    return observations.get("cache_hit") is True or observations.get("singleflight_shared") is True
+
+
+def _latest_side_events(journal: Path, events: Iterable[dict]) -> dict[tuple[str, str, str], dict]:
+    """Project the latest attempt while preserving its first settled outcome."""
+
+    journal_path = journal.resolve()
+    latest: dict[tuple[str, str, str], dict] = {}
+    for event in events:
+        phase = event.get("event")
+        if not isinstance(phase, str) or phase not in _ACTIVE_SIDE_EVENTS | _TERMINAL_SIDE_EVENTS:
+            continue
+        candidate, task_id, side = (event.get(key) for key in ("candidate", "task_id", "side"))
+        attempt = event.get("attempt", 1)
+        if not all(isinstance(value, str) and value for value in (candidate, task_id, side)):
+            continue
+        if side not in {"stock", "patch"}:
+            continue
+        if type(attempt) is not int or attempt < 1:
+            continue
+        key = (candidate, task_id, side)
+        previous = latest.get(key)
+        if previous is not None:
+            previous_attempt = previous.get("attempt", 1)
+            if attempt < previous_attempt or (
+                attempt == previous_attempt and previous["event"] in _TERMINAL_SIDE_EVENTS
+            ):
+                continue
+            previous_invocation = previous.get("worker_invocation_id")
+            invocation = event.get("worker_invocation_id")
+            if attempt == previous_attempt and previous_invocation and invocation and invocation != previous_invocation:
+                continue
+
+        result = event.get("result")
+        if phase in _TERMINAL_SIDE_EVENTS and not isinstance(result, dict):
+            continue
+        spec = event.get("spec")
+        spec = spec if isinstance(spec, dict) else {}
+        observations = result.get("metric_observations") if isinstance(result, dict) else None
+        observations = observations if isinstance(observations, dict) else {}
+        consumer_records = (event, spec, event.get("worker_paths"), spec.get("worker_paths"))
+        result_records = (result, observations, observations.get("worker_paths"))
+        if _shared_stock_result(observations):
+            producer_records = (*result_records, event.get("shared_worker_paths"))
+            if side != "stock" or not _worker_binding_matches(*producer_records, task_id=task_id, side=side):
+                continue
+        else:
+            consumer_records += result_records
+        if not _worker_binding_matches(
+            *consumer_records, task_id=task_id, side=side, attempt=attempt,
+            attempt_id=f"{candidate}:{task_id}:{side}:{attempt}",
+        ):
+            continue
+        artifact_records = (*consumer_records, *result_records, event.get("shared_worker_paths"))
+        paths = {
+            path for record in artifact_records if isinstance(record, dict)
+            for field in ("worker_spec_path", "worker_result_path", "stage_status_path", "timeout_manifest_path")
+            if isinstance(path := record.get(field), str) and path
+        }
+        try:
+            if any(Path(path).expanduser().resolve() == journal_path for path in paths):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        latest[key] = event
+    return latest
+
+
 def _recover_side_state(
     journal: Path,
     *,
@@ -441,8 +520,6 @@ def _recover_side_state(
     wanted_tasks = set(task_ids)
     attempts: dict[tuple[str, str], int] = {}
     results: dict[tuple[str, str], ScoreResult] = {}
-    latest_phase: dict[tuple[str, str], str] = {}
-    latest_event: dict[tuple[str, str], dict] = {}
     if journal.exists() and not journal.is_char_device():
         tail_repair = repair_incomplete_jsonl_tail(journal)
         if tail_repair is not None and journal != Path("/dev/null"):
@@ -451,39 +528,21 @@ def _recover_side_state(
                 {"event": "quality_journal_tail_repaired", **tail_repair},
             )
             append_journal(journal, repaired)
-    for event in read_quality_events(
-        journal, candidate_id=candidate_id, ignore_incomplete_tail=True
-    ):
-        if (
-            str(event.get("candidate") or "") != candidate_id
-            or str(event.get("registry_identity") or "") != registry_identity
-            or (evaluation_identity is not None and event.get("evaluation_identity") != evaluation_identity)
-        ):
-            continue
-        task_id = str(event.get("task_id") or "")
-        side = str(event.get("side") or "")
-        if task_id not in wanted_tasks or side not in {"stock", "patch"}:
-            continue
+    events = read_quality_events(journal, candidate_id=candidate_id, ignore_incomplete_tail=True)
+    latest = _latest_side_events(journal, (
+        event for event in events
+        if event.get("candidate") == candidate_id
+        and event.get("registry_identity") == registry_identity
+        and isinstance(event.get("task_id"), str)
+        and event.get("task_id") in wanted_tasks
+        and (evaluation_identity is None or event.get("evaluation_identity") == evaluation_identity)
+    ))
+    for (_, task_id, side), event in latest.items():
         key = (task_id, side)
-        phase = str(event.get("event") or "")
-        attempt = int(event.get("attempt") or 0)
-        attempts[key] = max(attempts.get(key, 0), attempt)
-        latest_event[key] = event
-        is_active_attempt = phase in {
-            "quality_task_side_started", "quality_task_worker_spawned",
-            "quality_task_side_waiting_stock_cache",
-        }
-        latest_phase[key] = "quality_task_side_started" if is_active_attempt else phase
-        if is_active_attempt:
-            results.pop(key, None)
-        if phase not in {
-            "quality_task_side_finished", "quality_task_side_reused",
-            "quality_task_side_interrupted",
-        }:
+        attempts[key] = event.get("attempt", 1)
+        if event["event"] not in _TERMINAL_SIDE_EVENTS:
             continue
-        payload = event.get("result") or {}
-        if not isinstance(payload, dict):
-            continue
+        payload = event["result"]
         try:
             result = _score_from_payload(
                 task_id,
@@ -504,9 +563,11 @@ def _recover_side_state(
                 duration_s=0.0,
                 metric_observations=observations,
             )
-        if not isinstance((result.metric_observations or {}).get("worker_paths"), dict):
-            recorded_paths = event.get("worker_paths")
-            if isinstance(recorded_paths, dict):
+        recorded_paths = event.get("worker_paths")
+        if isinstance(recorded_paths, dict):
+            if _shared_stock_result(result.metric_observations):
+                result.metric_observations["consumer_worker_paths"] = dict(recorded_paths)
+            elif not isinstance(result.metric_observations.get("worker_paths"), dict):
                 result.metric_observations["worker_paths"] = dict(recorded_paths)
                 if recorded_paths.get("worker_invocation_id"):
                     result.metric_observations["worker_invocation_id"] = recorded_paths["worker_invocation_id"]
@@ -515,11 +576,10 @@ def _recover_side_state(
     # A process can stop after the durable `started` event but before `finished`.
     # Preserve that attempt and allow exactly one recovery attempt under the normal
     # retry budget; an unfinished second attempt remains unresolved, not looped.
-    for key, phase in latest_phase.items():
-        if phase != "quality_task_side_started" or key in results:
+    for (_, task_id, _side), previous in latest.items():
+        if previous["event"] not in _ACTIVE_SIDE_EVENTS:
             continue
-        task_id, _side = key
-        previous = latest_event[key]
+        key = (task_id, _side)
         recovered_result = _recover_durable_worker_result(
             previous,
             candidate_id=candidate_id,
@@ -574,7 +634,7 @@ def _recover_side_state(
             detail=detail,
             metric_observations={
                 "failure_kind": "controller_interrupted",
-                "interrupted_after_event": latest_event[key].get("event"),
+                "interrupted_after_event": previous.get("event"),
             },
         )
         # Make recovery itself durable. Otherwise the next launch only sees an
@@ -1637,19 +1697,27 @@ def _drain_quality_queue_locked(
         for job in results
         for task_id in job["task_ids"]
     }
-    stock_results: dict[tuple[str, str], dict] = {}
-    for event in read_quality_events(journal):
-        if (
-            event.get("event") not in {"quality_task_side_finished", "quality_task_side_reused"}
-            or event.get("side") != "stock"
-            or event.get("registry_identity") != registry.identity
-        ):
-            continue
-        task_id = str(event.get("task_id") or "")
-        candidate_id = str(event.get("candidate") or "")
-        result = event.get("result")
-        if (candidate_id, task_id) in expected_stock and isinstance(result, dict):
-            stock_results[(candidate_id, task_id)] = result
+    events = read_quality_events(journal)
+    identities = {
+        event["candidate"]: event["evaluation_identity"]
+        for event in events
+        if event.get("event") == "fedot_quality"
+        and event.get("registry_identity") == registry.identity
+        and isinstance(event.get("candidate"), str)
+        and "evaluation_identity" in event
+    }
+    latest_stock = _latest_side_events(journal, (
+        event for event in events
+        if event.get("side") == "stock"
+        and event.get("registry_identity") == registry.identity
+        and (str(event.get("candidate") or ""), str(event.get("task_id") or "")) in expected_stock
+        and event.get("evaluation_identity") == identities.get(event["candidate"], event.get("evaluation_identity"))
+    ))
+    stock_results = {
+        (candidate_id, task_id): event["result"]
+        for (candidate_id, task_id, _), event in latest_stock.items()
+        if event["event"] in _TERMINAL_SIDE_EVENTS
+    }
     stock_summary = []
     for (candidate_id, task_id), result in stock_results.items():
         try:

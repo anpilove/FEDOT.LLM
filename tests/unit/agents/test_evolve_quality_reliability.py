@@ -124,6 +124,31 @@ def test_malformed_stock_cache_is_recomputed_instead_of_stopping_measurement(tmp
     assert len((tmp_path / "calls.jsonl").read_text().splitlines()) == 2
 
 
+@pytest.mark.parametrize("field", ["task_id", "side", "attempt_id"])
+def test_stock_cache_with_contradictory_producer_is_recomputed(tmp_path, monkeypatch, field):
+    quality, registry = _protocol_fixture(
+        tmp_path, monkeypatch,
+        payload=b'{"status":"ok","score":0.75,"metric_observations":{"metric_valid":true}}',
+    )
+    options = {"checkout": tmp_path, "side": "stock", "registry": registry}
+    first = quality.run_quality_side("fedot-ts-beer", proposal_id="owner", **options)
+    assert first.status == "ok"
+    cache = next((tmp_path / "stock_cache").glob("*.json"))
+    payload = json.loads(cache.read_text())
+    payload[field] = {
+        "task_id": "fedot-ts-arctic",
+        "side": "patch",
+        "attempt_id": "owner:fedot-ts-beer:patch:1",
+    }[field]
+    cache.write_text(json.dumps(payload))
+
+    result = quality.run_quality_side("fedot-ts-beer", proposal_id="consumer", **options)
+
+    assert result.status == "ok"
+    assert not result.metric_observations.get("cache_hit")
+    assert len((tmp_path / "calls.jsonl").read_text().splitlines()) == 2
+
+
 def test_successful_worker_result_survives_until_the_side_event_is_persisted(tmp_path, monkeypatch):
     quality, registry = _protocol_fixture(
         tmp_path, monkeypatch,
@@ -215,14 +240,22 @@ def test_stock_cache_hit_keeps_owner_artifacts_separate_from_current_attempt(tmp
     owner_result = tmp_path / "prior-attempt.json"
     owner_stage = tmp_path / "prior-attempt.stages.json"
     owner_log.write_text("cached baseline artifact")
+    owner_paths = {
+        "attempt_id": "producer:fedot-ts-beer:stock:2",
+        "worker_invocation_id": "a" * 32,
+        "worker_log_path": str(owner_log),
+        "worker_result_path": str(owner_result),
+        "stage_status_path": str(owner_stage),
+    }
     stock_result = ScoreResult(
         "fedot-ts-beer", "ok", 0.9,
         metric_observations={
-            "cache_hit": True, "worker_log_path": str(owner_log),
+            "cache_hit": True, "metric_valid": True, "worker_log_path": str(owner_log),
             "worker_result_path": str(owner_result), "stage_status_path": str(owner_stage),
+            "worker_paths": owner_paths, "worker_invocation_id": owner_paths["worker_invocation_id"],
         },
     )
-    patched_result = ScoreResult("fedot-ts-beer", "ok", 0.92)
+    patched_result = ScoreResult("fedot-ts-beer", "ok", 0.90, metric_observations={"metric_valid": True})
 
     def fake_jobs(*, on_side_event, **_kwargs):
         for side, result in (("stock", stock_result), ("patch", patched_result)):
@@ -232,22 +265,34 @@ def test_stock_cache_hit_keeps_owner_artifacts_separate_from_current_attempt(tmp
             on_side_event(spec, side, "finished", result, 1)
         return []
 
-    monkeypatch.setattr(executor, "run_quality_jobs", fake_jobs)
-    monkeypatch.setattr(executor, "decision_from_quality_jobs", lambda _rows, **_kwargs: Decision(False, "drop", 0.02))
+    journal = workspace / "quality_jobs.jsonl"
+    options = dict(journal=journal, candidate=PatchCandidate("improvement-0"),
+                   task_ids=("fedot-ts-beer",), registry=registry)
+    with monkeypatch.context() as setup:
+        setup.setattr(executor, "run_quality_jobs", fake_jobs)
+        executor.measure_fedot_quality(source, source, **options)
 
-    executor.measure_fedot_quality(
-        source, source, journal=workspace / "quality_jobs.jsonl",
-        candidate=PatchCandidate("improvement-0"), task_ids=("fedot-ts-beer",), registry=registry,
-    )
-
-    events = storage.read_jsonl(workspace / "quality_jobs.jsonl", strict=True)
+    events = storage.read_jsonl(journal, strict=True)
     stock_finished = next(
         event for event in events
         if event.get("event") == "quality_task_side_finished" and event.get("side") == "stock"
     )
     assert stock_finished["artifact_state"] == "stock_cache_hit"
     assert stock_finished["worker_paths"]["worker_log_path"] != str(owner_log)
-    assert stock_finished["shared_worker_paths"]["worker_log_path"] == str(owner_log)
+    assert stock_finished["shared_worker_paths"] == owner_paths
+
+    decision = executor.measure_fedot_quality(source, source, **options)
+
+    assert decision.quality_outcome == "insufficient_effect"
+    assert decision.regression_deltas == {"fedot-ts-beer": 0.0}
+    replayed = storage.read_jsonl(journal, strict=True)[len(events):]
+    assert not any(event.get("event") == "quality_task_worker_spawned" for event in replayed)
+    stock_reused = next(
+        event for event in replayed
+        if event.get("event") == "quality_task_side_reused" and event.get("side") == "stock"
+    )
+    assert stock_reused["worker_paths"] == stock_finished["worker_paths"]
+    assert stock_reused["shared_worker_paths"] == owner_paths
 
 
 def test_corrupt_stage_snapshot_preserves_real_worker_timeout(tmp_path, monkeypatch):
@@ -410,6 +455,59 @@ def test_new_attempt_does_not_reuse_result_from_previous_attempt(tmp_path):
     )
     assert attempts[("fedot-ts-beer", "stock")] == 2
     assert results[("fedot-ts-beer", "stock")].status == "crash"
+
+
+@pytest.mark.parametrize("phase, ordinal", [("started", 2), ("finished", 2), ("finished", 1)])
+def test_recovery_preserves_settled_attempt_against_late_events(tmp_path, phase, ordinal):
+    journal = tmp_path / "quality_jobs.jsonl"
+    common = dict(candidate="a", task_id="fedot-ts-beer", side="stock", registry_identity="v1")
+    storage.append_journal(journal, {
+        **common, "event": "quality_task_side_finished", "attempt": 2,
+        "result": {"status": "timeout", "score": None},
+    })
+    storage.append_journal(journal, {
+        **common, "event": f"quality_task_side_{phase}", "attempt": ordinal,
+        "result": {"status": "ok", "score": 0.9, "metric_observations": {"metric_valid": True}},
+    })
+
+    results, attempts = executor._recover_side_state(
+        journal, candidate_id="a", task_ids=("fedot-ts-beer",), registry_identity="v1",
+    )
+
+    key = ("fedot-ts-beer", "stock")
+    assert attempts == {key: 2}
+    assert results[key].status == "timeout"
+    assert len(storage.read_jsonl(journal, strict=True)) == 2
+
+
+@pytest.mark.parametrize("mismatch", ["attempt_id", "dataset", "side", "journal_as_result"])
+def test_recovery_ignores_terminal_event_with_wrong_binding(tmp_path, mismatch):
+    journal = tmp_path / "quality_jobs.jsonl"
+    common = dict(candidate="a", task_id="fedot-ts-beer", side="stock", registry_identity="v1")
+    storage.append_journal(journal, {
+        **common, "event": "quality_task_side_finished", "attempt": 1,
+        "result": {"status": "ok", "score": 0.75, "metric_observations": {"metric_valid": True}},
+    })
+    conflicting = {
+        "attempt_id": {"attempt_id": "a:fedot-ts-beer:stock:3"},
+        "dataset": {"spec": {"source_dataset": "fedot-ts-arctic"}},
+        "side": {"result": {"status": "ok", "score": 0.9, "side": "patch",
+                            "metric_observations": {"metric_valid": True}}},
+        "journal_as_result": {"worker_paths": {"worker_result_path": str(journal)}},
+    }[mismatch]
+    storage.append_journal(journal, {
+        **common, "event": "quality_task_side_finished", "attempt": 2,
+        "result": {"status": "ok", "score": 0.9, "metric_observations": {"metric_valid": True}},
+        **conflicting,
+    })
+
+    results, attempts = executor._recover_side_state(
+        journal, candidate_id="a", task_ids=("fedot-ts-beer",), registry_identity="v1",
+    )
+
+    key = ("fedot-ts-beer", "stock")
+    assert attempts == {key: 1}
+    assert results[key].score == 0.75
 
 
 def test_unfinished_spawned_event_recovers_as_interrupted_attempt(tmp_path):
@@ -932,10 +1030,17 @@ def test_recovery_rejects_worker_result_with_mismatched_identity(
         evaluation_identity=expected_identity["evaluation_identity"],
     )
 
-    assert results[("fedot-ts-beer", "stock")].status == "crash"
-    assert attempts[("fedot-ts-beer", "stock")] == 1
     events = executor.read_quality_events(path)
-    assert len([row for row in events if row.get("event") == "quality_task_side_interrupted"]) == 1
+    interrupted = [row for row in events if row.get("event") == "quality_task_side_interrupted"]
+    if event_override:
+        # A conflicting journal envelope cannot reserve an attempt.
+        assert results == {}
+        assert attempts == {}
+        assert interrupted == []
+    else:
+        assert results[("fedot-ts-beer", "stock")].status == "crash"
+        assert attempts[("fedot-ts-beer", "stock")] == 1
+        assert len(interrupted) == 1
     assert not [row for row in events if row.get("event") == "quality_task_side_finished"]
 
 
@@ -1012,7 +1117,7 @@ def test_partial_dataset_check_cannot_accept_whole_improvement(tmp_path, monkeyp
     assert "keep" in disposition and disposition["keep"] is None
 
 
-@pytest.mark.parametrize("incomplete", [None, "missing", "unattested", "invalid_score"])
+@pytest.mark.parametrize("incomplete", [None, "missing", "unattested", "invalid_score", "late_success"])
 def test_stock_ok_requires_current_requested_pairs_with_valid_scores(tmp_path, monkeypatch, incomplete):
     source, workspace = _enqueue(tmp_path)
     registry = load_quality_registry()
@@ -1040,6 +1145,8 @@ def test_stock_ok_requires_current_requested_pairs_with_valid_scores(tmp_path, m
     def measure(*_args, candidate, task_ids, **_kwargs):
         assert task_ids == selected
         record(candidate.candidate_id, selected[0])
+        if incomplete == "late_success":
+            record(candidate.candidate_id, selected[1], status="timeout", score=None, metric_valid=False)
         if incomplete != "missing":
             record(
                 candidate.candidate_id,

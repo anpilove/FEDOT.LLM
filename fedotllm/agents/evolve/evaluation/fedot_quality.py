@@ -462,6 +462,49 @@ def _identity_matches(payload: dict, expected: dict) -> bool:
     return all(blob.get(key) == value for key, value in expected.items())
 
 
+def _worker_binding_matches(
+    *records: dict | None,
+    task_id: str,
+    side: str,
+    attempt: int | None = None,
+    attempt_id: str | None = None,
+) -> bool:
+    """Check recorded bindings, allowing absent fields in older artifacts."""
+
+    identity: dict[str, object] = {"task_id": task_id, "source_dataset": task_id, "side": side}
+    if attempt is not None:
+        identity["attempt"] = attempt
+    if attempt_id is not None:
+        identity["attempt_id"] = attempt_id
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key in ("task_id", "source_dataset", "side", "attempt", "attempt_id", "worker_invocation_id"):
+            value = record.get(key)
+            if value is None:
+                continue
+            if key == "attempt" and (type(value) is not int or value < 1):
+                return False
+            if identity.setdefault(key, value) != value:
+                return False
+
+    producer_attempt_id = identity.get("attempt_id")
+    if attempt_id is not None or producer_attempt_id is None:
+        return True
+    if not isinstance(producer_attempt_id, str):
+        return False
+    prefix, _, ordinal = producer_attempt_id.rpartition(":")
+    suffix = f":{task_id}:{side}"
+    return (
+        prefix.endswith(suffix)
+        and len(prefix) > len(suffix)
+        and ordinal.isascii()
+        and ordinal.isdecimal()
+        and not ordinal.startswith("0")
+        and ordinal == str(identity.get("attempt", ordinal))
+    )
+
+
 def _load_stock_cache(
     dataset: QualityDataset,
     registry: QualityRegistry,
@@ -491,6 +534,10 @@ def _load_stock_cache(
         if payload.get("status") != "ok":
             continue
         if not _identity_matches(payload, expected):
+            continue
+        observations = payload.get("metric_observations")
+        paths = observations.get("worker_paths") if isinstance(observations, dict) else None
+        if not _worker_binding_matches(payload, observations, paths, task_id=dataset.task_id, side="stock"):
             continue
         try:
             result = _score_from_payload(
@@ -1204,7 +1251,8 @@ def run_quality_pair(
         if previous is not None and (
             not _retryable_quality_failure(previous) or attempt_count >= 2
         ):
-            original_paths = (previous.metric_observations or {}).get("worker_paths")
+            observations = previous.metric_observations or {}
+            original_paths = observations.get("consumer_worker_paths") or observations.get("worker_paths")
             if isinstance(original_paths, dict):
                 side_spec["worker_paths"] = dict(original_paths)
             if on_side_event is not None:
@@ -1329,7 +1377,8 @@ def _run_quality_pair_async(
         if prior is not None and (
             not _retryable_quality_failure(prior) or attempt_count >= 2
         ):
-            original_paths = (prior.metric_observations or {}).get("worker_paths")
+            observations = prior.metric_observations or {}
+            original_paths = observations.get("consumer_worker_paths") or observations.get("worker_paths")
             if isinstance(original_paths, dict):
                 side_spec["worker_paths"] = dict(original_paths)
             if on_side_event is not None:
