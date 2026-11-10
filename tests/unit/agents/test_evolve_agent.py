@@ -305,6 +305,34 @@ def test_compare_pack_uses_per_task_rmse_threshold():
     assert decision.regression_deltas["cholesterol"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_compare_pack_requires_every_lift_measurement(missing):
+    stock = {"lift": _score("lift", "ok", 0.7), "other": _score("other", "ok", 0.7)}
+    patched = {"lift": _score("lift", "ok", 0.8)}
+    if not missing:
+        patched["other"] = _score("other", "invalid", float("nan"))
+
+    decision = compare_pack(stock, patched, lift_ids=("lift", "other"), protect_ids=())
+
+    assert decision.keep is False
+    assert decision.infrastructure_error
+    assert decision.regression_deltas["other"] is None
+
+
+@pytest.mark.parametrize("crashed_side", ["stock", "patch"])
+def test_compare_pack_does_not_score_a_crash(crashed_side):
+    stock = {"lift": _score("lift", "ok", 0.7)}
+    patched = {"lift": _score("lift", "ok", 0.8)}
+    crashed = stock if crashed_side == "stock" else patched
+    crashed["lift"] = _score("lift", "crash", 0.5)
+
+    decision = compare_pack(stock, patched, lift_ids=("lift",), protect_ids=())
+
+    assert decision.keep is False
+    assert decision.regression_deltas["lift"] is None
+    assert decision.infrastructure_error is (crashed_side == "stock")
+
+
 def test_compare_pack_distinguishes_small_metric_signal_from_practical_keep():
     stock = {"cholesterol": _score("cholesterol", "ok", 50.0)}
     patched = {"cholesterol": _score("cholesterol", "ok", 49.8)}

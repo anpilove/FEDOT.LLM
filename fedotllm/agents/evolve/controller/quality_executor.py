@@ -876,7 +876,7 @@ def measure_fedot_quality(
         pair_group_id=pair_group_id,
         on_side_wait=record_side_wait if journal is not None else None,
     )
-    decision = decision_from_quality_jobs(rows)
+    decision = decision_from_quality_jobs(rows, expected_task_ids=tuple(ids))
     if required_task_ids is not None and set(ids) != set(required_task_ids):
         decision.keep = None
         decision.final_keep = None
@@ -1632,7 +1632,12 @@ def _drain_quality_queue_locked(
         if paused_for_retry.is_set():
             break
 
-    stock_rows: dict[tuple[str, str], dict] = {}
+    expected_stock = {
+        (job["candidate_id"], task_id)
+        for job in results
+        for task_id in job["task_ids"]
+    }
+    stock_results: dict[tuple[str, str], dict] = {}
     for event in read_quality_events(journal):
         if (
             event.get("event") not in {"quality_task_side_finished", "quality_task_side_reused"}
@@ -1642,20 +1647,29 @@ def _drain_quality_queue_locked(
             continue
         task_id = str(event.get("task_id") or "")
         candidate_id = str(event.get("candidate") or "")
-        result = event.get("result") or {}
-        if task_id and isinstance(result, dict):
-            stock_rows[(candidate_id, task_id)] = {
+        result = event.get("result")
+        if (candidate_id, task_id) in expected_stock and isinstance(result, dict):
+            stock_results[(candidate_id, task_id)] = result
+    stock_summary = []
+    for (candidate_id, task_id), result in stock_results.items():
+        try:
+            validated = _score_from_payload(task_id, result, env_hash="", cmd="")
+            status = validated.status
+            observations = validated.metric_observations
+        except (TypeError, ValueError, OverflowError):
+            status = "invalid"
+            observations = {}
+        stock_summary.append(
+            {
                 "candidate_id": candidate_id,
                 "task_id": task_id,
-                "status": result.get("status"),
+                "status": status,
                 "score": result.get("score"),
-                "search_ran": bool((result.get("metric_observations") or {}).get("search_ran")),
-                "cache_hit": bool((result.get("metric_observations") or {}).get("cache_hit")),
-                "singleflight_shared": bool(
-                    (result.get("metric_observations") or {}).get("singleflight_shared")
-                ),
+                "search_ran": bool(observations.get("search_ran")),
+                "cache_hit": bool(observations.get("cache_hit")),
+                "singleflight_shared": bool(observations.get("singleflight_shared")),
             }
-    stock_summary = list(stock_rows.values())
+        )
     results.sort(key=lambda row: result_order.get(
         str(row.get("candidate_id") or ""), len(result_order)
     ))
@@ -1663,7 +1677,9 @@ def _drain_quality_queue_locked(
         "mode": "drain",
         "registry_identity": registry.identity,
         "task_ids": list(dict.fromkeys(row["task_id"] for row in stock_summary)),
-        "stock_ok": bool(stock_summary) and all(row["status"] == "ok" for row in stock_summary),
+        "stock_ok": bool(expected_stock)
+        and stock_results.keys() == expected_stock
+        and all(row["status"] == "ok" for row in stock_summary),
         "stock": stock_summary,
         "stock_cache_hits": [
             f"{row['candidate_id']}:{row['task_id']}"

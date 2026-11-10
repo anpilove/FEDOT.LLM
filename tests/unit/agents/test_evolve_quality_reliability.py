@@ -233,7 +233,7 @@ def test_stock_cache_hit_keeps_owner_artifacts_separate_from_current_attempt(tmp
         return []
 
     monkeypatch.setattr(executor, "run_quality_jobs", fake_jobs)
-    monkeypatch.setattr(executor, "decision_from_quality_jobs", lambda _rows: Decision(False, "drop", 0.02))
+    monkeypatch.setattr(executor, "decision_from_quality_jobs", lambda _rows, **_kwargs: Decision(False, "drop", 0.02))
 
     executor.measure_fedot_quality(
         source, source, journal=workspace / "quality_jobs.jsonl",
@@ -1012,6 +1012,51 @@ def test_partial_dataset_check_cannot_accept_whole_improvement(tmp_path, monkeyp
     assert "keep" in disposition and disposition["keep"] is None
 
 
+@pytest.mark.parametrize("incomplete", [None, "missing", "unattested", "invalid_score"])
+def test_stock_ok_requires_current_requested_pairs_with_valid_scores(tmp_path, monkeypatch, incomplete):
+    source, workspace = _enqueue(tmp_path)
+    registry = load_quality_registry()
+    selected = ("fedot-ts-beer", "fedot-ts-arctic")
+    journal = workspace / "quality_jobs.jsonl"
+
+    def record(candidate, task_id, status="ok", score=0.75, metric_valid=True):
+        storage.append_journal(journal, {
+            "event": "quality_task_side_finished",
+            "candidate": candidate,
+            "task_id": task_id,
+            "side": "stock",
+            "attempt": 1,
+            "registry_identity": registry.identity,
+            "result": {
+                "status": status,
+                "score": score,
+                "metric_observations": {"metric_valid": metric_valid},
+            },
+        })
+
+    if incomplete is None:
+        record("historical-revision", selected[0], status="crash")
+
+    def measure(*_args, candidate, task_ids, **_kwargs):
+        assert task_ids == selected
+        record(candidate.candidate_id, selected[0])
+        if incomplete != "missing":
+            record(
+                candidate.candidate_id,
+                selected[1],
+                score=True if incomplete == "invalid_score" else 0.75,
+                metric_valid=incomplete != "unattested",
+            )
+        return Decision(False, "no_quality_gain", None, stage="quality")
+
+    monkeypatch.setattr(executor, "measure_fedot_quality", measure)
+
+    payload = executor.drain_quality_queue(source, workspace, task_ids=selected, registry=registry)
+
+    assert payload["stock_ok"] is (incomplete is None)
+    assert {row["candidate_id"] for row in payload["stock"]} == {"improvement-0"}
+
+
 def test_skipped_required_dataset_result_keeps_full_check_retryable(tmp_path, monkeypatch):
     source, workspace = _enqueue(tmp_path)
     registry = load_quality_registry()
@@ -1334,7 +1379,7 @@ def test_side_start_and_worker_events_report_effective_scheduler_pair_cap(tmp_pa
     monkeypatch.setattr(executor, "append_journal",
                         lambda _path, event: journal_events.append(event))
     monkeypatch.setattr(executor, "decision_from_quality_jobs",
-                        lambda _rows: Decision(True, "quality_improved", 0.1, stage="quality"))
+                        lambda _rows, **_kwargs: Decision(True, "quality_improved", 0.1, stage="quality"))
 
     def fake_run_quality_jobs(**kwargs):
         spec = {

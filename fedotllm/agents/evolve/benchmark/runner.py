@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -11,7 +12,7 @@ from fedotllm.agents.evolve.execution.checkout import (
     discard_experiment_checkout,
     source_fingerprint,
 )
-from fedotllm.agents.evolve.evaluation.compare import compare_pack
+from fedotllm.agents.evolve.evaluation.compare import compare_pack, protect_regression
 from fedotllm.agents.evolve.discovery.discover import default_parameter_leads, leads_from_scores
 from fedotllm.agents.evolve.agents.fixer import fix_lead
 from fedotllm.agents.evolve.evaluation.judge import (
@@ -23,6 +24,7 @@ from fedotllm.agents.evolve.evaluation.judge import (
     verdict,
 )
 from fedotllm.agents.evolve.execution.patch import apply_patch
+from fedotllm.agents.evolve.evaluation.tasks import load_task
 from fedotllm.agents.evolve.commands.recall import measure_localization
 from fedotllm.agents.evolve.execution.run_code import run_fedot_snippet
 from fedotllm.agents.evolve.execution.smoke import import_error
@@ -391,6 +393,32 @@ def negative_controls() -> dict:
     return rows
 
 
+def _benchmark_verdict(
+    stock: dict[str, ScoreResult],
+    patched: dict[str, ScoreResult],
+    *,
+    lift_ids: tuple[str, ...],
+    protect_ids: tuple[str, ...],
+) -> Decision:
+    pca_task = "pca->catboost"
+    baseline = stock.get(pca_task)
+    if lift_ids != (pca_task,) or baseline is None or baseline.status != "crash":
+        return verdict(stock, patched, lift_ids=lift_ids, protect_ids=protect_ids)
+
+    # The frozen PCA case checks a known crash recovery against an absolute floor.
+    recovered = patched.get(pca_task)
+    if recovered is None or recovered.status != "ok" or not math.isfinite(recovered.score):
+        return Decision(False, "pca_crash_not_recovered", None)
+    spec = load_task(pca_task)
+    if recovered.score < spec.sentinel + spec.min_delta:
+        return Decision(False, "pca_recovered_score_below_floor", None)
+    deltas: dict[str, float | None] = {pca_task: None}
+    blocked = protect_regression(stock, patched, protect_ids=protect_ids, regressions=deltas)
+    if blocked is not None:
+        return blocked
+    return Decision(True, "pca_crash_recovered", None, deltas, correctness_keep=True)
+
+
 def _judge_known_case(
     source: Path,
     workspace: Path,
@@ -414,7 +442,7 @@ def _judge_known_case(
             }
         dev_stock = measure_stock(tasks, checkout=source, split="dev", seed=42)
         dev_patched = measure_patched(tasks, checkout=tree, split="dev", seed=42)
-        dev = verdict(
+        dev = _benchmark_verdict(
             dev_stock,
             dev_patched,
             lift_ids=lift_ids,
@@ -422,7 +450,7 @@ def _judge_known_case(
         )
         final_stock = measure_stock(tasks, checkout=source, split="final", seed=42)
         final_patched = measure_patched(tasks, checkout=tree, split="final", seed=42)
-        final = verdict(
+        final = _benchmark_verdict(
             final_stock,
             final_patched,
             lift_ids=lift_ids,
@@ -888,7 +916,7 @@ def benchmark_fixer(
                 split="dev",
                 seed=42,
             )
-            decision = verdict(
+            decision = _benchmark_verdict(
                 stock,
                 patched,
                 lift_ids=lift_ids,

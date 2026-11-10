@@ -470,6 +470,41 @@ def test_quality_keep_requires_gain_without_regression():
     assert decision.reason == "quality_improved"
 
 
+@pytest.mark.parametrize("scores", [(0.70, 0.85), (0.85, 0.70)])
+def test_duplicate_quality_dataset_cannot_hide_a_regression(scores):
+    task_id = "openml-31-credit-g"
+    rows = [_pair(task_id, 0.75, score) for score in scores]
+
+    decision = decision_from_quality_jobs(rows)
+
+    assert decision.keep is None
+    assert decision.quality_outcome == "not_evaluated"
+    assert decision.unresolved_task_ids == (task_id,)
+    assert decision.regression_deltas[task_id] == pytest.approx(-0.05)
+    assert "duplicate" in decision.reason
+
+
+@pytest.mark.parametrize("unexpected", [False, True])
+def test_measure_quality_requires_exactly_the_requested_datasets(tmp_path, monkeypatch, unexpected):
+    from fedotllm.agents.evolve.controller import quality_executor
+
+    source = tmp_path / "FEDOT"
+    source.mkdir()
+    good, missing = "openml-31-credit-g", "openml-37-diabetes"
+    rows = [_pair(good, 0.70, 0.85)]
+    extra = "openml-3917-kc1"
+    if unexpected:
+        rows.append(_pair(extra, 0.70, 0.85))
+    monkeypatch.setattr(quality_executor, "run_quality_jobs", lambda **_kwargs: rows)
+
+    decision = quality_executor.measure_fedot_quality(source, source, task_ids=(good, missing))
+
+    assert decision.keep is None
+    assert decision.quality_outcome == "not_evaluated"
+    assert set(decision.unresolved_task_ids) == ({missing, extra} if unexpected else {missing})
+    assert set(decision.regression_deltas) == {good}
+
+
 def _quality_rows_for_deltas(deltas, *, invalid_index=None):
     from fedotllm.agents.evolve.evaluation.quality_registry import load_quality_registry
 

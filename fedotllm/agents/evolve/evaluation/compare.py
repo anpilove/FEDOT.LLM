@@ -6,16 +6,14 @@ from fedotllm.agents.evolve.evaluation.tasks import load_task
 from fedotllm.agents.evolve.types import Decision, ScoreResult, TaskSpec
 
 
-def _numeric(result: ScoreResult, sentinel: float) -> float | None:
-    if result.status == "crash":
-        return sentinel
-    if result.status != "ok" or not math.isfinite(result.score):
+def _numeric(result: ScoreResult | None) -> float | None:
+    if result is None or result.status != "ok" or not math.isfinite(result.score):
         return None
     return result.score
 
 
-def _patched_broke(stock: ScoreResult, patched: ScoreResult) -> bool:
-    return stock.status == "ok" and patched.status == "crash"
+def _patched_broke(stock: ScoreResult | None, patched: ScoreResult | None) -> bool:
+    return _numeric(stock) is not None and patched is not None and patched.status == "crash"
 
 
 def _spec(
@@ -23,13 +21,12 @@ def _spec(
     *,
     higher_is_better: bool,
     min_delta: float,
-    sentinel: float,
-) -> tuple[bool, float, float, str]:
+) -> tuple[bool, float, str]:
     try:
         spec: TaskSpec = load_task(task_id)
-        return spec.higher_is_better, spec.min_delta, spec.sentinel, spec.min_delta_mode
+        return spec.higher_is_better, spec.min_delta, spec.min_delta_mode
     except KeyError:
-        return higher_is_better, min_delta, sentinel, "absolute"
+        return higher_is_better, min_delta, "absolute"
 
 
 def _threshold(stock_value: float, min_delta: float, mode: str) -> float:
@@ -50,6 +47,49 @@ def _signal_threshold(stock_value: float) -> float:
     return max(abs(stock_value) * 1e-9, 1e-12)
 
 
+def protect_regression(
+    stock: dict[str, ScoreResult],
+    patched: dict[str, ScoreResult],
+    *,
+    protect_ids: tuple[str, ...],
+    regressions: dict[str, float | None],
+    higher_is_better: bool = True,
+    min_delta: float = 0.01,
+    target_delta: float | None = None,
+) -> Decision | None:
+    for task_id in protect_ids:
+        hib, floor, mode = _spec(task_id, higher_is_better=higher_is_better, min_delta=min_delta)
+        stock_result, patched_result = stock.get(task_id), patched.get(task_id)
+        if _patched_broke(stock_result, patched_result):
+            regressions[task_id] = None
+            return Decision(
+                keep=False,
+                reason=f"regression {task_id} crashed after patch",
+                target_delta=target_delta,
+                regression_deltas=regressions,
+            )
+        a, b = _numeric(stock_result), _numeric(patched_result)
+        if a is None or b is None:
+            regressions[task_id] = None
+            return Decision(
+                keep=False,
+                reason=f"regression {task_id} timeout_or_invalid",
+                target_delta=target_delta,
+                regression_deltas=regressions,
+                infrastructure_error=True,
+            )
+        delta = (b - a) if hib else (a - b)
+        regressions[task_id] = delta
+        if delta < -_threshold(a, floor, mode):
+            return Decision(
+                keep=False,
+                reason=f"regression {task_id} delta {delta:.4f}",
+                target_delta=target_delta,
+                regression_deltas=regressions,
+            )
+    return None
+
+
 def compare_pack(
     stock: dict[str, ScoreResult],
     patched: dict[str, ScoreResult],
@@ -67,23 +107,22 @@ def compare_pack(
     It does not turn that signal into a production KEEP: protect tasks retain
     their normal task thresholds and the controller still requires multi-seed
     DEV plus SHADOW before preserving the candidate as promising evidence.
+    The legacy ``sentinel`` argument remains accepted for callers.
     """
 
     lift_deltas: dict[str, float | None] = {}
     lift_ok = False
     best: float | None = None
+    crashed_lift: str | None = None
     for task_id in lift_ids:
-        hib, floor, sent, mode = _spec(
-            task_id, higher_is_better=higher_is_better, min_delta=min_delta, sentinel=sentinel
-        )
-        if _patched_broke(stock[task_id], patched[task_id]):
-            lift_deltas[task_id] = None
-            continue
-        a = _numeric(stock[task_id], sent)
-        b = _numeric(patched[task_id], sent)
+        stock_result, patched_result = stock.get(task_id), patched.get(task_id)
+        a, b = _numeric(stock_result), _numeric(patched_result)
         if a is None or b is None:
             lift_deltas[task_id] = None
+            if _patched_broke(stock_result, patched_result):
+                crashed_lift = crashed_lift or task_id
             continue
+        hib, floor, mode = _spec(task_id, higher_is_better=higher_is_better, min_delta=min_delta)
         delta = (b - a) if hib else (a - b)
         lift_deltas[task_id] = delta
         if best is None or delta > best:
@@ -92,7 +131,14 @@ def compare_pack(
         if delta >= lift_need:
             lift_ok = True
     regressions: dict[str, float | None] = dict(lift_deltas)
-    if best is None:
+    if crashed_lift is not None:
+        return Decision(
+            keep=False,
+            reason=f"regression {crashed_lift} crashed after patch",
+            target_delta=best,
+            regression_deltas=regressions,
+        )
+    if best is None or any(delta is None for delta in lift_deltas.values()):
         return Decision(
             keep=False,
             reason="timeout_or_invalid",
@@ -100,39 +146,12 @@ def compare_pack(
             regression_deltas=regressions,
             infrastructure_error=True,
         )
-    for task_id in protect_ids:
-        hib, floor, sent, mode = _spec(
-            task_id, higher_is_better=higher_is_better, min_delta=min_delta, sentinel=sentinel
-        )
-        if _patched_broke(stock[task_id], patched[task_id]):
-            regressions[task_id] = None
-            return Decision(
-                keep=False,
-                reason=f"regression {task_id} crashed after patch",
-                target_delta=best,
-                regression_deltas=regressions,
-            )
-        a = _numeric(stock[task_id], sent)
-        b = _numeric(patched[task_id], sent)
-        if a is None or b is None:
-            regressions[task_id] = None
-            return Decision(
-                keep=False,
-                reason=f"regression {task_id} timeout_or_invalid",
-                target_delta=best,
-                regression_deltas=regressions,
-                infrastructure_error=True,
-            )
-        d = (b - a) if hib else (a - b)
-        regressions[task_id] = d
-        need = _threshold(a, floor, mode)
-        if d < -need:
-            return Decision(
-                keep=False,
-                reason=f"regression {task_id} delta {d:.4f}",
-                target_delta=best,
-                regression_deltas=regressions,
-            )
+    blocked = protect_regression(
+        stock, patched, protect_ids=protect_ids, regressions=regressions,
+        higher_is_better=higher_is_better, min_delta=min_delta, target_delta=best,
+    )
+    if blocked is not None:
+        return blocked
     if not lift_ok:
         threshold_label = "numerical signal floor" if evidence_only else "per-task threshold"
         return Decision(

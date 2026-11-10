@@ -14,6 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from queue import SimpleQueue
+from collections import Counter
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from functools import lru_cache
@@ -1884,7 +1885,9 @@ def _run_over_tasks(
     return [by_id[task_id] for task_id in ids]
 
 
-def decision_from_quality_jobs(rows: list[dict]) -> Decision:
+def decision_from_quality_jobs(
+    rows: list[dict], *, expected_task_ids: tuple[str, ...] | None = None
+) -> Decision:
     skipped_rows = [
         row for row in rows
         if str(row.get("status") or "") in {"skipped", "inapplicable"}
@@ -1903,7 +1906,7 @@ def decision_from_quality_jobs(rows: list[dict]) -> Decision:
             quality_outcome="not_evaluated",
             unresolved_task_ids=unresolved,
         )
-    if not rows:
+    if not rows and not expected_task_ids:
         return Decision(
             keep=None,
             reason="no_applicable_quality_tasks",
@@ -1912,15 +1915,27 @@ def decision_from_quality_jobs(rows: list[dict]) -> Decision:
             infrastructure_error=False,
             quality_outcome="not_evaluated",
         )
+    counts = Counter(row["spec"]["source_dataset"] for row in rows)
+    expected = set(counts) if expected_task_ids is None else set(expected_task_ids)
+    unexpected = {task_id for task_id in counts if task_id not in expected}
+    coverage_errors = {
+        "missing_quality_datasets": [task_id for task_id in expected_task_ids or () if task_id not in counts],
+        "duplicate_quality_datasets": [task_id for task_id, count in counts.items() if count > 1],
+        "unexpected_quality_datasets": sorted(unexpected),
+    }
     deltas: dict[str, float | None] = {}
-    unresolved: list[str] = []
-    failure_reasons: list[str] = []
+    unresolved = [task_id for task_ids in coverage_errors.values() for task_id in task_ids]
+    failure_reasons = [
+        f"{reason}:{','.join(task_ids)}" for reason, task_ids in coverage_errors.items() if task_ids
+    ]
     failure_kind: str | None = None
     timed_out = False
     fedot_budget_exhausted = False
     retryable_failure = False
     for row in rows:
         task_id = row["spec"]["source_dataset"]
+        if task_id in unexpected:
+            continue
         stock_result = row["stock_result"]
         patched_result = row["patched_result"]
         retryable_failure = retryable_failure or _retryable_quality_failure(stock_result)
@@ -1986,7 +2001,8 @@ def decision_from_quality_jobs(rows: list[dict]) -> Decision:
         delta = after - before if spec["higher_is_better"] else before - after
         if spec.get("delta_mode", "absolute") == "relative":
             delta /= max(abs(before), 1e-12)
-        deltas[task_id] = delta
+        previous_delta = deltas.get(task_id)
+        deltas[task_id] = delta if previous_delta is None else min(delta, previous_delta)
 
     if unresolved:
         return Decision(
@@ -2001,13 +2017,14 @@ def decision_from_quality_jobs(rows: list[dict]) -> Decision:
             else "fedot_budget_timeout" if fedot_budget_exhausted
             else failure_kind or "evaluation_error",
             quality_outcome="not_evaluated",
-            improved_task_count=sum(
-                1
+            improved_task_count=len({
+                row["spec"]["source_dataset"]
                 for row in rows
                 if row["spec"]["source_dataset"] in deltas
+                and row["spec"]["source_dataset"] not in unresolved
                 and deltas[row["spec"]["source_dataset"]]
                 >= float(row["spec"]["min_delta"])
-            ),
+            }),
             regressed_task_count=sum(
                 1
                 for delta in deltas.values()
