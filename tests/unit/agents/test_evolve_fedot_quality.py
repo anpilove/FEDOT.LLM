@@ -620,6 +620,32 @@ def test_queue_patch_strips_stock_prefix(tmp_path):
     assert "predict[-predict_len:]" in target.read_text(encoding="utf-8")
 
 
+def test_idle_quality_drain_succeeds_without_counting_historical_stock(tmp_path, monkeypatch, capsys):
+    from fedotllm.agents.evolve.__main__ import main
+    from fedotllm.agents.evolve.storage.journal import append_journal
+
+    source = tmp_path / "FEDOT"
+    source.mkdir()
+    monkeypatch.setenv("FEDOTLLM_REPO_PATH", str(source))
+    monkeypatch.setenv(fedot_quality.STOCK_CACHE_ENV, str(tmp_path / "stock_cache"))
+    workspace = tmp_path / "campaign"
+    append_journal(workspace / "quality_jobs.jsonl", {
+        "event": "quality_task_side_finished",
+        "candidate": "already-evaluated",
+        "task_id": "fedot-ts-beer",
+        "side": "stock",
+        "attempt": 1,
+        "registry_identity": load_quality_registry().identity,
+        "result": {"status": "ok", "score": 0.75, "metric_observations": {"metric_valid": True}},
+    })
+
+    assert main(["quality-drain", "--workspace", str(workspace)]) == 0
+    payload = json.loads(capsys.readouterr().out.split("\n", 1)[1])
+    assert payload["jobs"] == []
+    assert payload["stock"] == []
+    assert payload["stock_ok"] is False
+
+
 def test_drain_runs_queued_candidates_without_separate_stock_wave(tmp_path, monkeypatch):
     from fedotllm.agents.evolve.controller.quality_executor import drain_quality_queue
     from fedotllm.agents.evolve.controller.quality_queue import enqueue_quality_job

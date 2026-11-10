@@ -601,6 +601,8 @@ def _cmd_quality_drain(args: argparse.Namespace, parser: argparse.ArgumentParser
         continue_on_error=getattr(args, "continue_on_error", False),
     )
     _print_json(payload)
+    if not payload["jobs"]:
+        return 0
     failed = any(
         job.get("status") not in {"keep", "drop"}
         for job in payload["jobs"]
