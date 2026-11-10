@@ -616,6 +616,23 @@ def assert_cache_policy(model, flags: dict, attributes: tuple[str, ...], *, phas
             raise ValueError(f"FEDOT cache policy has active {attribute} {phase}")
 
 
+class _IncompatibleFedotProfile(ValueError):
+    """The selected FEDOT runtime cannot construct the registered profile."""
+
+
+def _construct_fedot(fedot_class, **options):
+    try:
+        return fedot_class(**options)
+    except KeyError as exc:
+        if exc.args and str(exc.args[0]).startswith("Invalid key parameters "):
+            raise _IncompatibleFedotProfile(str(exc.args[0])) from exc
+        raise
+    except TypeError as exc:
+        if exc.__traceback__.tb_next is None and "unexpected keyword argument" in str(exc):
+            raise _IncompatibleFedotProfile(str(exc)) from exc
+        raise
+
+
 def load_worker_fold(spec: dict):
     if "research_data_contract" in spec:
         from fedotllm.agents.evolve.research.data import (
@@ -648,8 +665,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec-json", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args(argv)
     spec = json.loads(Path(args.spec_json).read_text(encoding="utf-8"))
+    if args.preflight:
+        payload, _ = _evaluate_worker(spec, Path(args.out), preflight=True)
+        write_json_atomic(Path(args.out), payload)
+        return 0 if payload["ok"] else 2
     with traced_children(
         spec.get("process_trace_dir"), attempt_id=str(spec.get("attempt_id", "unknown")),
         interval_seconds=float(spec.get("process_trace_interval_seconds", 60)),
@@ -701,14 +723,15 @@ def _worker_root_logging(log_stream: _BoundedLogBuffer):
         root_logger.setLevel(previous_level)
 
 
-def _evaluate_worker(spec: dict, out_path: Path) -> tuple[dict, _StageTimings]:
+def _evaluate_worker(spec: dict, out_path: Path, *, preflight: bool = False) -> tuple[dict, _StageTimings]:
     log_stream = _BoundedLogBuffer()
     with _worker_root_logging(log_stream):
-        return _evaluate_worker_with_logging(spec, out_path, log_stream)
+        return _evaluate_worker_with_logging(spec, out_path, log_stream, preflight=preflight)
 
 
 def _evaluate_worker_with_logging(
     spec: dict, out_path: Path, log_stream: _BoundedLogBuffer,
+    *, preflight: bool = False,
 ) -> tuple[dict, _StageTimings]:
     """Evaluate with diagnostics active across import, data loading and scoring."""
     raw_composer_options = spec.get("composer_options", {})
@@ -744,6 +767,7 @@ def _evaluate_worker_with_logging(
         log_buffer=log_stream,
     )
     payload: dict
+    fedot_api_path = None
     worker_started = time.monotonic()
     cache_policy = spec.get("fedot_cache_policy", "isolated-worker-v1")
     cache_flags: dict = {}
@@ -783,8 +807,14 @@ def _evaluate_worker_with_logging(
         with timings.measure("fedot_import"):
             from fedot.api.main import Fedot
 
-        with timings.measure("load_fold"):
-            dataset, fold = load_worker_fold(spec)
+        if preflight:
+            from fedotllm.agents.evolve.evaluation.quality_registry import get_dataset
+
+            fedot_api_path = getattr(sys.modules["fedot.api.main"], "__file__", None)
+            dataset, fold = get_dataset(spec["source_dataset"]), {}
+        else:
+            with timings.measure("load_fold"):
+                dataset, fold = load_worker_fold(spec)
         with timings.measure("configure_fit_budget"):
             cv_folds = int(spec.get("cv_folds") or (3 if dataset.problem == "ts_forecasting" else 5))
             if cv_folds <= 0:
@@ -854,12 +884,13 @@ def _evaluate_worker_with_logging(
                 f"evaluation_scope=per_candidate",
                 flush=True,
             )
-        print(
-            f"worker fold loaded n_train={fold['n_train']} n_test={fold['n_test']} "
-            f"loader={fold.get('loader')}; calling Fedot.fit",
-            flush=True,
-        )
-        with timings.measure("fit"):
+        if not preflight:
+            print(
+                f"worker fold loaded n_train={fold['n_train']} n_test={fold['n_test']} "
+                f"loader={fold.get('loader')}; calling Fedot.fit",
+                flush=True,
+            )
+        with timings.measure("construct_fedot" if preflight else "fit"):
             cache_flags, cache_attributes = cache_policy_parameters(cache_policy, dataset.problem)
             # A unique attempt directory avoids FEDOT's default-directory
             # cleanup touching another worker's SQLite cache. Keep it for audit.
@@ -876,14 +907,22 @@ def _evaluate_worker_with_logging(
                 )
             composer_options = dict(raw_composer_options)
             if candidate_dispatcher == "isolated-candidate-process-v1":
-                from fedot.core.optimisers.isolated_gp_optimizer import IsolatedEvoGraphOptimizer
+                try:
+                    from fedot.core.optimisers.isolated_gp_optimizer import IsolatedEvoGraphOptimizer
+                except ImportError as exc:
+                    if exc.name == "fedot.core.optimisers.isolated_gp_optimizer":
+                        raise _IncompatibleFedotProfile(
+                            "selected FEDOT does not expose IsolatedEvoGraphOptimizer"
+                        ) from exc
+                    raise
 
                 composer_options["optimizer"] = IsolatedEvoGraphOptimizer
             timeout_policy_options = (
                 {"max_pipeline_evaluation_time": float(max_pipeline_evaluation_time_seconds) / 60.0}
                 if fedot_timeout_policy == "return_best" else {}
             )
-            model = Fedot(
+            model = _construct_fedot(
+                Fedot,
                 problem=dataset.problem,
                 timeout=timeout_minutes,
                 seed=int(spec["seed"]),
@@ -904,6 +943,10 @@ def _evaluate_worker_with_logging(
                 **composer_options,
             )
             assert_cache_policy(model, cache_flags, cache_attributes, phase="before fit")
+            if preflight:
+                return {
+                    "ok": True, "task_id": dataset.task_id, "fedot_api_path": fedot_api_path,
+                }, timings
             fit_arguments = {"features": fold["X_train"]}
             if not ts:
                 fit_arguments["target"] = fold["y_train"]
@@ -1003,8 +1046,14 @@ def _evaluate_worker_with_logging(
     except Exception as exc:
         failed_stage = timings.failed_stage
         is_fedot_budget_timeout = _is_fedot_budget_timeout(exc)
-        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}:
             failure_kind = "storage_error"
+        elif isinstance(exc, MemoryError):
+            failure_kind = "worker_memory_error"
+        elif isinstance(exc, _IncompatibleFedotProfile):
+            failure_kind = "fedot_profile_incompatible"
+        elif preflight and isinstance(exc, ModuleNotFoundError) and (exc.name or "").split(".")[0] != "fedot":
+            failure_kind = "fedot_dependency_missing"
         elif is_fedot_budget_timeout:
             failure_kind = "fedot_budget_timeout"
         elif failed_stage == "fedot_import":
@@ -1015,9 +1064,21 @@ def _evaluate_worker_with_logging(
             failure_kind = "fedot_fit_error"
         else:
             failure_kind = "worker_error"
+        if preflight:
+            return {
+                "ok": False,
+                "task_id": spec.get("source_dataset"),
+                "fedot_api_path": fedot_api_path,
+                "failed_stage": failed_stage,
+                "failure_kind": failure_kind,
+                "detail": f"{type(exc).__name__}: {exc}",
+            }, timings
+        status = "timeout" if is_fedot_budget_timeout else "crash"
+        if failure_kind in {"fedot_profile_incompatible", "worker_memory_error"}:
+            status = "invalid"
         payload = {
             "task_id": spec.get("source_dataset", ""),
-            "status": "timeout" if is_fedot_budget_timeout else "crash",
+            "status": status,
             "failure_kind": failure_kind,
             "failed_stage": failed_stage,
             "last_stage": timings.last_stage,

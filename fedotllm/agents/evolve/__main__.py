@@ -329,6 +329,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_workspace(p, "/tmp/evolve-agent-doctor")
     p.add_argument("--task", default="catboost")
     p.add_argument("--skip-evaluator", action="store_true")
+    p.add_argument("--quality", action="store_true", help="Check only the native quality profile without fitting")
 
     p = sub.add_parser("benchmark", help="Run a deterministic Evolve component benchmark")
     p.add_argument(
@@ -649,6 +650,7 @@ def _cmd_doctor(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         args.workspace,
         evaluator_task=args.task,
         evaluator=not args.skip_evaluator,
+        quality=args.quality,
     )
     _print_json(payload)
     return 0 if payload["ok"] else EXIT_INFRASTRUCTURE

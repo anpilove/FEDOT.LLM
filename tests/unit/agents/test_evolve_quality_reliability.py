@@ -21,6 +21,8 @@ from fedotllm.agents.evolve.types import Decision, PatchCandidate
 QUALITY_PROTOCOL_FIXTURE = '''\
 import json
 from pathlib import Path
+import os
+import signal
 import sys
 import time
 
@@ -34,6 +36,8 @@ with (root / "calls.jsonl").open("a") as handle:
 if mode == "stage_corrupt":
     out.with_suffix(".stages.json").write_text('{"last_stage":')
     time.sleep(30)
+elif mode == "signal":
+    os.kill(os.getpid(), signal.SIGKILL)
 elif mode == "mixed" and spec["source_dataset"] == "fedot-ts-australia":
     print("fixture import failure", flush=True)
     raise SystemExit(7)
@@ -301,6 +305,18 @@ def test_corrupt_stage_snapshot_preserves_real_worker_timeout(tmp_path, monkeypa
     assert result.status == "timeout"
     assert "stage_status_error" in result.metric_observations
     assert Path(result.metric_observations["stage_status_path"]).is_file()
+
+
+def test_worker_signal_is_reported_without_assuming_memory_failure(tmp_path, monkeypatch):
+    import signal
+
+    quality, registry = _protocol_fixture(tmp_path, monkeypatch, mode="signal")
+
+    result = quality.run_quality_side("fedot-ts-beer", checkout=tmp_path, side="patch", registry=registry)
+
+    assert result.status == "invalid"
+    assert result.metric_observations["worker_signal"] == signal.SIGKILL
+    assert result.metric_observations["failure_kind"] == "worker_signal"
 
 
 def test_real_worker_failure_and_timeout_do_not_prevent_the_next_dataset_pair(tmp_path, monkeypatch):

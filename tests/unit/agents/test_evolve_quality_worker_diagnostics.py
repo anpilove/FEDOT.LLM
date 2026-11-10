@@ -373,6 +373,10 @@ def _install_fixture_dependencies(monkeypatch, *, fail_stage=None, problem="regr
 
     class FixtureFedot:
         def __init__(self, **kwargs):
+            if fail_stage == "constructor_key":
+                raise KeyError("Invalid key parameters {'timeout_policy'}")
+            if fail_stage == "dependency":
+                raise ModuleNotFoundError("No module named 'fixture_dependency'", name="fixture_dependency")
             assert kwargs["timeout"] == 45
             assert kwargs["n_jobs"] == 4
             expected_fit = expected_max_pipeline_fit_minutes
@@ -403,6 +407,10 @@ def _install_fixture_dependencies(monkeypatch, *, fail_stage=None, problem="regr
                 logging.info("x" * (2 * 1024 * 1024))
             if fail_stage == "fit":
                 raise ValueError("fixture fit failure")
+            if fail_stage == "fit_key":
+                raise KeyError("Invalid key parameters {'timeout_policy'}")
+            if fail_stage == "memory":
+                raise MemoryError("fixture allocation failed")
             if fail_stage == "budget":
                 raise FedotBudgetExceeded("final refit reserve exhausted")
 
@@ -420,6 +428,8 @@ def _install_fixture_dependencies(monkeypatch, *, fail_stage=None, problem="regr
                 raise ValueError("fixture metric failure")
             if fail_stage == "storage":
                 raise OSError(errno.ENOSPC, "No space left on device")
+            if fail_stage == "quota":
+                raise OSError(errno.EDQUOT, "fixture quota failure")
             return self._prediction
 
         @prediction.setter
@@ -828,19 +838,21 @@ def test_worker_does_not_blame_fedot_for_runtime_setup_failure(tmp_path, monkeyp
 
 @pytest.mark.parametrize(
     "fail_stage,expected_failure_kind",
-    [("fit", "fedot_fit_error"), ("predict", "scoring_error"),
-     ("metrics", "scoring_error"), ("storage", "storage_error")],
+    [("fit", "fedot_fit_error"), ("fit_key", "fedot_fit_error"),
+     ("constructor_key", "fedot_profile_incompatible"), ("memory", "worker_memory_error"),
+     ("predict", "scoring_error"), ("metrics", "scoring_error"),
+     ("storage", "storage_error"), ("quota", "storage_error")],
 )
 def test_worker_payload_identifies_failure_stage_and_kind(
     tmp_path, monkeypatch, capsys, fail_stage, expected_failure_kind
 ):
     _install_fixture_dependencies(
         monkeypatch, fail_stage=fail_stage,
-        problem="ts_forecasting" if fail_stage in {"metrics", "storage"} else "regression",
+        problem="ts_forecasting" if fail_stage in {"metrics", "storage", "quota"} else "regression",
         verbose_log=False,
     )
     spec = tmp_path / "spec.json"
-    cv_folds = 3 if fail_stage in {"metrics", "storage"} else 5
+    cv_folds = 3 if fail_stage in {"metrics", "storage", "quota"} else 5
     spec.write_text(json.dumps({"source_dataset": "fixture", "timeout_minutes": 45,
                                "timeout_seconds": 3600, "fedot_search_budget_seconds": 2700,
                                "seed": 42, "n_jobs": 4,
@@ -850,13 +862,96 @@ def test_worker_payload_identifies_failure_stage_and_kind(
                                "proposal_id": "proposal-7", "attempt_id": "proposal-7:fixture:patch:2",
                                "side": "patch", "attempt": 2, "worker_log_path": "/logs/worker.log"}))
     out = tmp_path / "payload.json"
-    assert worker.main(["--spec-json", str(spec), "--out", str(out)]) == 2
+    expected_rc = 0 if fail_stage in {"constructor_key", "memory"} else 2
+    assert worker.main(["--spec-json", str(spec), "--out", str(out)]) == expected_rc
     payload = json.loads(out.read_text())
-    expected_stage = "metrics" if fail_stage == "storage" else fail_stage
+    expected_stage = {
+        "storage": "metrics", "quota": "metrics", "constructor_key": "fit",
+        "fit_key": "fit", "memory": "fit",
+    }.get(fail_stage, fail_stage)
     assert payload["failed_stage"] == expected_stage
     assert payload["failure_kind"] == expected_failure_kind
     assert payload["last_stage"] == expected_stage
     assert payload["stage_timings"][expected_stage]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "fail_stage,failure_kind",
+    [("fit", None), ("constructor_key", "fedot_profile_incompatible"),
+     ("dependency", "fedot_dependency_missing")],
+)
+def test_worker_preflight_constructs_fedot_without_loading_data(tmp_path, monkeypatch, fail_stage, failure_kind):
+    _install_fixture_dependencies(monkeypatch, fail_stage=fail_stage)
+    api_path = tmp_path / "fedot" / "api" / "main.py"
+    monkeypatch.setattr(sys.modules["fedot.api.main"], "__file__", str(api_path), raising=False)
+
+    def unexpected_fold(_spec):
+        pytest.fail("quality preflight must never load a fold")
+
+    monkeypatch.setattr(worker, "load_worker_fold", unexpected_fold)
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({
+        "source_dataset": "fixture", "timeout_minutes": 45, "timeout_seconds": 3600,
+        "fedot_search_budget_seconds": 2700, "seed": 42, "n_jobs": 4,
+        "preset": "best_quality", "with_tuning": True,
+    }))
+    out = tmp_path / "preflight.json"
+
+    rc = worker.main(["--preflight", "--spec-json", str(spec), "--out", str(out)])
+
+    payload = json.loads(out.read_text())
+    assert rc == (0 if failure_kind is None else 2)
+    assert payload["ok"] is (failure_kind is None)
+    assert payload.get("failure_kind") == failure_kind
+    assert payload["fedot_api_path"] == str(api_path)
+    assert "score" not in payload
+
+
+@pytest.mark.parametrize("outside_checkout", [False, True])
+def test_doctor_quality_checks_the_selected_source_and_interpreter(tmp_path, monkeypatch, capsys, outside_checkout):
+    from fedotllm.agents.evolve.__main__ import main
+    from fedotllm.agents.evolve.commands import doctor
+    from fedotllm.agents.evolve.evaluation.quality_registry import get_dataset
+
+    source = tmp_path / "selected-fedot"
+    python = source / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    api_path = source / "fedot" / "api" / "main.py"
+    api_path.parent.mkdir(parents=True)
+    api_path.touch()
+    monkeypatch.delenv("FEDOTLLM_REPO_PYTHON", raising=False)
+    monkeypatch.setenv("FEDOTLLM_REPO_PATH", str(source))
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-secret")
+    def unexpected_legacy_check(*_args, **_kwargs):
+        pytest.fail("quality mode must only run the selected native profile preflight")
+
+    monkeypatch.setattr(doctor, "verify_manifest", unexpected_legacy_check)
+    monkeypatch.setattr(doctor, "run_stock", unexpected_legacy_check)
+    monkeypatch.setattr(doctor, "create_experiment_checkout", unexpected_legacy_check)
+    checked = []
+
+    def run_worker(cmd, *, cwd, env, **_kwargs):
+        assert cwd == doctor.repo_root()
+        assert cmd[0] == str(python.resolve())
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(source.resolve())
+        assert "OPENAI_API_KEY" not in env
+        assert "--preflight" in cmd
+        spec = json.loads(Path(cmd[cmd.index("--spec-json") + 1]).read_text())
+        checked.append(get_dataset(spec["source_dataset"]).problem)
+        imported = tmp_path / "unrelated" / "main.py" if outside_checkout else api_path.resolve()
+        Path(cmd[cmd.index("--out") + 1]).write_text(json.dumps({
+            "ok": True, "task_id": spec["source_dataset"], "fedot_api_path": str(imported),
+        }))
+        return process.WorkerOutcome(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(doctor, "run_worker", run_worker, raising=False)
+    rc = main(["doctor", "--workspace", str(tmp_path / "doctor"), "--quality"])
+
+    report = json.loads(capsys.readouterr().out)
+    assert set(checked) == {"classification", "regression", "ts_forecasting"}
+    assert report["checks"]["quality_profile"]["ok"] is not outside_checkout
+    assert (rc == 0) is not outside_checkout
 
 
 def test_interpreter_identity_runs_named_probe_with_safe_environment(tmp_path, monkeypatch):

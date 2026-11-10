@@ -1093,6 +1093,13 @@ def run_quality_side(
             log_tail=log_text[-4000:],
             metric_observations=timeout_observations,
         )
+    worker_signal = -proc.returncode if proc.returncode is not None and proc.returncode < 0 else None
+    exit_detail = (
+        f"worker terminated by signal {worker_signal}" if worker_signal is not None
+        else f"worker exit {proc.returncode}"
+    )
+    if worker_signal is not None:
+        physical_observations["worker_signal"] = worker_signal
     if not out_path.is_file():
         return ScoreResult(
             task_id=dataset.task_id,
@@ -1100,7 +1107,7 @@ def run_quality_side(
             score=float("nan"),
             duration_s=elapsed_seconds,
             traceback=log_text[-4000:],
-            detail=f"worker exit {proc.returncode}",
+            detail=exit_detail,
             env_hash=env_hash,
             cmd=" ".join(cmd),
             log_tail=log_text[-4000:],
@@ -1111,7 +1118,7 @@ def run_quality_side(
                 "worker_log_path": str(log_path),
                 "worker_result_path": str(out_path),
                 "stack_trace_path": paths["stack_trace_path"],
-                "failure_kind": "worker_exit",
+                "failure_kind": "worker_signal" if worker_signal is not None else "worker_exit",
                 "elapsed_seconds": elapsed_seconds,
                 "worker_return_code": proc.returncode,
                 **_stage_status_observations(out_path.with_suffix(".stages.json")),
@@ -1161,7 +1168,9 @@ def run_quality_side(
         if proc.returncode != 0 and payload.get("status") == "ok":
             # A worker that failed its process lifecycle cannot publish a
             # trusted metric, even if it wrote a plausible result first.
-            payload.update(status="invalid", score=None, detail=f"worker exit {proc.returncode}")
+            payload.update(status="invalid", score=None, detail=exit_detail)
+            if worker_signal is not None:
+                payload["failure_kind"] = "worker_signal"
         payload["log_tail"] = (str(payload.get("log_tail") or "") + "\n" + log_text)[-2000:]
         result = _score_from_payload(dataset.task_id, payload, env_hash=env_hash, cmd=" ".join(cmd))
         # Keep the structured outcome until the parent has durably recorded
@@ -1188,6 +1197,8 @@ def run_quality_side(
     result.metric_observations["worker_log_path"] = str(log_path)
     result.metric_observations["worker_result_path"] = str(out_path)
     result.metric_observations["worker_return_code"] = proc.returncode
+    if worker_signal is not None:
+        result.metric_observations["worker_signal"] = worker_signal
     result.duration_s = elapsed_seconds
     result.metric_observations["elapsed_seconds"] = elapsed_seconds
     result.metric_observations["worker_elapsed_seconds"] = elapsed_seconds
