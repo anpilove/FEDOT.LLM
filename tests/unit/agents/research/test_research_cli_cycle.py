@@ -11,8 +11,6 @@ from fedotllm.agents.evolve.evaluation import fedot_quality
 from fedotllm.agents.evolve.research.budget import BudgetLedger
 from fedotllm.agents.evolve.research.evidence import EvidenceStore
 
-pytest_plugins = ("tests.unit.agents.research.test_development_run",)
-
 
 @pytest.mark.parametrize(
     "reject_both", [False, True], ids=["zero-delta", "zero-eligible"]

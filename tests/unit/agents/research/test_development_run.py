@@ -1,13 +1,10 @@
 """Exercise the prepared study with a scripted transport and external worker."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from fedotllm import llm
-from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
-from fedotllm.agents.evolve.execution.checkout import source_fingerprint
 from fedotllm.agents.evolve.research import runner
 from fedotllm.agents.evolve.research.budget import (
     BudgetLedger,
@@ -17,117 +14,10 @@ from fedotllm.agents.evolve.research.budget import (
 from fedotllm.agents.evolve.research.evidence import EvidenceStore
 from fedotllm.agents.evolve.research.protocol import load_protocol
 from fedotllm.configs.schema import CachingConfig, LLMConfig
-from tests.unit.agents.research.data_utils import bind_protocol, prepared_fold
-from tests.unit.agents.research.test_evidence import install_external_worker
-from tests.unit.agents.research.test_runner import runner_case
-
-
-@pytest.fixture
-def study(tmp_path, protocol_payload, monkeypatch):
-    protocol_payload["datasets"] = [
-        b
-        for b in protocol_payload["datasets"]
-        if b["dataset_id"].endswith("-0")
-        or (b["role"] == "calibration" and int(b["dataset_id"].split("-")[-1]) < 7)
-    ]
-    protocol_payload["limits"]["provider_attempt"] = {
-        "max_output_tokens": 8000,
-        "max_cost_usd_micros": 100,
-    }
-    protocol, source = runner_case(
-        bind_protocol(protocol_payload, tmp_path, monkeypatch, prepared_fold()),
-        tmp_path,
-    )
-    (source / "fedot" / "__init__.py").write_text("")
-    tests = source / "test" / "unit"
-    tests.mkdir(parents=True)
-    (tests / "test_module.py").write_text(
-        "from fedot.module import value\n\ndef test_value_is_an_integer():\n    assert type(value) is int\n"
-    )
-    protocol.origin_path.write_text(
-        json.dumps(protocol.to_dict() | {"source_hash": source_fingerprint(source)})
-    )
-    protocol = load_protocol(protocol.origin_path)
-    install_external_worker(monkeypatch)
-    scheduler = SharedPairScheduler(2)
-    try:
-        yield dict(
-            protocol=protocol,
-            source=source,
-            workspace=tmp_path / "workspace",
-            control_root=tmp_path / "control",
-            file_path="fedot/module.py",
-            line=1,
-            scheduler=scheduler,
-        )
-    finally:
-        scheduler.shutdown()
 
 
 def forbidden(*args, **kwargs):
     pytest.fail("unexpected model or worker launch")
-
-
-@pytest.fixture
-def scripted_provider(monkeypatch):
-    responses = [
-        dict(
-            observation="Current constant is zero",
-            hypothesis="Positive value changes output",
-            mechanism="Increase the value",
-            conditions=["constant is used"],
-            intervention="Change value",
-            expected_effect="Improved score",
-            alternative="Search randomness",
-            falsification="No gain",
-            scope_recommendation=["classification"],
-            revision_intents=["One", "Two"],
-        ),
-    ]
-    diagnosis = dict(
-        outcome="uncertain",
-        observations=["Same score"],
-        counterevidence=["No gain"],
-        next_check="Compare two",
-    )
-    for n in (1, 2):
-        responses += [
-            dict(
-                file_path="fedot/module.py",
-                old_code="value = 0",
-                new_code=f"value = {n}",
-                edits=[],
-                proposed_test_edits=[],
-                rationale="Change value",
-                contract="Still integer",
-                behavior_probe="from fedot.module import value\nprint('EVOLVE_OBSERVATION=' + str(value))",
-                status="patch",
-                run_code="",
-                query="",
-                symbol="",
-                line=1,
-            ),
-            diagnosis,
-        ]
-    prompts = []
-
-    def transport(**kwargs):
-        prompts.append(str(kwargs["messages"]))
-        assert "fixture-final" not in prompts[-1]
-        return SimpleNamespace(
-            usage={"cost": 0.000001},
-            _hidden_params={},
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(
-                        content=json.dumps(responses[len(prompts) - 1])
-                    )
-                )
-            ],
-        )
-
-    monkeypatch.setattr(llm.litellm, "completion", transport)
-    return prompts
 
 
 def test_preparation_builds_two_real_revisions_then_seals(
