@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from fedotllm.log import logger
 from fedotllm.agents.evolve.agents.failures import classify_model_failure
+from fedotllm.agents.evolve.benchmark.known_mechanisms import scout_visible_hypotheses
 from fedotllm.agents.evolve.storage.llm_audit import capture_structured_create
 from fedotllm.agents.evolve.storage.run_budget import EvolveBudgetExhausted
 from fedotllm.agents.evolve.discovery.context import (
@@ -726,7 +727,7 @@ def _matches_confirmed_defect_proposal(
     if len(proposed) < 8:
         return False
     for row in prior_hypotheses:
-        if row.get("history_kind") != "confirmed_defect":
+        if row.get("history_kind") not in {"confirmed_defect", "known_benchmark_defect"}:
             continue
         if str(row.get("file_path") or "").lstrip("/") != file_path:
             continue
@@ -968,6 +969,7 @@ def _llm_pick(
 
     from fedotllm.agents.evolve.execution.run_code import MAX_STEPS, run_fedot_snippet
 
+    prior_hypotheses = scout_visible_hypotheses(prior_hypotheses or [])
     catalog = _pick_files(leads)
     n_files = len(catalog)
     want = max(1, max_picks)

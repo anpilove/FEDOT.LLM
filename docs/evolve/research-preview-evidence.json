@@ -1,0 +1,248 @@
+{
+  "base_commit": "dfccaea",
+  "archive": {
+    "artifact_sha256": "b7f76b81aa40d4bc27883c942e2f52b5e2e30da85ef2d6a03e1e60992e6de77a",
+    "pairs": 600,
+    "datasets": 40,
+    "proposals": 15,
+    "historical_outcomes": {
+      "improved": 73,
+      "not_improved": 366,
+      "regressed": 161
+    },
+    "historical_by_family": {
+      "ts_forecasting": {
+        "improved": 36,
+        "not_improved": 56,
+        "regressed": 28
+      },
+      "classification": {
+        "improved": 34,
+        "not_improved": 222,
+        "regressed": 104
+      },
+      "regression": {
+        "not_improved": 88,
+        "regressed": 29,
+        "improved": 3
+      }
+    },
+    "regressions_inside_win_margin": 94,
+    "regressions_by_proposal_family": {
+      "039a31c2df9c": {
+        "ts_forecasting": 2,
+        "classification": 7,
+        "regression": 1
+      },
+      "4ac50ce1a80c": {
+        "ts_forecasting": 1,
+        "classification": 9,
+        "regression": 2
+      },
+      "6d47193b8e3d": {
+        "ts_forecasting": 2,
+        "classification": 5,
+        "regression": 2
+      },
+      "713dc47d6673": {
+        "ts_forecasting": 3,
+        "classification": 7,
+        "regression": 3
+      },
+      "7819b53581c3": {
+        "ts_forecasting": 2,
+        "classification": 4,
+        "regression": 1
+      },
+      "84fc434be851": {
+        "ts_forecasting": 2,
+        "classification": 6,
+        "regression": 2
+      },
+      "8da94d0e3519": {
+        "ts_forecasting": 2,
+        "classification": 8,
+        "regression": 1
+      },
+      "910f3dd0eea5": {
+        "ts_forecasting": 2,
+        "classification": 6,
+        "regression": 1
+      },
+      "9d3d6bb0a92d": {
+        "ts_forecasting": 2,
+        "classification": 6,
+        "regression": 3
+      },
+      "a01240f14e9a": {
+        "ts_forecasting": 1,
+        "classification": 5,
+        "regression": 3
+      },
+      "a7976933acb9": {
+        "ts_forecasting": 2,
+        "classification": 10,
+        "regression": 2
+      },
+      "bb107cfc9352": {
+        "ts_forecasting": 2,
+        "classification": 8,
+        "regression": 1
+      },
+      "ce1ced564ec6": {
+        "ts_forecasting": 2,
+        "classification": 7,
+        "regression": 2
+      },
+      "d4856805be15": {
+        "ts_forecasting": 2,
+        "classification": 9,
+        "regression": 2
+      },
+      "d6c9b55801d8": {
+        "ts_forecasting": 1,
+        "classification": 7,
+        "regression": 3
+      }
+    },
+    "symmetric_losses_by_proposal": {
+      "039a31c2df9c": 3,
+      "4ac50ce1a80c": 4,
+      "6d47193b8e3d": 6,
+      "713dc47d6673": 7,
+      "7819b53581c3": 3,
+      "84fc434be851": 5,
+      "8da94d0e3519": 4,
+      "910f3dd0eea5": 4,
+      "9d3d6bb0a92d": 6,
+      "a01240f14e9a": 5,
+      "a7976933acb9": 2,
+      "bb107cfc9352": 5,
+      "ce1ced564ec6": 5,
+      "d4856805be15": 4,
+      "d6c9b55801d8": 4
+    },
+    "only_not_improved_datasets": [
+      "openml-11-balance-scale",
+      "openml-12-mfeat-factors",
+      "openml-16-mfeat-karhunen",
+      "openml-18-mfeat-morphological",
+      "openml-22-mfeat-zernike",
+      "openml-3-kr-vs-kp",
+      "openml-32-pendigits",
+      "openml-45-splice",
+      "openml-6-letter",
+      "openml-regression-airfoil-self-noise",
+      "openml-regression-concrete-strength",
+      "openml-regression-forest-fires",
+      "openml-regression-moneyball"
+    ],
+    "wins_by_dataset": {
+      "fedot-ts-arctic": 14,
+      "openml-10101-blood-transfusion": 13,
+      "openml-146818-australian": 11,
+      "openml-37-diabetes": 9,
+      "fedot-ts-beer": 8,
+      "fedot-ts-salaries": 4,
+      "fedot-ts-economic": 4,
+      "openml-regression-superconductivity": 3,
+      "fedot-ts-traffic": 2,
+      "fedot-ts-temperature": 2,
+      "fedot-ts-australia": 2,
+      "openml-29-credit-approval": 1
+    },
+    "physical_stock_invocations": 48,
+    "physical_patch_invocations": 600,
+    "stock_scores_on_repeated_datasets": {
+      "fedot-ts-arctic": [
+        0.203,
+        0.173
+      ],
+      "fedot-ts-salaries": [
+        259046.166,
+        259046.166
+      ],
+      "openml-12-mfeat-factors": [
+        0.999,
+        0.999
+      ],
+      "openml-22-mfeat-zernike": [
+        0.981,
+        0.981
+      ],
+      "openml-28-optdigits": [
+        1.0,
+        1.0
+      ],
+      "openml-53-vehicle": [
+        0.959,
+        0.94
+      ],
+      "openml-6-letter": [
+        1.0,
+        1.0
+      ],
+      "openml-regression-concrete-strength": [
+        4.945,
+        4.91
+      ]
+    },
+    "symmetric_sensitivity": {
+      "improved": 73,
+      "within_margin": 460,
+      "regressed": 67
+    }
+  },
+  "replayed_controls": {
+    "judge_units": {
+      "1": "regression",
+      "1000000000": "regression"
+    },
+    "benchmark_filter": {
+      "verbatim_controls": 7,
+      "recognized_by_filter": 7
+    },
+    "forecasting": {
+      "fedot-ts-beer": {
+        "history": 464,
+        "horizon": 12,
+        "result": "accepted"
+      },
+      "fedot-ts-australia": {
+        "history": 192,
+        "horizon": 12,
+        "result": "accepted"
+      },
+      "fedot-ts-salaries": {
+        "history": 530,
+        "horizon": 14,
+        "result": "accepted"
+      },
+      "fedot-ts-temperature": {
+        "history": 17496,
+        "horizon": 24,
+        "result": "accepted"
+      },
+      "fedot-ts-traffic": {
+        "history": 17496,
+        "horizon": 24,
+        "result": "accepted"
+      },
+      "fedot-ts-economic": {
+        "history": 1016,
+        "horizon": 12,
+        "result": "accepted"
+      },
+      "fedot-ts-arctic": {
+        "history": 351,
+        "horizon": 14,
+        "result": "accepted"
+      },
+      "fedot-ts-metocean": {
+        "history": 9964,
+        "horizon": 24,
+        "result": "accepted"
+      }
+    }
+  }
+}

@@ -745,6 +745,50 @@ def test_incomplete_selection_cannot_be_frozen(tmp_path, laboratory):
         store.freeze("r1", store.selection_digest())
 
 
+@pytest.mark.parametrize(
+    "second", ["complete", "tie", "missing", "partial", "unpaired"]
+)
+def test_freeze_enforces_selection_over_all_registered_revisions(
+    tmp_path, laboratory, second
+):
+    protocol, source = laboratory
+    store = open_store(tmp_path, protocol)
+    revisions = [register_patch(store, source, key) for key in ("r1", "r2")]
+    for revision in revisions:
+        store.record_dev_outcome(revision.revision_id)
+    store.seal_dev_memory()
+    binding = next(row for row in protocol.datasets if row.role == "selection")
+    for revision in revisions:
+        for seed in protocol.seeds:
+            for side in ("stock", "patch"):
+                if revision.revision_id == "r2":
+                    if second == "missing" or (
+                        second == "partial" and seed != protocol.seeds[0]
+                    ):
+                        continue
+                    if second == "unpaired" and side == "patch":
+                        continue
+                score = (
+                    0.8
+                    if (revision.revision_id, side, second)
+                    == ("r2", "patch", "complete")
+                    else 0.7
+                )
+                identity, paths = write_worker_result(
+                    store, revision, binding, seed, side, score=score
+                )
+                store.record_side(identity, paths["worker_result_path"])
+
+    digest = store.selection_digest()
+    rejected = "r2" if second == "tie" else "r1"
+    with pytest.raises(ValueError, match="selection"):
+        store.freeze(rejected, digest)
+    assert store.load_frozen() is None
+    if second in {"complete", "tie"}:
+        winner = "r2" if second == "complete" else "r1"
+        assert store.freeze(winner, digest).revision.revision_id == winner
+
+
 def test_checked_train_profile_rejects_changed_manifest_without_any_worker(
     tmp_path, laboratory
 ):

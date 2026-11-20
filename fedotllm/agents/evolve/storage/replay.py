@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from fedotllm.agents.evolve.benchmark.known_mechanisms import observed_contract_id
 
 from fedotllm.agents.evolve.types import (
     PatchCandidate,
@@ -572,6 +573,21 @@ def _technically_confirmed_defect(row: dict[str, Any]) -> bool:
     )
 
 
+def _source_hypothesis(lead: dict) -> dict:
+    hypothesis = {
+        "file_path": str(lead["file_path"]),
+        "line": int(lead.get("line") or 0),
+        "mechanism": str(lead.get("mechanism") or "")[:800],
+        "proposed_change": str(lead.get("proposed_change") or "")[:800],
+    }
+    contract_id = observed_contract_id(lead)
+    if contract_id:
+        hypothesis["contract_id"] = contract_id
+    if lead.get("case_id"):
+        hypothesis["case_id"] = str(lead["case_id"])
+    return hypothesis
+
+
 def confirmed_hypotheses_from_findings(
     findings_path: Path | None,
 ) -> list[dict[str, Any]]:
@@ -598,24 +614,7 @@ def confirmed_hypotheses_from_findings(
         lead = row.get("lead")
         if not isinstance(lead, dict) or not lead.get("file_path"):
             continue
-        hypothesis = {
-            "file_path": str(lead["file_path"]),
-            "line": int(lead.get("line") or 0),
-            "mechanism": str(lead.get("mechanism") or "")[:800],
-            "proposed_change": str(lead.get("proposed_change") or "")[:800],
-            "history_kind": "confirmed_defect",
-        }
-        evidence = lead.get("evidence") or ()
-        contract_id = next(
-            (
-                str(item).partition(":")[2].strip()
-                for item in evidence
-                if str(item).startswith("observed contract id:")
-            ),
-            "",
-        )
-        if contract_id:
-            hypothesis["contract_id"] = contract_id
+        hypothesis = dict(_source_hypothesis(lead), history_kind="confirmed_defect")
         identity = json.dumps(hypothesis, sort_keys=True)
         if identity not in seen:
             hypotheses.append(hypothesis)
@@ -634,12 +633,7 @@ def recent_completed_hypotheses_from_findings(
     seen = set()
     for row in reversed(_recent_completed_findings(findings_path, **filters)):
         lead = row["lead"]
-        hypothesis = {
-            "file_path": str(lead["file_path"]),
-            "line": int(lead.get("line") or 0),
-            "mechanism": str(lead.get("mechanism") or "")[:800],
-            "proposed_change": str(lead.get("proposed_change") or "")[:800],
-        }
+        hypothesis = _source_hypothesis(lead)
         if not (hypothesis["mechanism"] or hypothesis["proposed_change"]):
             continue
         identity = json.dumps(hypothesis, sort_keys=True)

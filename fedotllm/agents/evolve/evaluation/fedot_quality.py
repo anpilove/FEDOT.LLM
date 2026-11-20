@@ -2100,11 +2100,13 @@ def decision_from_quality_jobs(
         task_id = spec["source_dataset"]
         delta = deltas[task_id]
         assert delta is not None
-        rounding_tolerance = 1e-12 * max(
-            1.0,
-            abs(float(row["stock_result"].score)),
-            abs(float(row["patched_result"].score)),
-        )
+        rounding_tolerance = 1e-12
+        if spec.get("delta_mode") != "relative":
+            rounding_tolerance *= max(
+                1.0,
+                abs(float(row["stock_result"].score)),
+                abs(float(row["patched_result"].score)),
+            )
         if delta < -rounding_tolerance:
             regressed_task_ids.append(task_id)
         if delta >= float(spec["min_delta"]):

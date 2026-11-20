@@ -174,12 +174,19 @@ def _split(protocol, binding, raw):
         != raw["official_train_content_hash"]
     ):
         raise ValueError("official train content hash mismatch")
+    forecasting = descriptor.problem == "ts_forecasting"
     external = binding.role == "final" or smoke
     if external:
         fit = np.arange(n)
         x_eval, y_eval, evaluation_ids = fold["X_test"], fold["y_test"], test_ids
+        if forecasting and len(test_ids) != descriptor.forecast_horizon:
+            raise ValueError("official forecasting target count differs from horizon")
+        if forecasting and not smoke:
+            valid_features = np.array_equal(x_eval, fold["X_train"])
+        else:
+            valid_features = len(x_eval) == len(test_ids)
         if (
-            len(x_eval) != len(test_ids)
+            not valid_features
             or len(y_eval) != len(test_ids)
             or _content_hash(x_eval, y_eval, test_ids)
             != raw["official_test_content_hash"]
@@ -233,7 +240,9 @@ def _split(protocol, binding, raw):
     return {
         "X_train": x_fit,
         "y_train": y_fit,
-        "X_test": x_eval,
+        # V1 authenticates the stored partition above. FEDOT forecasting consumes
+        # the fit history as prediction input and scores only the held-out targets.
+        "X_test": x_fit if forecasting else x_eval,
         "y_test": y_eval,
         "n_train": len(y_fit),
         "n_test": len(y_eval),
@@ -303,6 +312,10 @@ def data_contract_from_spec(
         ):
             raise ValueError("evaluation identity differs from data contract")
         if physical_worker:
+            if protocol.mode == "research":
+                from .runtime import verify_runtime
+
+                verify_runtime(protocol.environment_hash)
             if spec.get("side") not in ("stock", "patch") or spec.get(
                 "side"
             ) != identity.get("side"):

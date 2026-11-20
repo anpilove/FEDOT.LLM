@@ -1115,11 +1115,19 @@ class EvidenceStore:
         return self._memory_digest(state)
 
     def _selection(self, state):
+        from .analysis import select_revision
+
         if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
             raise ValueError("selection requires sealed DEV journal")
         rows = {}
+        pairs = []
+        represented = set()
         for key in sorted(state["revisions"]):
             receipts = self._checked(state, "selection", key)
+            checked_pairs = self._pairs(receipts)
+            if checked_pairs:
+                pairs.extend(checked_pairs)
+                represented.add(key)
             rows[key] = [
                 {
                     "receipt_hash": r.hash,
@@ -1127,12 +1135,21 @@ class EvidenceStore:
                 }
                 for r in receipts
             ]
-        return canonical_digest(
+        digest = canonical_digest(
             {"protocol_hash": self.protocol.hash, "revisions": rows}
         )
+        # The selector validates each submitted matrix. A registered revision
+        # with no complete pair has no row through which it could be validated.
+        winner = (
+            select_revision(self.protocol, pairs)
+            if represented == rows.keys()
+            else None
+        )
+        return digest, winner
 
     def selection_digest(self):
-        return self._selection(self._db.read())
+        digest, _ = self._selection(self._db.read())
+        return digest
 
     def _frozen(self, state):
         raw = state["frozen"].get("revision")
@@ -1140,9 +1157,11 @@ class EvidenceStore:
             return None
         revision = self._registered(state, raw["revision_id"])
         self._check_checkout(revision)
+        selection_digest, winner = self._selection(state)
         if (
             raw["revision_hash"] != revision.hash
-            or raw["selection_digest"] != self._selection(state)
+            or raw["revision_id"] != winner
+            or raw["selection_digest"] != selection_digest
             or raw["dev_journal_digest"] != state["seal"]["digest"]
         ):
             raise ValueError("frozen revision proof conflict")
@@ -1157,21 +1176,13 @@ class EvidenceStore:
         with self._change() as state:
             revision = self._registered(state, revision_id)
             self._check_checkout(revision)
-            if selection_digest != self._selection(state):
+            checked_digest, winner = self._selection(state)
+            if selection_digest != checked_digest:
                 raise ValueError("selection digest conflicts with checked rows")
-            pairs = self._pairs(self._checked(state, "selection", revision_id))
-            expected = {
-                (b.dataset_id, seed)
-                for b in self.protocol.datasets
-                if b.role == "selection"
-                for seed in self.protocol.seeds
-            }
-            if (
-                not expected
-                or {(p.stock.identity.dataset_id, p.stock.identity.seed) for p in pairs}
-                != expected
-            ):
-                raise ValueError("chosen revision requires a complete selection matrix")
+            if winner != revision_id:
+                raise ValueError(
+                    "revision did not win selection across all registered revisions"
+                )
             prior = state["frozen"].get("revision")
             payload = dict(
                 revision_id=revision_id,

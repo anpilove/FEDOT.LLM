@@ -190,6 +190,71 @@ def test_nonclassification_split_obeys_problem(
         assert len(fold["y_test"]) == 20
 
 
+@pytest.mark.parametrize("role, history_end", [("dev", 64), ("final", 72)])
+def test_native_series_prediction_sees_only_history(
+    protocol_file, tmp_path, monkeypatch, role, history_end
+):
+    from fedotllm.agents.evolve.evaluation.openml_fold import load_registered_fold
+    from fedotllm.agents.evolve.evaluation.quality_registry import get_dataset
+    from fedotllm.agents.evolve.research import data
+
+    protocol = load_protocol(protocol_file)
+    payload = protocol.to_dict()
+    payload["policy"]["guards"] = [
+        {"problem": "ts_forecasting", "metric": "mae", "max_loss": 0.1}
+    ]
+    cache = tmp_path / "examples" / "real_cases" / "data"
+    cache.mkdir(parents=True)
+    monkeypatch.setenv("EVOLVE_QUALITY_DATA_OFFLINE", "1")
+    monkeypatch.setenv("FEDOTLLM_REPO_CACHE", str(tmp_path))
+    for index, guard_role in enumerate(("calibration", "dev", "selection", "final")):
+        name = "series-" + guard_role
+        csv = cache / f"{name}.csv"
+        csv.write_text("value\n" + "".join(f"{index * 1000 + t}\n" for t in range(80)))
+        descriptor = replace(
+            get_dataset("fedot-ts-economic"),
+            task_id=name,
+            ts_dataset=name,
+            target="value",
+            data_path=csv.name,
+            data_sha256=hashlib.sha256(csv.read_bytes()).hexdigest(),
+            forecast_horizon=8,
+        )
+        manifest = tmp_path / f"{name}.json"
+        split_digest = make_manifest(
+            manifest, descriptor, load_registered_fold(descriptor), guard_role
+        )
+        payload["datasets"].append(
+            replace(
+                protocol.datasets[0],
+                dataset_id=name,
+                group_id=name,
+                source_id=name,
+                role=guard_role,
+                purpose="guard",
+                descriptor=descriptor,
+                manifest_path=manifest,
+                split_digest=split_digest,
+                manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            ).to_dict()
+        )
+    protocol_file.write_text(json.dumps(payload))
+    protocol = load_protocol(protocol_file)
+    binding = next(b for b in protocol.datasets if b.dataset_id == "series-" + role)
+    _, fold = data.load_research_fold(data.prepare_data_contract(protocol, binding))
+
+    offset = 1000 if role == "dev" else 3000
+    np.testing.assert_array_equal(fold["X_train"], offset + np.arange(history_end))
+    np.testing.assert_array_equal(fold["X_test"], offset + np.arange(history_end))
+    np.testing.assert_array_equal(
+        fold["y_test"], offset + np.arange(history_end, history_end + 8)
+    )
+    assert fold["evaluation_row_ids"] == [
+        str(i) for i in range(history_end, history_end + 8)
+    ]
+    assert (fold["n_train"], fold["n_test"]) == (history_end, 8)
+
+
 def test_worker_uses_research_descriptor_not_global_registry(
     protocol_binding, tmp_path
 ):
@@ -287,8 +352,11 @@ def test_fit_must_have_enough_rows_per_class(protocol_binding, prepared_fold):
         prepare_data_contract(protocol, binding)
 
 
+@pytest.mark.parametrize(
+    "problem,n_test", [("classification", 32), ("ts_forecasting", 12)]
+)
 def test_engineering_smoke_uses_native_fold_and_hashes(
-    protocol_payload, tmp_path, monkeypatch
+    protocol_payload, tmp_path, monkeypatch, problem, n_test
 ):
     from fedotllm.agents.evolve.research import data, runner
     from fedotllm.agents.evolve.evaluation.smoke_data import (
@@ -298,7 +366,7 @@ def test_engineering_smoke_uses_native_fold_and_hashes(
     from tests.unit.agents.research.data_utils import digest
 
     registry = smoke_registry()
-    descriptor = registry.datasets[0]
+    descriptor = next(d for d in registry.datasets if d.problem == problem)
     protocol_payload["profile"].update(
         with_tuning=False,
         require_search_ran=False,
@@ -310,6 +378,11 @@ def test_engineering_smoke_uses_native_fold_and_hashes(
     protocol_payload["baseline_registry_hash"] = digest(asdict(registry))
     raw = protocol_payload["datasets"][0]
     raw["descriptor"] = asdict(descriptor)
+    if problem == "ts_forecasting":
+        raw["purpose"] = "guard"
+        protocol_payload["policy"]["guards"] = [
+            {"problem": problem, "metric": descriptor.metric, "max_loss": 0.1}
+        ]
     manifest = tmp_path / "smoke-manifest.json"
     native_fold = load_smoke_fold(descriptor)
     raw["split_digest"] = make_manifest(
@@ -329,7 +402,10 @@ def test_engineering_smoke_uses_native_fold_and_hashes(
     )
     contract = data.prepare_data_contract(protocol, binding)
     _, fold = data.load_research_fold(contract)
-    assert (fold["n_train"], fold["n_test"]) == (128, 32)
+    assert (fold["n_train"], fold["n_test"]) == (128, n_test)
+    if problem == "ts_forecasting":
+        np.testing.assert_array_equal(fold["X_test"], native_fold["X_train"])
+        np.testing.assert_array_equal(fold["y_test"], native_fold["y_test"])
     spec_registry = runner.registry_for_case(protocol, binding, 42)
     assert (
         spec_registry.timeout_seconds,

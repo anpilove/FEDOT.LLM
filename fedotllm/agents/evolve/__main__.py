@@ -273,7 +273,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "full Fedot(best_quality, 1h) quality jobs."
         )
     )
+    from fedotllm.agents.evolve.research.cli import register
+
     sub = parser.add_subparsers(dest="cmd", required=True)
+    register(sub, default_presets=DEFAULT_PRESETS)
 
     p = sub.add_parser("eval-contract", help="Frozen scorer contract, no LLM")
     _add_fedot(p)
@@ -1128,7 +1131,14 @@ def _cmd_campaign(args: argparse.Namespace, parser: argparse.ArgumentParser) -> 
     return _decision_exit_code(decision)
 
 
+def _cmd_research(args, parser):
+    from fedotllm.agents.evolve.research.cli import handle
+
+    return handle(args, parser)
+
+
 HANDLERS: dict[str, Handler] = {
+    "research": _cmd_research,
     "procedures": _cmd_procedures,
     "quality-job": _cmd_quality_job,
     "quality-drain": _cmd_quality_drain,

@@ -1,0 +1,242 @@
+"""Prepare two revisions from calibrated DEV evidence and seal the study for selection."""
+
+from itertools import count
+
+from fedotllm.agents.evolve.model_contract import build_model_contract
+from fedotllm.agents.evolve.storage.run_budget import EvolveRunBudget
+
+from . import agents, runner
+from .analysis import assess_batch, assess_effects, calibrate_null
+from .budget import BudgetLedger, ProviderBudgetBridge, controller_lock
+from .data import prepare_data_contract
+from .evidence import EvidenceStore, export_dev_evidence
+from .planning import study_plan
+from .protocol import BudgetAmount, ExperimentIdentity, _absolute_path, load_protocol
+
+
+def _check_plan(protocol, scheduler):
+    if not 1 <= scheduler.max_pairs <= protocol.profile.max_parallel_pairs:
+        raise ValueError("scheduler exceeds the approved pair cap")
+    limits = protocol.limits
+    if limits.provider_attempt is None:
+        raise ValueError("approved provider_attempt limits required")
+    plan = study_plan(protocol)
+    sides = plan["physical_sides"]
+    if not all(sides.values()):
+        raise ValueError(
+            "the study requires calibration, DEV, selection and FINAL datasets"
+        )
+    primary_groups = {
+        b.group_id
+        for b in protocol.datasets
+        if b.role == "calibration" and b.purpose == "primary"
+    }
+    if (
+        assess_effects(
+            protocol.policy, (0.0,) * len(primary_groups), guards_cleared=True
+        ).signal
+        != "equivalent"
+    ):
+        raise ValueError(
+            "calibration roster cannot establish equivalence under the approved policy"
+        )
+    total, final = limits.total, limits.reserved_final
+    if (
+        sides["final"] > final.sides
+        or plan["side_count"] - sides["final"] > total.sides - final.sides
+    ):
+        raise ValueError(
+            "study side budget cannot cover the required checks and FINAL reserve"
+        )
+    if (
+        total.requests - final.requests < 5
+        or total.usd_micros - final.usd_micros
+        < limits.provider_attempt.max_cost_usd_micros
+    ):
+        raise ValueError(
+            "provider budget cannot support the proposed two-revision study"
+        )
+    # Completed workers release unused reservations. Only concurrent watchdogs
+    # must fit up front; the ledger enforces cumulative actual time at each start.
+    nonfinal_slots = min(
+        scheduler.max_pairs,
+        max(sides["calibration"] // 2, sides["dev_profile"], sides["selection"] // 4),
+    )
+    final_slots = min(scheduler.max_pairs, sides["final"] // 2)
+    watchdog = protocol.profile.watchdog_seconds
+    if (
+        nonfinal_slots * watchdog > total.worker_seconds - final.worker_seconds
+        or final_slots * watchdog > final.worker_seconds
+    ):
+        raise ValueError("worker budget cannot reserve the scheduled concurrent sides")
+
+
+def _require_dev_baseline(protocol, evidence):
+    dev = {binding.dataset_id for binding in protocol.datasets if binding.role == "dev"}
+    actual = {
+        (r.identity.dataset_id, r.identity.seed) for r in evidence.baseline_results
+    }
+    if (
+        actual != {(key, seed) for key in dev for seed in protocol.seeds}
+        or {p.dataset_id for p in evidence.train_profile} != dev
+    ):
+        raise ValueError("incomplete DEV baseline or train profiles")
+    for r in evidence.baseline_results:
+        if (
+            r.status != "ok"
+            or not r.metric_valid
+            or r.metric is None
+            or (protocol.profile.require_search_ran and not r.search_ran)
+            or (protocol.profile.with_tuning and not r.was_tuned)
+            or (r.metric_name == "roc_auc" and not 0 <= r.metric <= 1)
+        ):
+            raise ValueError("unverified DEV baseline measurement")
+
+
+def _build_portfolio(
+    protocol, source, workspace, source_context, run_args, client_factory
+):
+    store, ledger = run_args["store"], run_args["ledger"]
+    before = export_dev_evidence(store, protocol)
+    _require_dev_baseline(protocol, before)
+    scout, verifier, fixer = client_factory()
+    clients = {"scout": scout, "verifier": verifier, "fixer": fixer}
+    model = build_model_contract(clients, required_model_name=protocol.model)
+    if not model["ok"] or set(model["checked_stages"]) != set(clients):
+        raise ValueError(
+            "configured study clients required: " + "; ".join(model["diagnostics"])
+        )
+    stage, proposal_id, revision_id = "proposal", None, None
+    attempts = count(1)
+
+    def identity(_client):
+        return ExperimentIdentity(
+            kind="llm",
+            study_id=protocol.study_id,
+            proposal_id=proposal_id,
+            revision_id=revision_id,
+            protocol_hash=protocol.hash,
+            role="dev",
+            dataset_id=None,
+            group_id=None,
+            split_digest=None,
+            seed=None,
+            source_hash=protocol.source_hash,
+            patch_hash=None,
+            checkout_hash=None,
+            environment_hash=protocol.environment_hash,
+            profile_hash=protocol.profile.hash,
+            fidelity="smoke" if protocol.profile.is_smoke else "full",
+            side=None,
+            stage=stage,
+            attempt=next(attempts),
+        )
+
+    limits = protocol.limits
+    cap = limits.provider_attempt
+    bridge = ProviderBudgetBridge(
+        clients.values(),
+        ledger=ledger,
+        upper=BudgetAmount(requests=1, usd_micros=cap.max_cost_usd_micros),
+        max_output_tokens=cap.max_output_tokens,
+        identity_factory=identity,
+    )
+    with (
+        bridge,
+        EvolveRunBudget(
+            clients,
+            max_queries=limits.total.requests - limits.reserved_final.requests,
+            max_cost_usd=(limits.total.usd_micros - limits.reserved_final.usd_micros)
+            / 1_000_000,
+        ),
+    ):
+        proposal = agents.propose_research(
+            inference=scout, source_context=source_context, evidence=before
+        )
+        store.record_proposal(proposal)
+        proposal_id = proposal.proposal_id
+        evidence = export_dev_evidence(store, protocol)
+        diagnosis = None
+        for revision_id in ("r1", "r2"):
+            stage = "build_revision"
+            revision = agents.build_revision(
+                source=source,
+                workspace=workspace,
+                proposal=proposal,
+                revision_id=revision_id,
+                inference=fixer,
+                evidence=evidence,
+                diagnosis=diagnosis,
+            )
+            store.record_revision(revision)
+            runner.evaluate_pairs(**run_args, revision=revision, role="dev")
+            evidence = export_dev_evidence(store, protocol, revision_id=revision_id)
+            if assess_batch(protocol, evidence.observations).signal == "invalid":
+                store.record_dev_outcome(revision_id)
+                raise ValueError("invalid or incomplete DEV matrix")
+            stage = "analyze_dev"
+            diagnosis = agents.analyze_dev(
+                inference=scout, proposal=proposal, evidence=evidence
+            )
+            store.record_dev_outcome(revision_id, diagnosis=diagnosis)
+    return store.seal_dev_memory()
+
+
+def prepare_study(
+    protocol,
+    source,
+    workspace,
+    control_root,
+    *,
+    file_path,
+    line,
+    scheduler,
+    client_factory,
+) -> str:
+    """Return the sealed DEV digest; fresh workspace and ledger prevent replay after interruption."""
+    if protocol.origin_path is None or load_protocol(protocol.origin_path) != protocol:
+        raise ValueError("development requires the original approved protocol")
+    source = _absolute_path(source, "source")
+    workspace = _absolute_path(workspace, "workspace")
+    control_root = _absolute_path(control_root, "control_root")
+    if (
+        workspace.is_relative_to(source)
+        or source.is_relative_to(workspace)
+        or (control_root / "ledger").is_relative_to(source)
+        or control_root.is_relative_to(workspace)
+        or workspace.is_relative_to(control_root / "ledger")
+    ):
+        raise ValueError(
+            "immutable source, workspace and control files must be separate"
+        )
+    with controller_lock(control_root):
+        if workspace.exists() and (not workspace.is_dir() or any(workspace.iterdir())):
+            raise ValueError(
+                "development requires a new empty workspace; cannot replay partial work"
+            )
+        _check_plan(protocol, scheduler)
+        control = runner.stock_control_revision(protocol, source)
+        source_context = agents.collect_source_context(source, file_path, line=line)
+        ledger = BudgetLedger(control_root / "ledger", protocol)
+        if ledger.snapshot()["tickets"]:
+            raise ValueError("development requires an unused budget ledger")
+        store = EvidenceStore(workspace, protocol, control_root=control_root)
+        store.check_lineage()
+        for binding in protocol.datasets:
+            runner.registry_for_case(protocol, binding, protocol.seeds[0])
+            if binding.role != "final":
+                prepare_data_contract(protocol, binding)
+        args = dict(protocol=protocol, scheduler=scheduler, ledger=ledger, store=store)
+        try:
+            runner.evaluate_pairs(**args, revision=control, role="calibration")
+            calibrate_null(protocol, store.load_pairs("calibration", "r0"))
+            runner.profile_development(**args, source=source)
+            return _build_portfolio(
+                protocol, source, workspace, source_context, args, client_factory
+            )
+        except BaseException as error:
+            # A failed scheduler group can return while other workers are still
+            # inside the ledger. Drain them before releasing the controller lock.
+            scheduler.fail_closed(error)
+            scheduler.shutdown()
+            raise

@@ -12,6 +12,11 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from fedotllm.agents.evolve.benchmark.known_mechanisms import (
+    benchmark_case,
+    load_known_mechanisms,
+    observed_contract_id,
+)
 from fedotllm.agents.evolve.storage.journal import (
     append_journal,
     read_jsonl,
@@ -21,15 +26,7 @@ from fedotllm.agents.evolve.storage.journal import (
 SCHEMA_VERSION = 1
 
 
-def _contract_id(lead: dict[str, Any]) -> str:
-    for item in lead.get("evidence") or ():
-        text = str(item)
-        if text.startswith("observed contract id:"):
-            return text.partition(":")[2].strip()
-    return ""
-
-
-def _defect_id(row: dict[str, Any]) -> str:
+def _defect_id(row: dict[str, Any], benchmark_contract: str = "") -> str:
     """Identify an independently reproduced defect across different patches."""
 
     reproduction = row.get("reproduction") or {}
@@ -39,7 +36,7 @@ def _defect_id(row: dict[str, Any]) -> str:
     ):
         return ""
     lead = row.get("lead") if isinstance(row.get("lead"), dict) else {}
-    contract_id = _contract_id(lead)
+    contract_id = benchmark_contract or observed_contract_id(lead)
     if contract_id:
         return f"public_contract:{contract_id}"
     material = reproduction.get("code") or reproduction.get("controller_workloads")
@@ -211,10 +208,11 @@ def append_finding(
             for item in existing
         )
     )
-    known_contract = str(lead.get("channel") or "") == "public_contract"
+    benchmark = benchmark_case(lead, load_known_mechanisms())
+    known_contract = lead.get("channel") == "public_contract" or benchmark is not None
     resumed = bool(row.get("resumed_branch"))
     confirmed = outcome in successful
-    defect_id = _defect_id(row)
+    defect_id = _defect_id(row, benchmark["contract_id"] if benchmark else "")
     repeated_defect = bool(
         defect_id
         and any(

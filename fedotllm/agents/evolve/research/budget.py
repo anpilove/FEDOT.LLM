@@ -18,6 +18,7 @@ import tempfile
 import threading
 
 from .protocol import (
+    MODEL,
     BudgetAmount,
     ProviderAttemptLimits,
     ExperimentIdentity,
@@ -679,12 +680,18 @@ class ProviderBudgetBridge:
         self._entered = False
 
     def _validate(self, client):
-        expected = "z-ai/glm-5.3-flash"
+        provider = client.config.provider
+        route = (provider, client.config.model_name)
+        if route not in {tuple(MODEL.split("/", 1)), ("openrouter", MODEL)}:
+            raise ProviderBridgeError("pinned model and no fallback required")
+        expected = "/".join(route)
         cap = client.completion_params.get("max_tokens")
         if (
             client._primary_model() != expected
             or client.completion_params.get("model") != expected
             or client._model_chain() != [expected]
+            or client.completion_params.get("custom_llm_provider")
+            not in (None, provider)
             or client.config.fallback_models
             or os.environ.get("FEDOTLLM_LLM_FALLBACK")
             or client.completion_params.get("fallbacks")

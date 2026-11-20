@@ -287,8 +287,18 @@ def test_real_fixer_applies_single_runtime_intervention(
     assert len(messages) == 1
 
 
-def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
-    tmp_path, identity_factory, monkeypatch
+@pytest.mark.parametrize(
+    "target",
+    [
+        "other-file",
+        "sibling-function",
+        "new-sibling",
+        "sibling-method",
+        "opened-method",
+    ],
+)
+def test_real_fixer_respects_the_frozen_source_site(
+    tmp_path, identity_factory, monkeypatch, target
 ):
     from fedotllm.agents.evolve.research import agents
     from fedotllm.agents.evolve.execution.checkout import source_fingerprint
@@ -299,6 +309,15 @@ def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
     (source / "fedot/core").mkdir(parents=True)
     search = "def rank(candidates):\n    return candidates\n"
     metric = "def score(y_true, y_pred):\n    return 0.5\n"
+    line = 1
+    if target == "sibling-function":
+        search += "\n" + metric
+    elif target in {"sibling-method", "opened-method"}:
+        search = (
+            "class Search:\n    @staticmethod\n    async def rank(candidates):\n"
+            "        return candidates\n\n    def score(self):\n        return 0.5\n"
+        )
+        line = 2
     (source / "fedot/search.py").write_text(search)
     (source / "fedot/core/metrics.py").write_text(metric)
     source_hash = source_fingerprint(source)
@@ -349,7 +368,12 @@ def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
         ("comparable inputs",),
         "randomness explains the difference",
         ("ascending order", "stable tie handling"),
-        FrozenSourceSite("fedot/search.py", 1, search, source_hash),
+        FrozenSourceSite(
+            "fedot/search.py",
+            line,
+            "".join(search.splitlines(True)[line - 1 :]),
+            source_hash,
+        ),
     )
     response = dict(
         file_path="fedot/core/metrics.py",
@@ -369,6 +393,16 @@ def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
         symbol="",
         line=1,
     )
+    if target != "other-file":
+        response["file_path"] = "fedot/search.py"
+    if target == "sibling-method":
+        response.update(old_code="return 0.5", new_code="return 1.0")
+    elif target == "opened-method":
+        response.update(
+            old_code="return candidates", new_code="return sorted(candidates)"
+        )
+    elif target == "new-sibling":
+        response.update(old_code=search, new_code=search + "\n" + metric)
     client, messages = scripted_client(response)
     measured_checkouts = []
     probe_calls = []
@@ -384,8 +418,8 @@ def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
         lambda *args: probe_calls.append(args) or {"status": "changed"},
     )
 
-    with pytest.raises(ValueError, match="opened source site"):
-        agents.build_revision(
+    def build():
+        return agents.build_revision(
             source=source,
             workspace=tmp_path / "work",
             proposal=proposal,
@@ -394,6 +428,16 @@ def test_real_fixer_cannot_edit_outside_the_frozen_source_site(
             evidence=evidence,
         )
 
+    if target == "opened-method":
+        revision = build()
+        patched = (revision.checkout / "fedot/search.py").read_text()
+        assert patched == search.replace(
+            "return candidates", "return sorted(candidates)"
+        )
+        assert (source / "fedot/search.py").read_text() == search
+        return
+    with pytest.raises(ValueError, match="opened source site"):
+        build()
     assert (source / "fedot/core/metrics.py").read_text() == metric
     assert len(messages) == 1
     assert measured_checkouts == [source]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from typing import Literal
 
@@ -216,6 +217,42 @@ def propose_research(
     )
 
 
+def _python_site_context(text: str, line: int):
+    """Identify the enclosing function and the exact bytes outside its AST span."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as exc:
+        raise ValueError("cannot parse Python at the opened source site") from exc
+    functions = []
+    statements = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        decorators = getattr(node, "decorator_list", ())
+        start = decorators[0].lineno if decorators else node.lineno
+        if start <= line <= node.end_lineno:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.append((start, node))
+            elif not any(
+                isinstance(child, ast.stmt) for child in ast.iter_child_nodes(node)
+            ):
+                # A module-level value can itself be a frozen runtime site.
+                statements.append((start, node))
+    if functions:
+        start, owner = max(functions, key=lambda scope: scope[0])
+    elif len(statements) == 1:
+        start, owner = statements[0]
+    else:
+        raise ValueError("opened source site has no unambiguous Python scope")
+    # AST columns are UTF-8 byte offsets, including on non-ASCII source lines.
+    lines = text.encode("utf-8").splitlines(keepends=True)
+    before = b"".join(lines[: start - 1]) + lines[start - 1][: owner.col_offset]
+    after = lines[owner.end_lineno - 1][owner.end_col_offset :] + b"".join(
+        lines[owner.end_lineno :]
+    )
+    return start, bool(functions), before, after
+
+
 def build_revision(
     *,
     source,
@@ -311,6 +348,12 @@ def build_revision(
     edit = candidate.edits[0]
     if edit.file_path != site.file_path:
         raise ValueError("revision edit must target the frozen opened source site")
+    if edit.file_path.endswith(".py"):
+        before = (source / edit.file_path).read_text(encoding="utf-8")
+        after = (checkout / edit.file_path).read_text(encoding="utf-8")
+        context = _python_site_context(before, site.line)
+        if _python_site_context(after, context[0]) != context:
+            raise ValueError("revision changes Python outside the opened source site")
     # The legacy patcher has already applied the edit. Reverse it only on a copy.
     with tempfile.TemporaryDirectory(prefix="fedot-reverse-") as temp:
         reverse = Path(temp) / "checkout"

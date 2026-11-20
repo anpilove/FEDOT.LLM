@@ -66,6 +66,64 @@ def _bridge(tmp_path, protocol_file, identity_factory, client):
 
 
 @pytest.mark.parametrize(
+    ("provider", "model_name", "params", "fallback", "accepted"),
+    [
+        ("openrouter", "z-ai/glm-5.3-flash", {}, "", True),
+        ("other", "z-ai/glm-5.3-flash", {}, "", False),
+        ("openrouter/z-ai", "glm-5.3-flash", {}, "", False),
+        ("openrouter", "glm-5.3-flash", {}, "", False),
+        ("openrouter", "z-ai/glm-5.3-flash", {}, "other/model", False),
+        (
+            "openrouter",
+            "z-ai/glm-5.3-flash",
+            {"custom_llm_provider": "other"},
+            "",
+            False,
+        ),
+        ("openrouter", "z-ai/glm-5.3-flash", {"fallbacks": ["other/model"]}, "", False),
+    ],
+)
+def test_fixed_openrouter_route(
+    tmp_path,
+    protocol_file,
+    identity_factory,
+    monkeypatch,
+    provider,
+    model_name,
+    params,
+    fallback,
+    accepted,
+):
+    routed = llm.AIInference(
+        LLMConfig(
+            provider=provider,
+            model_name=model_name,
+            api_key="fixture",
+            base_url="https://openrouter.ai/api/v1",
+            fallback_models=fallback,
+            caching=CachingConfig(enabled=False),
+            completion_params={"max_tokens": 100, **params},
+        )
+    )
+    ledger, bridge = _bridge(tmp_path, protocol_file, identity_factory, routed)
+    observed = []
+
+    def transport(**kwargs):
+        observed.append(kwargs["model"])
+        return _response({"cost": 0})
+
+    monkeypatch.setattr(llm.litellm, "completion", transport)
+    with bridge:
+        if accepted:
+            assert routed.query("fixture") == "ok"
+        else:
+            with pytest.raises(budget.ProviderBridgeError):
+                routed.query("fixture")
+    assert observed == (["openrouter/z-ai/glm-5.3-flash"] if accepted else [])
+    assert ledger.snapshot()["physical_starts"] == int(accepted)
+
+
+@pytest.mark.parametrize(
     ("usage", "hidden", "expected", "reserved"),
     [
         ({"cost": 0}, {}, 0, 0),

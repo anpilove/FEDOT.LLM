@@ -1888,6 +1888,19 @@ def test_regression_quality_delta_is_relative_and_scale_independent():
     assert all(value == pytest.approx(0.02) for value in decision.regression_deltas.values())
 
 
+@pytest.mark.parametrize("stock", [0.1, 1_000_000_000.0])
+def test_relative_loss_below_gain_threshold_is_independent_of_metric_units(stock):
+    row = _pair("openml-regression-moneyball", stock, stock * 1.0001)
+
+    decision = decision_from_quality_jobs([row])
+
+    assert decision.quality_outcome == "regression"
+    assert decision.regressed_task_count == 1
+    assert decision.regression_deltas["openml-regression-moneyball"] == pytest.approx(
+        -0.0001
+    )
+
+
 def test_quality_journal_keeps_hypothesis_scope_and_per_task_scores(tmp_path, monkeypatch):
     from fedotllm.agents.evolve.controller import quality_executor
     from fedotllm.agents.evolve.types import PatchCandidate
