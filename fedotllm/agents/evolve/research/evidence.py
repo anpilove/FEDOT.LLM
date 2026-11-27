@@ -383,7 +383,19 @@ class EvidenceStore:
             if (
                 not path.is_relative_to(revision.checkout)
                 or not path.is_file()
-                or edit.new_code not in path.read_text()
+                or (
+                    revision.opened_files is None
+                    and edit.new_code not in path.read_text()
+                )
+            ):
+                raise ValueError("candidate edit is not applied")
+        if revision.opened_files is not None:
+            from ..execution.patch import apply_patch
+
+            if not apply_patch(
+                revision.source_checkout,
+                revision.candidate,
+                compare_checkout=revision.checkout,
             ):
                 raise ValueError("candidate edit is not applied")
         if (
@@ -404,6 +416,16 @@ class EvidenceStore:
                 and revision.revision_id not in state["revisions"]
             ):
                 raise ValueError("revision conflicts with proposal or sealed portfolio")
+            proposal = ResearchProposal(**state["proposal"]["proposal"])
+            if (revision.opened_files is None) != (proposal.related_sites is None):
+                raise ValueError("revision source context differs from proposal format")
+            if revision.opened_files is not None:
+                initial_files = {
+                    site.file_path
+                    for site in (proposal.opened_site, *proposal.related_sites)
+                }
+                if not initial_files.issubset(revision.opened_files):
+                    raise ValueError("revision lost opened proposal files")
             _immutable(state["revisions"], revision.revision_id, revision.to_dict())
 
     def load_revision(self, revision_id):

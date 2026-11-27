@@ -72,6 +72,9 @@ def _plain(value):
             field.name: _plain(getattr(value, field.name))
             for field in fields(value)
             if field.name != "origin_path"
+            and not (
+                field.metadata.get("omit_none") and getattr(value, field.name) is None
+            )
         }
     if isinstance(value, Path):
         return str(value)
@@ -827,6 +830,10 @@ class Revision(_Record):
     source_checkout: Path
     kind: str
     candidate: FrozenCandidate | None
+    # Complete modules actually supplied to the model before this revision.
+    opened_files: tuple[str, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         from fedotllm.agents.evolve.types import PatchCandidate
@@ -853,6 +860,18 @@ class Revision(_Record):
                     }
                 ),
             )
+        if self.opened_files is not None:
+            _strings(self, "opened_files")
+            if (
+                self.kind != "patch"
+                or len(set(self.opened_files)) != len(self.opened_files)
+                or not isinstance(self.candidate, FrozenCandidate)
+                or any(
+                    edit.file_path not in self.opened_files
+                    for edit in self.candidate.edits
+                )
+            ):
+                raise ValueError("candidate targets outside opened source files")
         if self.kind == "stock_control":
             if self.checkout != self.source_checkout:
                 raise ValueError("stock_control checkout must equal source_checkout")
@@ -1094,6 +1113,25 @@ class FrozenSourceSite(_Record):
         _text(self.source_text, "source_text")
         _digest(self.source_hash, "source_hash")
 
+    def related(self, values):
+        try:
+            sites = tuple(
+                FrozenSourceSite(**item) if isinstance(item, dict) else item
+                for item in _sequence(values, "related_sites")
+            )
+        except TypeError as exc:
+            raise ValueError("invalid related source site") from exc
+        paths = {self.file_path}
+        for site in sites:
+            if (
+                not isinstance(site, FrozenSourceSite)
+                or site.source_hash != self.source_hash
+                or site.file_path in paths
+            ):
+                raise ValueError("duplicate or mismatched related source site")
+            paths.add(site.file_path)
+        return sites
+
 
 @dataclass(frozen=True)
 class ResearchProposal(_Record):
@@ -1112,6 +1150,10 @@ class ResearchProposal(_Record):
     alternative: str
     revision_intents: tuple[str, str]
     opened_site: FrozenSourceSite
+    # None identifies legacy records whose edit scope was a single AST site.
+    related_sites: tuple[FrozenSourceSite, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         if type(self.opened_site) is dict:
@@ -1126,6 +1168,10 @@ class ResearchProposal(_Record):
             or self.opened_site.source_hash != self.source_hash
         ):
             raise ValueError("opened site source mismatch")
+        if self.related_sites is not None:
+            object.__setattr__(
+                self, "related_sites", self.opened_site.related(self.related_sites)
+            )
         _text(self.observation, "observation")
         _text(self.alternative, "alternative")
         _strings(self, "conditions")

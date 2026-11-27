@@ -93,10 +93,9 @@ def analyze_dev(
     )
 
 
-def collect_source_context(source, file_path: str, *, line: int) -> str:
-    """Open a single runtime site; return its canonical, source-bound JSON."""
+def _read_site(source, file_path, line, source_hash, *, whole_file):
     from pathlib import Path
-    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+    from .protocol import FrozenSourceSite
 
     root = Path(source).absolute()
     if any(part.is_symlink() for part in (root, *root.parents)):
@@ -122,15 +121,36 @@ def collect_source_context(source, file_path: str, *, line: int) -> str:
     lines = current.read_text(encoding="utf-8").splitlines(keepends=True)
     if line > len(lines):
         raise ValueError("source site line outside file")
+    return FrozenSourceSite(
+        path.as_posix(),
+        line,
+        "".join(lines if whole_file else lines[line - 1 :]),
+        source_hash,
+    )
+
+
+def collect_source_context(
+    source, file_path: str, *, line: int, related_files=()
+) -> str:
+    """Read complete runtime modules so imports, class contracts and settings are visible."""
+    from pathlib import Path
+
+    from .protocol import _absolute_path
+
+    root = _absolute_path(Path(source).absolute(), "source checkout")
+    digest = source_fingerprint(root)
+    primary = _read_site(root, file_path, line, digest, whole_file=True)
+    related = [
+        _read_site(root, path, 1, digest, whole_file=True) for path in related_files
+    ]
+    if source_fingerprint(root) != digest:
+        raise ValueError("source changed while reading context")
     return json.dumps(
-        dict(
-            file_path=path.as_posix(),
-            line=line,
-            source_text="".join(lines[line - 1 :]),
-            source_hash=source_fingerprint(root),
-        ),
+        {
+            "opened_site": primary.to_dict(),
+            "related_sites": [site.to_dict() for site in related],
+        },
         sort_keys=True,
-        separators=(",", ":"),
         ensure_ascii=False,
     )
 
@@ -161,9 +181,13 @@ def propose_research(
     if evidence.proposal_id is not None or evidence.active_revision_id is not None:
         raise ValueError("planner requires preproposal DEV evidence")
     try:
-        site = FrozenSourceSite(
-            **json.loads(source_context, object_pairs_hook=_unique_object)
-        )
+        context = json.loads(source_context, object_pairs_hook=_unique_object)
+        if set(context) == {"opened_site", "related_sites"}:
+            site = FrozenSourceSite(**context["opened_site"])
+            related = site.related(context["related_sites"])
+        else:
+            site = FrozenSourceSite(**context)
+            related = None
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid source context") from exc
     sources = [r.identity.source_hash for r in evidence.baseline_results]
@@ -180,7 +204,7 @@ def propose_research(
         "conditions, alternative explanation and falsifier.\n"
         + json.dumps(
             {
-                "source_context": site.to_dict(),
+                "source_context": context,
                 "dev_evidence": project_dev_evidence(evidence),
             },
             sort_keys=True,
@@ -208,11 +232,12 @@ def propose_research(
     return ResearchProposal(
         study_id=evidence.study_id,
         proposal_id=canonical_digest(
-            {"evidence": evidence.hash, "source": site.to_dict(), "proposal": data}
+            {"evidence": evidence.hash, "source": context, "proposal": data}
         ),
         protocol_hash=evidence.protocol_hash,
         source_hash=site.source_hash,
         opened_site=site,
+        related_sites=related,
         **data,
     )
 
@@ -298,10 +323,20 @@ def build_revision(
     site = proposal.opened_site
     if source_fingerprint(source) != proposal.source_hash:
         raise ValueError("source fingerprint mismatch")
-    if collect_source_context(source, site.file_path, line=site.line) != json.dumps(
-        site.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ):
-        raise ValueError("opened source site mismatch")
+    whole_files = proposal.related_sites is not None
+    opened = {item.file_path: item for item in (site, *(proposal.related_sites or ()))}
+    for item in opened.values():
+        if (
+            _read_site(
+                source,
+                item.file_path,
+                item.line,
+                proposal.source_hash,
+                whole_file=whole_files,
+            )
+            != item
+        ):
+            raise ValueError("opened source site mismatch")
     origins = [r.identity.source_hash for r in evidence.baseline_results]
     origins += [
         r.identity.source_hash
@@ -333,40 +368,81 @@ def build_revision(
         expected_metric_effect=proposal.expected_effect,
         hypothesis_kind="quality",
     )
+
+    def read_related(path, line):
+        item = _read_site(source, path, line, proposal.source_hash, whole_file=True)
+        if source_fingerprint(source) != proposal.source_hash:
+            raise ValueError("source changed while reading additional module")
+        opened[item.file_path] = item
+        return item.source_text
+
+    def validate_edits(candidate):
+        if any(edit.file_path not in opened for edit in candidate.edits):
+            raise ValueError("revision changes a file outside the opened source sites")
+
     candidate = fix_lead(
         checkout,
         lead,
         inference=inference,
         workspace=workspace / revision_id,
-        max_edits=1,
+        max_edits=None if whole_files else 1,
+        **(
+            {"read_source": read_related, "validate_edits": validate_edits}
+            if whole_files
+            else {}
+        ),
         feedback=feedback,
         verification=render_proposal(proposal),
         hypothesis_id=proposal.proposal_id,
     )
-    if candidate is None or len(candidate.edits) != 1:
-        raise ValueError("Fixer did not produce one applied intervention")
-    edit = candidate.edits[0]
-    if edit.file_path != site.file_path:
-        raise ValueError("revision edit must target the frozen opened source site")
-    if edit.file_path.endswith(".py"):
-        before = (source / edit.file_path).read_text(encoding="utf-8")
-        after = (checkout / edit.file_path).read_text(encoding="utf-8")
-        context = _python_site_context(before, site.line)
-        if _python_site_context(after, context[0]) != context:
-            raise ValueError("revision changes Python outside the opened source site")
-    # The legacy patcher has already applied the edit. Reverse it only on a copy.
-    with tempfile.TemporaryDirectory(prefix="fedot-reverse-") as temp:
-        reverse = Path(temp) / "checkout"
-        shutil.copytree(checkout, reverse)
-        target = reverse / edit.file_path
-        current = target.read_text(encoding="utf-8")
-        if not edit.new_code or current.count(edit.new_code) != 1:
-            raise ValueError("intervention cannot be reversed unambiguously")
-        target.write_text(
-            current.replace(edit.new_code, edit.old_code, 1), encoding="utf-8"
-        )
-        if source_fingerprint(reverse) != proposal.source_hash:
-            raise ValueError("reverse intervention did not restore source")
+    if candidate is None or not candidate.edits:
+        raise ValueError("Fixer did not produce an applied intervention")
+    if whole_files:
+        from fedotllm.agents.evolve.execution.patch import apply_patch
+
+        validate_edits(candidate)
+        with tempfile.TemporaryDirectory(prefix="fedot-replay-") as temp:
+            replay = Path(temp) / "checkout"
+            shutil.copytree(
+                source,
+                replay,
+                ignore=shutil.ignore_patterns(
+                    ".git", "__pycache__", ".venv", ".pytest_cache"
+                ),
+            )
+            if source_fingerprint(replay) != proposal.source_hash:
+                raise ValueError("source fingerprint mismatch during patch replay")
+            if not apply_patch(replay, candidate) or source_fingerprint(
+                replay
+            ) != source_fingerprint(checkout):
+                raise ValueError("intervention replay differs from revision checkout")
+    else:
+        if len(candidate.edits) != 1:
+            raise ValueError("Fixer did not produce one applied intervention")
+        edit = candidate.edits[0]
+        if edit.file_path != site.file_path:
+            raise ValueError("revision edit must target the frozen opened source site")
+        if edit.file_path.endswith(".py"):
+            before = (source / edit.file_path).read_text(encoding="utf-8")
+            after = (checkout / edit.file_path).read_text(encoding="utf-8")
+            context = _python_site_context(before, site.line)
+            if _python_site_context(after, context[0]) != context:
+                raise ValueError(
+                    "revision changes Python outside the opened source site"
+                )
+        # The legacy patcher has already applied the edit. Reverse it only on a copy.
+        with tempfile.TemporaryDirectory(prefix="fedot-reverse-") as temp:
+            reverse = Path(temp) / "checkout"
+            shutil.copytree(checkout, reverse)
+            target = reverse / edit.file_path
+            current = target.read_text(encoding="utf-8")
+            if not edit.new_code or current.count(edit.new_code) != 1:
+                raise ValueError("intervention cannot be reversed unambiguously")
+            target.write_text(
+                current.replace(edit.new_code, edit.old_code, 1), encoding="utf-8"
+            )
+            if source_fingerprint(reverse) != proposal.source_hash:
+                raise ValueError("reverse intervention did not restore source")
     checkout_hash = source_fingerprint(checkout)
     if checkout_hash == proposal.source_hash:
         raise ValueError("intervention did not change runtime source")
@@ -396,6 +472,7 @@ def build_revision(
         source,
         "patch",
         candidate,
+        opened_files=tuple(opened) if whole_files else None,
     )
 
 

@@ -50,6 +50,12 @@ def register(subparsers, *, default_presets):
             cmd.add_argument(
                 "--file", required=True, help="Relative source path for the study"
             )
+            cmd.add_argument(
+                "--related-file",
+                action="append",
+                default=[],
+                help="Read an additional runtime module or JSON settings file; repeat for each file",
+            )
             cmd.add_argument("--line", required=True, type=int)
             cmd.add_argument("--presets", default=default_presets)
 
@@ -115,6 +121,7 @@ def _execute(args):
                 control_root,
                 file_path=args.file,
                 line=args.line,
+                related_files=args.related_file,
                 scheduler=scheduler,
                 client_factory=lambda: _stage_inferences(args.presets),
             )

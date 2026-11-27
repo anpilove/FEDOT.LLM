@@ -305,7 +305,9 @@ def fix_lead(
     *,
     inference,
     workspace: Path | None = None,
-    max_edits: int = 4,
+    max_edits: int | None = 4,
+    read_source=None,
+    validate_edits=None,
     feedback: str = "",
     verification: str = "",
     validate_behavior_probe: bool = False,
@@ -536,6 +538,7 @@ def fix_lead(
                     errors=errors,
                     checkout=checkout,
                     max_edits=max_edits,
+                    **({"read_source": read_source} if read_source is not None else {}),
                     audit_metadata={
                         "lead_file": lead.file_path,
                         "lead_line": lead.line,
@@ -575,6 +578,8 @@ def fix_lead(
             technical("patch_proposed", "not_evaluated", "no_patch", stage="patch")
             record_usage()
             return None
+        if validate_edits is not None:
+            validate_edits(candidate)
         proposal_id = candidate.candidate_id
         automatic_probe = configuration_behavior_probe(lead, candidate)
         if automatic_probe:

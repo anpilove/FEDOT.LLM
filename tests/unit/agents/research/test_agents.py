@@ -102,10 +102,11 @@ def test_collect_source_context_binds_exact_runtime_site(tmp_path):
         "header = 1\ndef rank(candidates):\n    return candidates\n"
     )
     site = json.loads(collect_source_context(source, "fedot/search.py", line=2))
-    assert site == dict(
+    assert site["related_sites"] == []
+    assert site["opened_site"] == dict(
         file_path="fedot/search.py",
         line=2,
-        source_text="def rank(candidates):\n    return candidates\n",
+        source_text="header = 1\ndef rank(candidates):\n    return candidates\n",
         source_hash=source_fingerprint(source),
     )
 
@@ -897,3 +898,154 @@ def test_model_contexts_exclude_opposite_checked_final_outcomes(
     for captured in (*planner_after, *fixer_after):
         prompt_text = str(captured)
         assert not any(path in prompt_text for path in final_artifacts)
+
+
+@pytest.mark.parametrize(
+    "mode", ["read", "unopened", "source_changed", "context_changed"]
+)
+def test_fit_predict_revision_reads_settings_before_seven_edits(
+    tmp_path, proposal, identity_factory, monkeypatch, mode
+):
+    from fedotllm.agents.evolve.research import agents
+    from fedotllm.agents.evolve.research.evidence import _revision
+    from fedotllm.agents.evolve.research.protocol import Receipt
+    from fedotllm.agents.evolve.types import TestResult
+
+    source = tmp_path / "source"
+    (source / "fedot").mkdir(parents=True)
+    model = "fedot/model.py"
+    settings = "fedot/settings.json"
+    helper = "fedot/helpers.py"
+    training = (
+        "from statistics import mean\n\nclass Center:\n"
+        "    def fit(self, rows):\n        self.centers = None\n"
+        "    def predict(self, row, settings):\n        return list(row)\n"
+    )
+    (source / model).write_text(training)
+    (source / helper).write_text("method = 'original'\n")
+    (source / settings).write_text(json.dumps({f"center_{i}": False for i in range(5)}))
+    context = json.loads(
+        agents.collect_source_context(source, model, line=4, related_files=[helper])
+    )
+    digest = context["opened_site"]["source_hash"]
+    proposal = replace(proposal, source_hash=digest, **context)
+    assert ResearchProposal(**proposal.to_dict()) == proposal
+    identity = identity_factory(
+        proposal_id=None,
+        revision_id="r0",
+        stage="profile_development",
+        source_hash=digest,
+        checkout_hash=digest,
+    )
+    proposal = replace(
+        proposal, study_id=identity.study_id, protocol_hash=identity.protocol_hash
+    )
+    receipt = Receipt(
+        identity,
+        tmp_path / "result",
+        "d" * 64,
+        tmp_path / "log",
+        "e" * 64,
+        0.7,
+        True,
+        True,
+        1,
+        0.0,
+        True,
+        "classification",
+        "roc_auc",
+    )
+    evidence = DevEvidence(
+        proposal.study_id,
+        proposal.proposal_id,
+        proposal.protocol_hash,
+        (),
+        (receipt,),
+        None,
+        (),
+        "c" * 64,
+    )
+    edits = [
+        (
+            model,
+            "self.centers = None",
+            "columns = zip(*rows)\n        self.centers = [mean(values) for values in columns]",
+        ),
+        (
+            model,
+            "return list(row)",
+            "return [value - self.centers[i] if settings[f'center_{i}'] else value for i, value in enumerate(row)]",
+        ),
+        *((settings, f'"center_{i}": false', f'"center_{i}": true') for i in range(5)),
+    ]
+    response = dict(
+        status="patch",
+        file_path=model,
+        edits=[
+            dict(file_path=path, old_code=old, new_code=new) for path, old, new in edits
+        ],
+        rationale="center using training statistics",
+        contract="fit before predict",
+        behavior_probe="print('EVOLVE_OBSERVATION=1')",
+    )
+    client, prompts = scripted_client({})
+
+    def complete(prompt):
+        prompts.append(prompt)
+        if mode == "read" and len(prompts) == 1:
+            return json.dumps(
+                dict(response, status="read", file_path=settings, line=1, edits=[])
+            )
+        return json.dumps(response)
+
+    client._complete = complete
+    monkeypatch.setattr(
+        agents, "measure_fedot_tests", lambda _: TestResult("passed", 0)
+    )
+    monkeypatch.setattr(
+        agents, "compare_behavior_probe", lambda *args: {"status": "changed"}
+    )
+    if mode == "source_changed":
+        (source / helper).write_text("method = 'changed'\n")
+    if mode == "context_changed":
+        proposal = replace(
+            proposal,
+            related_sites=(replace(proposal.related_sites[0], source_text="forged"),),
+        )
+
+    def build():
+        return agents.build_revision(
+            source=source,
+            workspace=tmp_path / "workspace",
+            proposal=proposal,
+            revision_id="r1",
+            inference=client,
+            evidence=evidence,
+        )
+
+    if mode != "read":
+        with pytest.raises(
+            ValueError, match="opened source site|source fingerprint mismatch"
+        ):
+            build()
+        if mode == "unopened":
+            checkout = tmp_path / "workspace/experiments" / proposal.proposal_id / "r1"
+            assert (checkout / model).read_text() == training
+        else:
+            assert not prompts
+        return
+    revision = build()
+    assert (
+        training.splitlines()[0] in prompts[0][0]["content"]
+        and "original" in prompts[0][0]["content"]
+    )
+    assert '"center_4": false' in prompts[1][0]["content"]
+    assert _revision(revision.to_dict()) == revision
+    assert revision.opened_files == (model, helper, settings)
+    assert len(revision.candidate.edits) == 7
+    enabled = json.loads((revision.checkout / settings).read_text())
+    namespace = {}
+    exec((revision.checkout / model).read_text(), namespace)
+    center = namespace["Center"]()
+    center.fit([[2, 4, 6, 8, 10], [6, 8, 10, 12, 14]])
+    assert center.predict([7, 7, 7, 7, 7], enabled) == [3, 1, -1, -3, -5]

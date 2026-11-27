@@ -189,6 +189,7 @@ def prepare_study(
     *,
     file_path,
     line,
+    related_files=(),
     scheduler,
     client_factory,
 ) -> str:
@@ -215,7 +216,9 @@ def prepare_study(
             )
         _check_plan(protocol, scheduler)
         control = runner.stock_control_revision(protocol, source)
-        source_context = agents.collect_source_context(source, file_path, line=line)
+        source_context = agents.collect_source_context(
+            source, file_path, line=line, related_files=related_files
+        )
         ledger = BudgetLedger(control_root / "ledger", protocol)
         if ledger.snapshot()["tickets"]:
             raise ValueError("development requires an unused budget ledger")

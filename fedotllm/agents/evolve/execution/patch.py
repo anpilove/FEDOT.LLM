@@ -75,6 +75,7 @@ def apply_patch(
     *,
     diagnostics: list[str] | None = None,
     dry_run: bool = False,
+    compare_checkout: Path | None = None,
 ) -> bool:
     """Validate every edit in memory, then write all touched files atomically."""
 
@@ -177,6 +178,14 @@ def apply_patch(
                 f"{target.relative_to(checkout)}: only FEDOT .py and .json files are patchable"
             )
         prepared[target] = patched
+    if compare_checkout is not None:
+        return all(
+            (compare_checkout / target.relative_to(checkout)).read_text(
+                encoding="utf-8"
+            )
+            == patched
+            for target, patched in prepared.items()
+        )
     if dry_run:
         return True
     originals = {target: target.read_text(encoding="utf-8") for target in prepared}

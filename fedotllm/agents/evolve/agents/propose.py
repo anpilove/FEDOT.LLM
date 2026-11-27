@@ -149,7 +149,7 @@ If a correct fix needs coordinated edits in two places, set status to
 cannot_fix and leave old_code empty — do not invent a partial patch."""
 
 _SYSTEM_MULTI = """You patch the FEDOT library source. You see source context.
-Propose up to {n} SEARCH/REPLACE edits in `edits` that together change model quality.
+Propose {quantity} SEARCH/REPLACE edits in `edits` that together change model quality.
 Every edit has its own `file_path`, `old_code`, and `new_code`.
 (control flow, features, data contracts, defaults). Coordinated fit/transform or
 fit/predict changes belong in one candidate as separate hunks, not a partial first hunk.
@@ -200,7 +200,7 @@ method, return type, or dictionary key. First use status=read/symbol/docs/run to
 retrieve the exact API and execute the repaired standalone probe successfully in
 the checkout. A source patch accompanied by another unexecuted probe guess is not
 a valid revision.
-If even {n} hunks cannot make a correct coordinated fix, set status to
+If you cannot make a correct coordinated fix, set status to
 cannot_fix and leave edits empty.
 You may set status=run and put Python in run_code first; it runs in the checkout.
 Every run_code is standalone: repeat its imports and setup on every run.
@@ -211,8 +211,15 @@ symbol for repository navigation; do not spend run_code on open()/grep.
 Use status=docs with query for FEDOT architectural concepts and operation metadata."""
 
 
-def build_prompt(context: str, *, max_edits: int = 1) -> str:
-    system = _SYSTEM if max_edits <= 1 else _SYSTEM_MULTI.format(n=max(1, max_edits))
+def build_prompt(context: str, *, max_edits: int | None = 1) -> str:
+    if max_edits is None:
+        system = _SYSTEM_MULTI.format(quantity="the necessary")
+        return f"{system}\nRead each additional file before including it in the patch.\n{context}"
+    system = (
+        _SYSTEM
+        if max_edits <= 1
+        else _SYSTEM_MULTI.format(quantity=f"up to {max_edits}")
+    )
     return (
         f"{system}\n\nPreserve all required coordinated proposal sites within "
         f"{max(1, max_edits)} hunks; return cannot_fix if the whole claim cannot fit."
@@ -238,16 +245,17 @@ def propose_patch(
     inference,
     context: str,
     errors: list[str] | None = None,
-    max_edits: int = 1,
+    max_edits: int | None = 1,
     checkout: Path | None = None,
     audit_metadata: dict | None = None,
     tool_observer=None,
+    read_source=None,
 ) -> PatchCandidate | None:
     if inference is None or not context.strip():
         return None
     from fedotllm.agents.evolve.execution.run_code import MAX_STEPS, run_fedot_snippet
 
-    base_context = _stable_base_context(context)
+    base_context = context if read_source is not None else _stable_base_context(context)
     tool_history: list[str] = []
     parsed = None
     last = ""
@@ -256,7 +264,9 @@ def propose_patch(
     total_steps = tool_steps + 1
     for step in range(1, total_steps + 1):
         synthesis_step = step == total_steps
-        recent_tools = "\n\n".join(tool_history)[-_FIXER_TOOL_HISTORY_CHARS:]
+        recent_tools = "\n\n".join(tool_history)
+        if read_source is None:
+            recent_tools = recent_tools[-_FIXER_TOOL_HISTORY_CHARS:]
         working = (
             f"Step {step}/{total_steps}.\n"
             f"Original lead and experiment context (always preserved):\n{base_context}\n\n"
@@ -325,14 +335,20 @@ def propose_patch(
         ):
             from fedotllm.agents.evolve.discovery.context import open_runtime
 
-            opened = open_runtime(
-                checkout, parsed.file_path, line=int(parsed.line or 1)
-            )
+            if read_source is None:
+                opened = open_runtime(
+                    checkout, parsed.file_path, line=int(parsed.line or 1)
+                )[:8_000]
+            else:
+                try:
+                    opened = read_source(parsed.file_path, int(parsed.line or 1))
+                except (OSError, ValueError):
+                    opened = ""
             if tool_observer is not None:
                 tool_observer("read_source", bool(opened))
             if opened:
                 tool_history.append(
-                    f"Step {step} action=read {parsed.file_path}:\n{opened[:8_000]}"
+                    f"Step {step} action=read {parsed.file_path}:\n{opened}"
                 )
             else:
                 tool_history.append(
@@ -365,7 +381,7 @@ def propose_patch(
     rel = parsed.file_path.lstrip("/")
     if rel.startswith("fedot/") is False and "fedot/" in rel:
         rel = rel[rel.index("fedot/") :]
-    if len(parsed.edits) > max(1, max_edits):
+    if max_edits is not None and len(parsed.edits) > max(1, max_edits):
         if errors is not None:
             errors.append(
                 f"edit_limit_exceeded:{len(parsed.edits)}>{max(1, max_edits)}"
@@ -389,10 +405,11 @@ def propose_patch(
         if errors is not None:
             errors.append("noop_or_empty_old")
         return None
-    if max_edits <= 1:
+    if max_edits is not None and max_edits <= 1:
         edits = edits[:1]
     proposed_test_edits: list[PatchEdit] = []
-    for item in list(parsed.proposed_test_edits or [])[: max(1, max_edits)]:
+    test_edit_limit = None if max_edits is None else max(1, max_edits)
+    for item in list(parsed.proposed_test_edits or [])[:test_edit_limit]:
         test_rel = (item.file_path or "").lstrip("/")
         old_h = strip_gutter(item.old_code or "")
         new_h = strip_gutter(item.new_code or "")
