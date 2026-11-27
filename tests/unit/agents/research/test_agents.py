@@ -1049,3 +1049,43 @@ def test_fit_predict_revision_reads_settings_before_seven_edits(
     center = namespace["Center"]()
     center.fit([[2, 4, 6, 8, 10], [6, 8, 10, 12, 14]])
     assert center.predict([7, 7, 7, 7, 7], enabled) == [3, 1, -1, -3, -5]
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_multisite_fit_and_predict_keep_hash_inside_strings(tmp_path, invalid):
+    from fedotllm.agents.evolve.agents.propose import propose_patch
+    from fedotllm.agents.evolve.execution.patch import apply_patch
+
+    path = "fedot/labels.py"
+    (tmp_path / "fedot").mkdir()
+    target = tmp_path / path
+    original = (
+        "def fit():\n    return {'#old': 1}\n"
+        "def predict(model):\n    return model['#old']\n"
+    )
+    target.write_text(original)
+    edits = [
+        dict(
+            file_path=path, old_code="return {'#old': 1}", new_code="return {'#new': 2}"
+        ),
+        dict(
+            file_path=path,
+            old_code="return model['#old']",
+            new_code="return model['#new']",
+        ),
+    ]
+    if invalid:
+        edits.append(dict(file_path=path, old_code="", new_code="return 9"))
+    client, _ = scripted_client(dict(status="patch", file_path=path, edits=edits))
+    candidate = propose_patch(
+        inference=client, context=original, checkout=tmp_path, max_edits=None
+    )
+    if invalid:
+        assert candidate is None
+        assert target.read_text() == original
+        return
+    assert len(candidate.edits) == 2
+    assert apply_patch(tmp_path, candidate)
+    namespace = {}
+    exec(target.read_text(), namespace)
+    assert namespace["predict"](namespace["fit"]()) == 2

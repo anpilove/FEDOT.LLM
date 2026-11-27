@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import textwrap
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Callable
 from fedotllm.agents.evolve.execution.checkout import (
     create_experiment_checkout,
     discard_experiment_checkout,
+    source_fingerprint,
 )
 
 from fedotllm.agents.evolve.execution.guard import deny_write, repo_root
@@ -75,7 +77,7 @@ def apply_patch(
     *,
     diagnostics: list[str] | None = None,
     dry_run: bool = False,
-    compare_checkout: Path | None = None,
+    expected_fingerprint: str | None = None,
 ) -> bool:
     """Validate every edit in memory, then write all touched files atomically."""
 
@@ -107,7 +109,7 @@ def apply_patch(
             )
         if not target.is_file():
             return reject(f"edit {index}: target is not a file: {edit.file_path}")
-        if not edit.old_code or same_runtime(edit.old_code, edit.new_code):
+        if not edit.old_code.strip() or edit.old_code == edit.new_code:
             return reject(f"edit {index}: SEARCH is empty or replacement is a no-op")
         if any(line.strip() == "..." for line in edit.new_code.splitlines()):
             return reject(f"edit {index}: replacement contains an ellipsis placeholder")
@@ -123,6 +125,7 @@ def apply_patch(
     for target, file_edits in grouped.items():
         patched = target.read_text(encoding="utf-8")
         for index, edit in enumerate(file_edits, start=1):
+            before = patched
             old, new = edit.old_code, edit.new_code
             if len(old.strip()) < 4:
                 if len(file_edits) != 1:
@@ -135,9 +138,7 @@ def apply_patch(
                         f"{target.relative_to(checkout)} edit {index}: symbol replacement is missing or ambiguous"
                     )
                 patched = replaced
-                continue
-            hits = patched.count(old)
-            if hits == 0:
+            elif not (hits := patched.count(old)):
                 located = _match_ignoring_indent(patched, old)
                 if located is None:
                     return reject(
@@ -153,12 +154,31 @@ def apply_patch(
                 patched = "\n".join(lines[:start] + body.splitlines() + lines[end:])
                 if patched and not patched.endswith("\n"):
                     patched += "\n"
-                continue
-            if hits != 1:
+            elif hits != 1:
                 return reject(
                     f"{target.relative_to(checkout)} edit {index}: SEARCH occurs {hits} times; include neighboring lines"
                 )
-            patched = patched.replace(old, new, 1)
+            else:
+                patched = patched.replace(old, new, 1)
+            if patched == before:
+                return reject(f"edit {index}: replacement is a no-op")
+            if same_runtime(old, new):
+                # A fragment can start inside a string or an indented block.
+                # Only the complete module establishes semantic equivalence.
+                try:
+                    if target.suffix == ".py":
+                        unchanged = ast.dump(ast.parse(before)) == ast.dump(
+                            ast.parse(patched)
+                        )
+                    else:
+                        unchanged = json.dumps(json.loads(before)) == json.dumps(
+                            json.loads(patched)
+                        )
+                except (SyntaxError, json.JSONDecodeError):
+                    # Subsequent coordinated edits may complete the syntax.
+                    unchanged = False
+                if unchanged:
+                    return reject(f"edit {index}: replacement is a no-op")
         if target.suffix == ".py":
             try:
                 ast.parse(patched)
@@ -178,13 +198,15 @@ def apply_patch(
                 f"{target.relative_to(checkout)}: only FEDOT .py and .json files are patchable"
             )
         prepared[target] = patched
-    if compare_checkout is not None:
-        return all(
-            (compare_checkout / target.relative_to(checkout)).read_text(
-                encoding="utf-8"
-            )
-            == patched
-            for target, patched in prepared.items()
+    if expected_fingerprint is not None:
+        # write_text uses native newlines. Hash exactly the bytes a real apply writes.
+        overrides = {
+            target: text.replace("\n", os.linesep).encode("utf-8")
+            for target, text in prepared.items()
+        }
+        return (
+            source_fingerprint(checkout, file_overrides=overrides)
+            == expected_fingerprint
         )
     if dry_run:
         return True

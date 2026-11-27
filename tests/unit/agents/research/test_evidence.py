@@ -1692,3 +1692,32 @@ def test_proposal_roundtrip_preserves_opened_site_and_causal_fields(
     assert proposal.opened_site.file_path == "fedot/module.py"
     assert proposal.opened_site.source_text == (source / "fedot/module.py").read_text()
     assert proposal.opened_site.source_hash == protocol.source_hash
+
+
+@pytest.mark.parametrize("tamper", ["other_file", "line_endings"])
+def test_registration_replays_whole_revision_from_source(tmp_path, laboratory, tamper):
+    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
+    from fedotllm.agents.evolve.storage.hypothesis import normalized_patch_hash
+
+    protocol, source = laboratory
+    fixture_store = open_store(tmp_path, protocol)
+    revision = register_patch(fixture_store, source)
+    proposal = replace(fixture_store.load_proposal(), related_sites=())
+    store = open_store(tmp_path / "fresh", protocol)
+    store.record_proposal(proposal)
+    if tamper == "other_file":
+        (revision.checkout / "fedot/api/main.py").write_text("injected = True\n")
+    else:
+        (revision.checkout / "fedot/module.py").write_bytes(b"value = 1\r\n")
+    forged = replace(
+        revision,
+        opened_files=("fedot/module.py",),
+        checkout_hash=source_fingerprint(revision.checkout),
+        patch_hash=normalized_patch_hash(
+            revision.candidate, protocol.source_hash, checkout=revision.checkout
+        ),
+    )
+    with pytest.raises(ValueError, match="candidate edit is not applied"):
+        store.record_revision(forged)
+    with pytest.raises(ValueError, match="unregistered revision"):
+        store.load_revision("r1")

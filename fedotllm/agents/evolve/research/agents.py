@@ -397,25 +397,15 @@ def build_revision(
     )
     if candidate is None or not candidate.edits:
         raise ValueError("Fixer did not produce an applied intervention")
+    checkout_hash = source_fingerprint(checkout)
     if whole_files:
         from fedotllm.agents.evolve.execution.patch import apply_patch
 
         validate_edits(candidate)
-        with tempfile.TemporaryDirectory(prefix="fedot-replay-") as temp:
-            replay = Path(temp) / "checkout"
-            shutil.copytree(
-                source,
-                replay,
-                ignore=shutil.ignore_patterns(
-                    ".git", "__pycache__", ".venv", ".pytest_cache"
-                ),
-            )
-            if source_fingerprint(replay) != proposal.source_hash:
-                raise ValueError("source fingerprint mismatch during patch replay")
-            if not apply_patch(replay, candidate) or source_fingerprint(
-                replay
-            ) != source_fingerprint(checkout):
-                raise ValueError("intervention replay differs from revision checkout")
+        if source_fingerprint(source) != proposal.source_hash:
+            raise ValueError("source fingerprint mismatch during patch replay")
+        if not apply_patch(source, candidate, expected_fingerprint=checkout_hash):
+            raise ValueError("intervention replay differs from revision checkout")
     else:
         if len(candidate.edits) != 1:
             raise ValueError("Fixer did not produce one applied intervention")
@@ -443,7 +433,6 @@ def build_revision(
             )
             if source_fingerprint(reverse) != proposal.source_hash:
                 raise ValueError("reverse intervention did not restore source")
-    checkout_hash = source_fingerprint(checkout)
     if checkout_hash == proposal.source_hash:
         raise ValueError("intervention did not change runtime source")
     if revision_id == "r2" and source_fingerprint(previous) == checkout_hash:

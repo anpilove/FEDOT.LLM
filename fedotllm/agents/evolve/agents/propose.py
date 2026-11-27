@@ -378,9 +378,16 @@ def propose_patch(
         if errors is not None:
             errors.append("cannot_fix")
         return None
-    rel = parsed.file_path.lstrip("/")
-    if rel.startswith("fedot/") is False and "fedot/" in rel:
-        rel = rel[rel.index("fedot/") :]
+
+    def edit_path(path):
+        if max_edits is None:
+            return path  # the read-before-edit check uses the exact opened path
+        path = path.lstrip("/")
+        if not path.startswith("fedot/") and "fedot/" in path:
+            return path[path.index("fedot/") :]
+        return path
+
+    rel = edit_path(parsed.file_path)
     if max_edits is not None and len(parsed.edits) > max(1, max_edits):
         if errors is not None:
             errors.append(
@@ -391,15 +398,24 @@ def propose_patch(
     for item in parsed.edits:
         old_h = strip_gutter(item.old_code or "")
         new_h = strip_gutter(item.new_code or "")
-        if old_h.strip() and not same_runtime(old_h, new_h):
-            edit_rel = (item.file_path or rel).lstrip("/")
-            if not edit_rel.startswith("fedot/") and "fedot/" in edit_rel:
-                edit_rel = edit_rel[edit_rel.index("fedot/") :]
+        if max_edits is None and (not old_h.strip() or old_h == new_h):
+            if errors is not None:
+                errors.append(
+                    "invalid_coordinated_edit: empty SEARCH or identical replacement"
+                )
+            return None
+        if max_edits is None or (old_h.strip() and not same_runtime(old_h, new_h)):
+            edit_rel = edit_path(item.file_path or rel)
             edits.append(PatchEdit(edit_rel, old_h, new_h))
     if not edits:
         old_code = strip_gutter(parsed.old_code or "")
         new_code = strip_gutter(parsed.new_code or "")
-        if old_code.strip() and not same_runtime(old_code, new_code):
+        equivalent = (
+            old_code == new_code
+            if max_edits is None
+            else same_runtime(old_code, new_code)
+        )
+        if old_code.strip() and not equivalent:
             edits = [PatchEdit(rel, old_code, new_code)]
     if not edits:
         if errors is not None:

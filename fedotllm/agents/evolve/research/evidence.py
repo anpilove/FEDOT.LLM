@@ -395,7 +395,7 @@ class EvidenceStore:
             if not apply_patch(
                 revision.source_checkout,
                 revision.candidate,
-                compare_checkout=revision.checkout,
+                expected_fingerprint=revision.checkout_hash,
             ):
                 raise ValueError("candidate edit is not applied")
         if (
