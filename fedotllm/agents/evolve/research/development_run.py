@@ -10,7 +10,6 @@ from .analysis import assess_batch, assess_effects, calibrate_null
 from .budget import BudgetLedger, ProviderBudgetBridge, controller_lock
 from .data import prepare_data_contract
 from .evidence import EvidenceStore, export_dev_evidence
-from .planning import study_plan
 from .protocol import BudgetAmount, ExperimentIdentity, _absolute_path, load_protocol
 
 
@@ -20,7 +19,7 @@ def _check_plan(protocol, scheduler):
     limits = protocol.limits
     if limits.provider_attempt is None:
         raise ValueError("approved provider_attempt limits required")
-    plan = study_plan(protocol)
+    plan = protocol.plan()
     sides = plan["physical_sides"]
     if not all(sides.values()):
         raise ValueError(

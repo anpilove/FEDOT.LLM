@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field as dataclass_field, fields, is_dataclass
 from pathlib import Path
 
@@ -475,6 +476,37 @@ class StudyProtocol(_Record):
             object.__setattr__(
                 self, "origin_path", _absolute_path(self.origin_path, "protocol path")
             )
+
+    def plan(self):
+        """Physical launch counts and budgets for a complete two-revision study."""
+        counts = Counter(binding.role for binding in self.datasets)
+        seeds = len(self.seeds)
+        sides = {
+            "calibration": 2 * seeds * counts["calibration"],
+            "dev_profile": seeds * counts["dev"],
+            "dev": 4 * seeds * counts["dev"],
+            "selection": 4 * seeds * counts["selection"],
+            "final": 2 * seeds * counts["final"],
+        }
+        total = sum(sides.values())
+        return {
+            "study_id": self.study_id,
+            "mode": self.mode,
+            "protocol_hash": self.hash,
+            "physical_sides": sides,
+            "side_count": total,
+            "side_timeout_hours": total * self.profile.timeout_seconds / 3600,
+            "side_timeout_cpu_hours": total
+            * self.profile.timeout_seconds
+            * self.profile.n_jobs_per_job
+            / 3600,
+            "native_search_hours": total
+            * self.profile.fedot_search_budget_seconds
+            / 3600,
+            "watchdog_worker_hours": total * self.profile.watchdog_seconds / 3600,
+            "reserved_final": self.limits.reserved_final.to_dict(),
+            "configured_limits": self.limits.total.to_dict(),
+        }
 
     @property
     def can_confirm(self) -> bool:
@@ -1213,28 +1245,3 @@ class FrozenRevision(_Record):
         _digest(self.dev_journal_digest, "dev_journal_digest")
         _digest(self.selection_digest, "selection_digest")
         _text(self.exposure_token, "exposure_token")
-
-
-@dataclass(frozen=True)
-class StudyResult(_Record):
-    study_id: str
-    protocol_hash: str
-    decision: ResearchDecision
-    report_path: Path
-    spent: BudgetAmount
-
-    def __post_init__(self):
-        _text(self.study_id, "study_id")
-        _digest(self.protocol_hash, "protocol_hash")
-        if not isinstance(self.decision, ResearchDecision) or not isinstance(
-            self.spent, BudgetAmount
-        ):
-            raise ValueError("study result requires decision and spent BudgetAmount")
-        if (
-            self.decision.study_id != self.study_id
-            or self.decision.protocol_hash != self.protocol_hash
-        ):
-            raise ValueError("study result identity mismatch")
-        object.__setattr__(
-            self, "report_path", _absolute_path(self.report_path, "report_path")
-        )

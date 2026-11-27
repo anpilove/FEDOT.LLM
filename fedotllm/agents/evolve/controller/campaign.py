@@ -30,6 +30,7 @@ from fedotllm.agents.evolve.discovery.discover import (
     pool_rows,
     pytest_failure_excerpt,
     pytest_contract_source,
+    discover_leads as scout,
 )
 from fedotllm.agents.evolve.discovery.contracts import (
     discover_contract_violations,
@@ -55,7 +56,11 @@ from fedotllm.agents.evolve.storage.journal import append_journal
 from fedotllm.agents.evolve.storage.checkpoint import save_checkpoint
 from fedotllm.agents.evolve.storage.run_budget import EvolveBudgetExhausted
 from fedotllm.agents.evolve.controller.measurement_budget import MeasurementBudget
-from fedotllm.agents.evolve.evaluation.manifest import verify_manifest
+from fedotllm.agents.evolve.protocol import (
+    verify_manifest,
+    acceptance_protocol_fingerprint,
+    score_protocol_fingerprint,
+)
 from fedotllm.agents.evolve.evaluation.judge import (
     confirm_candidate_tests,
     measure_fedot_tests,
@@ -65,10 +70,6 @@ from fedotllm.agents.evolve.evaluation.judge import (
     normalize_test_result,
     tests_regressed,
     verdict,
-)
-from fedotllm.agents.evolve.protocol import (
-    acceptance_protocol_fingerprint,
-    score_protocol_fingerprint,
 )
 from fedotllm.agents.evolve.storage.replay import (
     patch_feedback_from_findings,
@@ -83,8 +84,11 @@ from fedotllm.agents.evolve.storage.replay import (
 )
 from fedotllm.agents.evolve.execution.run_code import run_fedot_snippet
 from fedotllm.agents.evolve.storage.scoreboard import append_attempt
-from fedotllm.agents.evolve.discovery.discover import discover_leads as scout
-from fedotllm.agents.evolve.execution.smoke import import_error
+from fedotllm.agents.evolve.execution.patch import (
+    import_error,
+    candidate_diff,
+    render_candidate_patch,
+)
 from fedotllm.agents.evolve.controller.feedback import (
     _blocking_lift_crash_ids,
     _candidate_confirmation_scope,
@@ -117,10 +121,6 @@ from fedotllm.agents.evolve.controller.quality_queue import (
 from fedotllm.agents.evolve.controller.localization import (
     hydrate_configuration_surfaces,
     start_revision as _start_revision,
-)
-from fedotllm.agents.evolve.execution.patch import (
-    candidate_diff,
-    render_candidate_patch,
 )
 from fedotllm.agents.evolve.controller.ablation import ablate_candidate
 from fedotllm.agents.evolve.controller.protection import (

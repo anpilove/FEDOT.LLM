@@ -28,16 +28,17 @@ from fedotllm.agents.evolve.benchmark.micro_agent import (
     _selected_cases,
     _usage_requests,
 )
-from fedotllm.agents.evolve.discovery.fedot_context import build_fedot_context
-from fedotllm.agents.evolve.discovery.fedot_context import architecture_contexts
+from fedotllm.agents.evolve.discovery.fedot_context import (
+    build_fedot_context,
+    architecture_contexts,
+)
 from fedotllm.agents.evolve.execution.checkout import (
     create_experiment_checkout,
     discard_experiment_checkout,
     source_fingerprint,
 )
-from fedotllm.agents.evolve.execution.patch import apply_patch
+from fedotllm.agents.evolve.execution.patch import apply_patch, import_error
 from fedotllm.agents.evolve.execution.run_code import run_fedot_snippet
-from fedotllm.agents.evolve.execution.smoke import import_error
 from fedotllm.agents.evolve.types import PatchCandidate, PatchEdit
 
 

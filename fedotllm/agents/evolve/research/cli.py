@@ -5,7 +5,6 @@ import json
 import sys
 from pathlib import Path
 
-from .planning import study_plan
 from .protocol import load_protocol
 
 
@@ -68,7 +67,7 @@ def _execute(args):
         return summarize_archive(args.artifact), 0
     protocol = load_protocol(args.protocol.absolute())
     if args.research_action == "plan":
-        return study_plan(protocol), 0
+        return protocol.plan(), 0
 
     workspace, control_root = args.workspace.absolute(), args.control_root.absolute()
     if args.research_action == "status":

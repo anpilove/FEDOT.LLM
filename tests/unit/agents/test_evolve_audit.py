@@ -17,7 +17,7 @@ from fedotllm.agents.evolve.types import Decision, MatchSite, ScoreResult
 
 
 def test_shipped_manifest_is_loadable():
-    from fedotllm.agents.evolve.evaluation.manifest import load_manifest
+    from fedotllm.agents.evolve.protocol import load_manifest
 
     manifest = load_manifest()
     assert len(manifest["fedot_commit"]) == 40

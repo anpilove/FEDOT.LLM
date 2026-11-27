@@ -15,14 +15,14 @@ from fedotllm.agents.evolve.execution.checkout import (
     create_experiment_checkout,
     discard_experiment_checkout,
 )
-from fedotllm.agents.evolve.execution.patch import apply_patch
-from fedotllm.agents.evolve.execution.smoke import import_error
+from fedotllm.agents.evolve.execution.patch import apply_patch, import_error
 from fedotllm.agents.evolve.storage.journal import append_journal
 from fedotllm.agents.evolve.types import (
     PatchCandidate,
     TestResult,
     VerificationResult,
 )
+
 
 def ablate_candidate(
     source: Path,
@@ -86,7 +86,9 @@ def ablate_candidate(
                 if trial.behavior_probe and (
                     verification is None or verification.status == "quality_hypothesis"
                 ):
-                    probe = compare_behavior_probe_fn(source, tree, trial.behavior_probe)
+                    probe = compare_behavior_probe_fn(
+                        source, tree, trial.behavior_probe
+                    )
                     gate["behavior_probe"] = probe
                     behavior_ok = not behavior_probe_blocks_fn(probe)
                 tests_ok = False

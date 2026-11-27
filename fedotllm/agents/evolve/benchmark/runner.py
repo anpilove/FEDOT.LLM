@@ -26,11 +26,10 @@ from fedotllm.agents.evolve.evaluation.judge import (
     tests_regressed,
     verdict,
 )
-from fedotllm.agents.evolve.execution.patch import apply_patch
+from fedotllm.agents.evolve.execution.patch import apply_patch, import_error
 from fedotllm.agents.evolve.evaluation.tasks import load_task
 from fedotllm.agents.evolve.commands.recall import measure_localization
 from fedotllm.agents.evolve.execution.run_code import run_fedot_snippet
-from fedotllm.agents.evolve.execution.smoke import import_error
 from fedotllm.agents.evolve.types import (
     Decision,
     PatchCandidate,

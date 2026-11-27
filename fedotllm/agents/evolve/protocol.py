@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 from pathlib import Path
 
+from fedotllm.agents.evolve.execution.checkout import source_commit
+
 SCORE_PROTOCOL_SCHEMA = "score-v1"
-ACCEPTANCE_PROTOCOL_SCHEMA = (
-    "acceptance-v2:full-dev-protect+2of3-dev+shadow+single-final+signal-not-keep+resume-evidence+shared-signal-full-scope"
-)
+ACCEPTANCE_PROTOCOL_SCHEMA = "acceptance-v2:full-dev-protect+2of3-dev+shadow+single-final+signal-not-keep+resume-evidence+shared-signal-full-scope"
 
 
 class _StripDocstrings(ast.NodeTransformer):
@@ -51,7 +52,9 @@ def semantic_python_fingerprint(
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, SyntaxError, UnicodeError) as exc:
-        return hashlib.sha256(f"missing-or-invalid:{path.name}:{exc}".encode()).hexdigest()
+        return hashlib.sha256(
+            f"missing-or-invalid:{path.name}:{exc}".encode()
+        ).hexdigest()
     if names:
         selected = [
             node
@@ -62,7 +65,9 @@ def semantic_python_fingerprint(
         missing = sorted(set(names) - {node.name for node in selected})
         tree = ast.Module(body=selected, type_ignores=[])
         if missing:
-            tree.body.append(ast.Expr(value=ast.Constant(value=f"missing:{','.join(missing)}")))
+            tree.body.append(
+                ast.Expr(value=ast.Constant(value=f"missing:{','.join(missing)}"))
+            )
     tree = _StripDocstrings().visit(tree)
     ast.fix_missing_locations(tree)
     payload = ast.dump(tree, annotate_fields=True, include_attributes=False)
@@ -129,7 +134,6 @@ def acceptance_protocol_fingerprint() -> str:
         "execution/patch.py",
         "evaluation/affected_eval.py",
         "evaluation/uncertainty.py",
-        "execution/smoke.py",
         "execution/run_code.py",
         "execution/_snippet_worker.py",
         "controller/ablation.py",
@@ -177,9 +181,13 @@ def acceptance_protocol_fingerprint() -> str:
             (
                 "probe-deduplication",
                 "storage/replay.py",
-                ("_matching_patch_findings", "_probe_only_rejection",
-                 "_cheap_screen_not_quality_verdict",
-                 "tried_patch_hashes_from_findings", "rejected_probe_hashes_from_findings"),
+                (
+                    "_matching_patch_findings",
+                    "_probe_only_rejection",
+                    "_cheap_screen_not_quality_verdict",
+                    "tried_patch_hashes_from_findings",
+                    "rejected_probe_hashes_from_findings",
+                ),
             ),
             (
                 "resume-verification",
@@ -199,7 +207,11 @@ def acceptance_protocol_fingerprint() -> str:
             (
                 "quality-queue",
                 "controller/quality_queue.py",
-                ("enqueue_quality_job", "queue_priority", "cheap_screen_not_quality_verdict"),
+                (
+                    "enqueue_quality_job",
+                    "queue_priority",
+                    "cheap_screen_not_quality_verdict",
+                ),
             ),
             (
                 "controller-final",
@@ -209,3 +221,35 @@ def acceptance_protocol_fingerprint() -> str:
         )
     )
     return _digest_parts(ACCEPTANCE_PROTOCOL_SCHEMA, parts)
+
+
+MANIFEST_PATH = Path(__file__).resolve().parent / "benchmark_manifest.json"
+
+
+def load_manifest(path: Path | None = None) -> dict:
+    target = path or MANIFEST_PATH
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def verify_manifest(source: Path, path: Path | None = None) -> list[str]:
+    """Return reproducibility violations without changing the source."""
+
+    source = source.resolve()
+    manifest = load_manifest(path)
+    errors: list[str] = []
+    expected_commit = str(manifest.get("fedot_commit") or "")
+    actual_commit = source_commit(source)
+    if actual_commit != expected_commit:
+        errors.append(
+            f"FEDOT commit mismatch: expected {expected_commit}, got {actual_commit or '<non-git>'}"
+        )
+    root = source / str(manifest.get("data_root") or "")
+    for rel, expected in sorted((manifest.get("files") or {}).items()):
+        target = (root / rel).resolve()
+        if root.resolve() not in target.parents or not target.is_file():
+            errors.append(f"dataset missing: {rel}")
+            continue
+        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual != expected:
+            errors.append(f"dataset hash mismatch: {rel}")
+    return errors

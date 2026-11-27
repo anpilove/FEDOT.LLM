@@ -918,15 +918,6 @@ def render_validation_procedures(
     )
 
 
-def render_validation_procedure(
-    proposal_id: str, payload: dict[str, Any], kind: str, signals: Iterable[str] = ()
-) -> tuple[str, tuple[str, ...]]:
-    """Render a single proposed procedure in the explicit checking harness."""
-    if kind not in ("probe", "patch"):
-        raise ValueError("invalid procedure kind")
-    return _render(validation_snapshot(proposal_id, payload), {kind}, signals)
-
-
 def _render(
     snapshot: dict[str, Any], kinds: set[str], signals: Iterable[str]
 ) -> tuple[str, tuple[str, ...]]:

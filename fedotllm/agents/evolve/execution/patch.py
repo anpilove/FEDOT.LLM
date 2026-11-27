@@ -12,7 +12,12 @@ from fedotllm.agents.evolve.execution.checkout import (
     discard_experiment_checkout,
 )
 
-from fedotllm.agents.evolve.execution.guard import deny_write
+from fedotllm.agents.evolve.execution.guard import deny_write, repo_root
+from fedotllm.agents.evolve.execution.process import (
+    clean_subprocess_env,
+    fedot_python,
+    run_worker,
+)
 from fedotllm.agents.evolve.types import PatchCandidate, PatchEdit
 
 _GUTTER = re.compile(r"^\s*\d+\|")
@@ -305,3 +310,44 @@ def render_candidate_patch(
         )
     finally:
         discard_experiment_checkout(tree, workspace=workspace, source=source)
+
+
+def import_error(checkout: Path, rel: str, *, timeout_s: float = 20) -> str | None:
+    """None if the patched module imports. Error text if it does not.
+
+    Skips when the file is missing (unit tests that mock apply).
+    """
+
+    target = checkout / rel
+    if not target.is_file():
+        return None
+    if target.suffix == ".json":
+        try:
+            json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        except json.JSONDecodeError as exc:
+            return f"JSONDecodeError: {exc.msg} at line {exc.lineno}"
+        return None
+    if target.suffix != ".py":
+        return f"unsupported patched file type: {target.suffix or '<none>'}"
+    try:
+        ast.parse(target.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError as exc:
+        return f"SyntaxError: {exc.msg}"
+    mod = rel.replace("/", ".").removesuffix(".py")
+    if mod.endswith(".__init__"):
+        mod = mod[: -len(".__init__")]
+    if not mod.startswith("fedot."):
+        return None
+    env = clean_subprocess_env(checkout, repo_root=repo_root())
+    proc = run_worker(
+        [fedot_python(checkout), "-c", f"import {mod}"],
+        cwd=checkout,
+        env=env,
+        timeout=timeout_s,
+    )
+    if proc.timed_out:
+        return "import timeout"
+    if proc.returncode == 0:
+        return None
+    lines = (proc.stderr or proc.stdout or "import failed").strip().splitlines()
+    return (lines[-1] if lines else "import failed")[:300]
