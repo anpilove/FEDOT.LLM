@@ -129,14 +129,14 @@ GOLEM `/tmp/GOLEM`; локальная приёмка не подтвержда�
 `installation.json`, переключения — `activation.json`. Несовпадение ожидаемой
 версии, изменение исходников или ссылок запрещает операцию.
 
-Перед полным запуском `research/evolve/scripts/check_controller_faults.py`
+Перед полным запуском `python -B -m fedotllm.agents.evolve.controller.fault_checks`
 проверяет фиксированную группу сценариев: timeout Python, завершение дочерних
 процессов при SIGINT/SIGKILL, ошибки сохранения и повреждённые ответы worker.
 По умолчанию он только проверяет пути, код и наличие pytest; `--mode run`
 создаёт новый `--workspace`, журнал `tests.log` и `acceptance.json` с результатом.
 Общий watchdog — 180 секунд. Пакеты автоматически не устанавливаются.
 
-`launch_quality_service.py --proposals-from <absolute-quality-queue>` переносит
+`python -B -m fedotllm.agents.evolve.controller.launch --proposals-from <absolute-quality-queue>` переносит
 ожидающие проверки предложенные улучшения в новую очередь. До создания каталога
 он проверяет хэши, заголовки патчей, применимость SEARCH и синтаксис в памяти.
 Исходные предложения, FEDOT и прежний журнал не изменяются. Датасеты проверки

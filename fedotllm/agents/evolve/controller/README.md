@@ -60,9 +60,9 @@ python -m fedotllm.agents.evolve.controller diagnose \
 | `release.py` | Хеш исполняемого кода библиотеки |
 | `../evaluation/pair_scheduler.py` | Общий ограниченный планировщик с round-robin и fail-closed |
 
-Полная поставка библиотеки находится в `fedotllm/deployment/`. Старые
-`controller/build_release.py` и `controller/install.py` сохранены для прежнего
-формата поставки контроллера; новая поставка использует общий формат FEDOT.LLM.
+Единая поставка библиотеки находится в `fedotllm/deployment/`. Отдельный старый
+формат поставки контроллера больше не создаётся. Общий установщик сохраняет
+проверку и миграцию уже установленных старых контроллеров.
 
 Измерение FEDOT находится в соседнем `evaluation/`, управление subprocess — в
 `execution/`, сохранение результатов — в `storage/`. Поиск улучшений — в `agents/`
