@@ -5,11 +5,18 @@ import json
 import re
 import textwrap
 from pathlib import Path
+from typing import Callable
+
+from fedotllm.agents.evolve.execution.checkout import (
+    create_experiment_checkout,
+    discard_experiment_checkout,
+)
 
 from fedotllm.agents.evolve.execution.guard import deny_write
 from fedotllm.agents.evolve.types import PatchCandidate, PatchEdit
 
 _GUTTER = re.compile(r"^\s*\d+\|")
+
 
 def strip_gutter(text: str) -> str:
     """Drop `  123|` prefixes if the model copied numbered context."""
@@ -47,12 +54,13 @@ def hunk_list(candidate: PatchCandidate) -> list[tuple[str, str]]:
 def edit_list(candidate: PatchCandidate) -> list[PatchEdit]:
     if candidate.edits:
         return [
-            PatchEdit(edit.file_path, strip_gutter(edit.old_code), strip_gutter(edit.new_code))
+            PatchEdit(
+                edit.file_path, strip_gutter(edit.old_code), strip_gutter(edit.new_code)
+            )
             for edit in candidate.edits
         ]
     return [
-        PatchEdit(candidate.file_path, old, new)
-        for old, new in hunk_list(candidate)
+        PatchEdit(candidate.file_path, old, new) for old, new in hunk_list(candidate)
     ]
 
 
@@ -131,7 +139,9 @@ def apply_patch(
                     )
                 start, end, file_indent = located
                 model_indent = old.strip("\n").splitlines()[0]
-                model_indent = model_indent[: len(model_indent) - len(model_indent.lstrip())]
+                model_indent = model_indent[
+                    : len(model_indent) - len(model_indent.lstrip())
+                ]
                 body = _reindent(new.strip("\n"), model_indent, file_indent)
                 lines = patched.splitlines()
                 patched = "\n".join(lines[:start] + body.splitlines() + lines[end:])
@@ -198,7 +208,10 @@ def _replace_symbol_text(text: str, old_code: str, new_code: str) -> str | None:
     lines = text.splitlines(keepends=True)
     start = node.lineno - 1
     indent = lines[start][: len(lines[start]) - len(lines[start].lstrip())]
-    body = textwrap.indent(textwrap.dedent(new_code.strip("\n")), indent).rstrip("\n") + "\n"
+    body = (
+        textwrap.indent(textwrap.dedent(new_code.strip("\n")), indent).rstrip("\n")
+        + "\n"
+    )
     patched = "".join(lines[:start]) + body + "".join(lines[node.end_lineno :])
     try:
         ast.parse(patched)
@@ -208,7 +221,9 @@ def _replace_symbol_text(text: str, old_code: str, new_code: str) -> str | None:
 
 
 def _def_name(code: str) -> str | None:
-    match = re.search(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", code, re.MULTILINE)
+    match = re.search(
+        r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", code, re.MULTILINE
+    )
     return match.group(1) if match else None
 
 
@@ -247,3 +262,46 @@ def _reindent(block: str, old_indent: str, new_indent: str) -> str:
         else:
             out.append(ln)
     return "\n".join(out)
+
+
+SnapshotDiff = Callable[..., str]
+
+
+def candidate_diff(
+    experiment: Path,
+    source: Path,
+    candidate: PatchCandidate,
+    *,
+    snapshot_diff_fn: SnapshotDiff,
+) -> str:
+    return "\n\n".join(
+        snapshot_diff_fn(experiment, rel, source=source)
+        for rel in dict.fromkeys(edit.file_path for edit in candidate.edits)
+    )
+
+
+def render_candidate_patch(
+    source: Path,
+    workspace: Path,
+    run_id: str,
+    candidate: PatchCandidate,
+    *,
+    snapshot_diff_fn: SnapshotDiff,
+) -> str:
+    tree = create_experiment_checkout(
+        source,
+        workspace,
+        run_id=run_id,
+        candidate_id=f"winner-{candidate.candidate_id}",
+    )
+    try:
+        if not apply_patch(tree, candidate):
+            return ""
+        return candidate_diff(
+            tree,
+            source,
+            candidate,
+            snapshot_diff_fn=snapshot_diff_fn,
+        )
+    finally:
+        discard_experiment_checkout(tree, workspace=workspace, source=source)

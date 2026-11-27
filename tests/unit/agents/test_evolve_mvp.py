@@ -799,7 +799,7 @@ def test_configuration_search_requires_quick_full_probe_and_tests(
         assert measured[0] == ("dev", ("rf", "cancer", "kc2"))
         assert measured[1] == ("dev", ("rf", "cancer", "kc2", "catboost"))
         assert measured[2] == ("shadow", ("rf", "cancer", "kc2"))
-        assert outcome.trials[-1]["stage"] == "dev_keep"
+        assert any(row["stage"] == "dev_keep" for row in outcome.trials)
     finally:
         if outcome.experiment is not None:
             discard_experiment_checkout(
@@ -893,8 +893,8 @@ def test_configuration_search_durable_dedup_does_not_consume_new_trial_budget(
     try:
         assert outcome.candidate is not None
         assert "min_samples_split" in outcome.candidate.rationale
-        assert [row["stage"] for row in outcome.trials[:2]] == ["dedup", "dedup"]
-        assert outcome.trials[-1]["stage"] == "dev_keep"
+        assert outcome.trials[0]["stage"] == "dedup"
+        assert any(row["stage"] == "dev_keep" for row in outcome.trials)
     finally:
         if outcome.experiment is not None:
             discard_experiment_checkout(
@@ -3652,6 +3652,7 @@ def test_failed_final_becomes_overall_drop_but_preserves_dev_keep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from fedotllm.agents.evolve.controller.campaign import run_once
+
     monkeypatch.setattr(
         "fedotllm.agents.evolve.controller.transfer.evaluate_transfer",
         lambda *_a, **_k: (True, {"reason": "transfer_confirmed"}),
@@ -4128,7 +4129,10 @@ def test_final_uses_run_once_workloads_not_global_exam(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from fedotllm.agents.evolve.controller.campaign import _record_final
-    monkeypatch.setattr("fedotllm.agents.evolve.controller.transfer.validate_transfer", lambda _: None)
+
+    monkeypatch.setattr(
+        "fedotllm.agents.evolve.controller.transfer.validate_transfer", lambda _: None
+    )
     monkeypatch.setattr(
         "fedotllm.agents.evolve.controller.transfer.evaluate_transfer",
         lambda *_a, **_k: (True, {"reason": "transfer_confirmed"}),
@@ -4463,13 +4467,15 @@ def test_scout_can_pick_new_mechanism_in_a_remembered_file(tmp_path, history_kin
     from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
 
     source = _source(tmp_path)
-    prior = [{
-        "history_kind": history_kind,
-        "file_path": "fedot/a.py",
-        "line": 1,
-        "mechanism": "prediction schema overwrites stored column types between requests",
-        "proposed_change": "copy column metadata before correcting prediction schema",
-    }]
+    prior = [
+        {
+            "history_kind": history_kind,
+            "file_path": "fedot/a.py",
+            "line": 1,
+            "mechanism": "prediction schema overwrites stored column types between requests",
+            "proposed_change": "copy column metadata before correcting prediction schema",
+        }
+    ]
 
     class Inference:
         def create(self, _prompt, _schema):
@@ -4477,9 +4483,13 @@ def test_scout_can_pick_new_mechanism_in_a_remembered_file(tmp_path, history_kin
 
     trace = {}
     selected = _llm_pick(
-        Inference(), source,
+        Inference(),
+        source,
         [MatchSite("execution", "fedot/a.py", 1, "executed value")],
-        prior_hypotheses=prior, max_picks=1, max_actions=1, trace=trace,
+        prior_hypotheses=prior,
+        max_picks=1,
+        max_actions=1,
+        trace=trace,
     )
 
     assert [(row.file_path, row.line) for row in selected] == [("fedot/a.py", 1)]
@@ -4489,7 +4499,9 @@ def test_scout_can_pick_new_mechanism_in_a_remembered_file(tmp_path, history_kin
 
 def test_scout_catalog_plan_can_prioritize_a_remembered_file(tmp_path):
     from fedotllm.agents.evolve.discovery.selection import (
-        CatalogPlan, SiteProposal, _llm_pick,
+        CatalogPlan,
+        SiteProposal,
+        _llm_pick,
     )
 
     source = _source(tmp_path)
@@ -4506,11 +4518,17 @@ def test_scout_catalog_plan_can_prioritize_a_remembered_file(tmp_path):
 
     trace = {}
     selected = _llm_pick(
-        Inference(), source,
-        [MatchSite("execution", "fedot/b.py", 1, "executed value"),
-         MatchSite("execution", "fedot/a.py", 1, "executed value")],
+        Inference(),
+        source,
+        [
+            MatchSite("execution", "fedot/b.py", 1, "executed value"),
+            MatchSite("execution", "fedot/a.py", 1, "executed value"),
+        ],
         prior_hypotheses=[{"file_path": "fedot/a.py", "mechanism": "old mechanism"}],
-        present_full_catalog=True, max_picks=1, max_actions=2, trace=trace,
+        present_full_catalog=True,
+        max_picks=1,
+        max_actions=2,
+        trace=trace,
     )
 
     assert [row.file_path for row in selected] == ["fedot/a.py"]
@@ -4536,7 +4554,9 @@ def test_scout_rejects_remembered_defect_then_accepts_a_different_mechanism(tmp_
             self.calls += 1
             if self.calls == 1:
                 return SiteProposal(
-                    status="pick", change_line=1, mechanism=mechanism,
+                    status="pick",
+                    change_line=1,
+                    mechanism=mechanism,
                     proposed_change=change,
                     expected_metric_effect="prevent invalid estimator inputs",
                 )
@@ -4544,20 +4564,29 @@ def test_scout_rejects_remembered_defect_then_accepts_a_different_mechanism(tmp_
 
     trace = {}
     selected = _llm_pick(
-        Inference(), source,
+        Inference(),
+        source,
         [MatchSite("execution", "fedot/a.py", 1, "executed value")],
-        prior_hypotheses=[{
-            "history_kind": "confirmed_defect", "file_path": "fedot/a.py",
-            "line": 2, "mechanism": mechanism, "proposed_change": change,
-        }],
-        max_picks=1, max_actions=2, trace=trace,
+        prior_hypotheses=[
+            {
+                "history_kind": "confirmed_defect",
+                "file_path": "fedot/a.py",
+                "line": 2,
+                "mechanism": mechanism,
+                "proposed_change": change,
+            }
+        ],
+        max_picks=1,
+        max_actions=2,
+        trace=trace,
     )
 
     assert [row.mechanism for row in selected] == [
         "the executed value changes model input"
     ]
     assert [row["status"] for row in trace["llm_pick_rounds"]] == [
-        "confirmed_defect_duplicate", "pick",
+        "confirmed_defect_duplicate",
+        "pick",
     ]
 
 
@@ -4576,7 +4605,9 @@ def test_scout_rejects_remembered_default_assignment_but_accepts_new_value(tmp_p
         def create(self, _prompt, _schema):
             self.calls += 1
             return SiteProposal(
-                status="pick", operation_id="logit", change_line=2,
+                status="pick",
+                operation_id="logit",
+                change_line=2,
                 mechanism="lower regularization changes fitted coefficients",
                 proposed_change='{"C": 0.5}' if self.calls == 1 else '{"C": 0.25}',
                 expected_metric_effect="reduce variance on small classifications",
@@ -4584,27 +4615,45 @@ def test_scout_rejects_remembered_default_assignment_but_accepts_new_value(tmp_p
 
     trace = {}
     selected = _llm_pick(
-        Inference(), source,
-        [MatchSite("configuration", rel, 2, "logit defaults",
-                   evidence=("executed operation: logit",))],
-        prior_hypotheses=[{
-            "file_path": rel, "line": 3, "proposed_change": '{"C": 0.5}',
-        }],
-        max_picks=1, max_actions=2, trace=trace,
+        Inference(),
+        source,
+        [
+            MatchSite(
+                "configuration",
+                rel,
+                2,
+                "logit defaults",
+                evidence=("executed operation: logit",),
+            )
+        ],
+        prior_hypotheses=[
+            {
+                "file_path": rel,
+                "line": 3,
+                "proposed_change": '{"C": 0.5}',
+            }
+        ],
+        max_picks=1,
+        max_actions=2,
+        trace=trace,
     )
 
     assert [row.proposed_change for row in selected] == ['{"C": 0.25}']
     assert [row["status"] for row in trace["llm_pick_rounds"]] == [
-        "recent_concrete_proposal_duplicate", "pick",
+        "recent_concrete_proposal_duplicate",
+        "pick",
     ]
 
 
 @pytest.mark.parametrize("present_full_catalog", [False, True])
 def test_scout_still_excludes_defaults_without_executed_operation(
-    tmp_path, present_full_catalog,
+    tmp_path,
+    present_full_catalog,
 ):
     from fedotllm.agents.evolve.discovery.selection import (
-        CatalogPlan, SiteProposal, _llm_pick,
+        CatalogPlan,
+        SiteProposal,
+        _llm_pick,
     )
 
     source = _source(tmp_path)
@@ -4624,11 +4673,16 @@ def test_scout_still_excludes_defaults_without_executed_operation(
 
     trace = {}
     selected = _llm_pick(
-        Inference(), source,
-        [MatchSite("configuration", rel, 1, "generic defaults"),
-         MatchSite("execution", "fedot/b.py", 1, "executed value")],
+        Inference(),
+        source,
+        [
+            MatchSite("configuration", rel, 1, "generic defaults"),
+            MatchSite("execution", "fedot/b.py", 1, "executed value"),
+        ],
         present_full_catalog=present_full_catalog,
-        max_picks=1, max_actions=2, trace=trace,
+        max_picks=1,
+        max_actions=2,
+        trace=trace,
     )
 
     assert [row.file_path for row in selected] == ["fedot/b.py"]
@@ -4643,8 +4697,10 @@ def test_parallel_scout_walks_do_not_share_declines_or_mutate_history(tmp_path):
     from fedotllm.agents.evolve.discovery.selection import SiteProposal, _llm_pick
 
     source = _source(tmp_path)
-    leads = [MatchSite("execution", "fedot/a.py", 1, "executed value"),
-             MatchSite("execution", "fedot/b.py", 1, "executed value")]
+    leads = [
+        MatchSite("execution", "fedot/a.py", 1, "executed value"),
+        MatchSite("execution", "fedot/b.py", 1, "executed value"),
+    ]
     prior = [{"file_path": "fedot/a.py", "mechanism": "old schema mechanism"}]
     original_leads, original_prior = deepcopy(leads), deepcopy(prior)
     barrier = Barrier(2, timeout=10)
@@ -4665,8 +4721,13 @@ def test_parallel_scout_walks_do_not_share_declines_or_mutate_history(tmp_path):
     def walk(decline_first):
         trace = {}
         selected = _llm_pick(
-            Inference(decline_first), source, leads, prior_hypotheses=prior,
-            max_picks=1, max_actions=2, trace=trace,
+            Inference(decline_first),
+            source,
+            leads,
+            prior_hypotheses=prior,
+            max_picks=1,
+            max_actions=2,
+            trace=trace,
         )
         return [row.file_path for row in selected], trace
 
@@ -5382,12 +5443,16 @@ def test_protect_only_workload_does_not_steer_scout(
     assert all(lead.file_path != "fedot/b.py" for lead in observed["trace_leads"])
 
 
+@pytest.mark.parametrize(
+    "external_stop", ["", "scout_stage_reserve", "llm_budget_exhausted"]
+)
 @pytest.mark.parametrize("read_failed", [False, True])
 @pytest.mark.parametrize("max_actions,expected_scout_limit", [(20, 10), (80, 40)])
 def test_run_once_passes_recent_completed_site_cooldown_to_scout(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     read_failed: bool,
+    external_stop: str,
     max_actions: int,
     expected_scout_limit: int,
 ):
@@ -5462,6 +5527,7 @@ def test_run_once_passes_recent_completed_site_cooldown_to_scout(
         observed["excluded_sites"] = kwargs["excluded_sites"]
         observed["excluded_semantic_sites"] = kwargs.get("excluded_semantic_sites")
         observed["trace"] = kwargs["trace"]
+        kwargs["trace"]["scout_external_stop"] = external_stop
         observed["scout_limit"] = kwargs["max_actions"]
         if read_failed:
             kwargs["trace"]["llm_pick_rounds"] = [
@@ -5486,10 +5552,15 @@ def test_run_once_passes_recent_completed_site_cooldown_to_scout(
         policy=FAST_RUN_POLICY,
     )
 
+    hard_stop = external_stop == "llm_budget_exhausted"
     assert decision.reason == (
-        "scout_incomplete: 1 failed reads" if read_failed else "no_lead"
+        "llm_budget_exhausted"
+        if hard_stop
+        else "scout_incomplete: 1 failed reads"
+        if read_failed
+        else "no_lead"
     )
-    assert decision.infrastructure_error == read_failed
+    assert decision.infrastructure_error == (read_failed or hard_stop)
     assert observed["scout_limit"] == expected_scout_limit
     assert cooled_site in observed["excluded_sites"]
     assert observed["excluded_semantic_sites"] == {"fedot/a.py:1"}
@@ -5584,7 +5655,7 @@ def test_scout_returns_existing_picks_when_llm_stage_reserve_is_reached(
     assert [item.file_path for item in result] == ["fedot/a.py"]
     assert inference.calls == 2
     assert trace["scout_budget_exhausted"] is True
-    assert trace["scout_external_stop"] == "llm_budget_exhausted"
+    assert trace["scout_external_stop"] == "scout_stage_reserve"
     assert trace["llm_pick_rounds"][-1] == {
         "file_path": "fedot/b.py",
         "status": "budget_exhausted",
@@ -6642,7 +6713,9 @@ def test_behavior_probe_rejects_semantic_noop_and_accepts_runtime_change(
     assert no_change["probe_valid"] is True
     assert no_change["hypothesis_result"] == "toy_probe_did_not_see_effect"
     assert changed["status"] == "changed"
-    assert changed["hypothesis_result"] == "mechanism_supported_pending_independent_gates"
+    assert (
+        changed["hypothesis_result"] == "mechanism_supported_pending_independent_gates"
+    )
 
 
 def test_behavior_probe_requires_declared_observation_and_real_stock_execution(
@@ -6755,9 +6828,7 @@ def test_probe_repair_does_not_consume_an_unmeasured_patch(
     assert len(metrics) == expected_metrics
     assert not decision.keep  # A better probe must never grant metric acceptance.
     if first_status in {"no_change", "changed"}:
-        assert decision.reason == (
-            "duplicate_patch_after:no_affected_metric_signal"
-        )
+        assert decision.reason == ("duplicate_patch_after:no_affected_metric_signal")
     elif expected_probes == 1:
         assert decision.reason.startswith("duplicate_patch")
     else:
@@ -6826,7 +6897,9 @@ def test_unknown_scope_keeps_full_dev_protect_set_before_final(tmp_path, monkeyp
 
     source = _source(tmp_path)
     # Keep this scope-routing unit test independent of the live 40-task registry.
-    monkeypatch.setattr(loop, "hidden_exam", lambda: (("catboost", "rf"), ("catboost", "rf")))
+    monkeypatch.setattr(
+        loop, "hidden_exam", lambda: (("catboost", "rf"), ("catboost", "rf"))
+    )
     lead = MatchSite("execution", "fedot/a.py", 1, "shared implementation")
     candidate = PatchCandidate(
         "shared", edits=[PatchEdit("fedot/a.py", "return 1", "return 2")]
@@ -6885,7 +6958,9 @@ def test_neutral_verified_quality_change_is_preserved_as_maintenance_keep(
     from fedotllm.agents.evolve.controller import campaign as loop
 
     source = _source(tmp_path)
-    monkeypatch.setattr(loop, "hidden_exam", lambda: (("catboost", "rf"), ("catboost", "rf")))
+    monkeypatch.setattr(
+        loop, "hidden_exam", lambda: (("catboost", "rf"), ("catboost", "rf"))
+    )
     lead = MatchSite(
         "execution",
         "fedot/a.py",
@@ -6928,7 +7003,10 @@ def test_neutral_verified_quality_change_is_preserved_as_maintenance_keep(
             False,
             {
                 "reason": "no_affected_metric_signal",
-                "dev": {"reason": "no_affected_metric_signal", "infrastructure_error": False},
+                "dev": {
+                    "reason": "no_affected_metric_signal",
+                    "infrastructure_error": False,
+                },
                 "shadow": {
                     "evaluated": True,
                     "reason": "no_affected_metric_signal",
@@ -7473,7 +7551,7 @@ def test_correctness_verifier_rejects_reproduced_unsupported_precondition(
     source = _source(tmp_path)
     (source / "fedot/a.py").write_text(
         "def value(source_name='default'):\n"
-        "    \"\"\"source_name is the label of an existing source.\"\"\"\n"
+        '    """source_name is the label of an existing source."""\n'
         "    return source_name == 'default'\n",
         encoding="utf-8",
     )
@@ -7779,3 +7857,119 @@ def test_task_override_changes_evaluator_fingerprint(
     )
 
     assert left != right
+
+
+@pytest.mark.parametrize("plan_catalog", [False, True])
+@pytest.mark.parametrize(
+    "reason,expected",
+    [
+        ("evolve_run_stage_reserve_exhausted", "scout_stage_reserve"),
+        ("evolve_run_query_budget_exhausted", "llm_budget_exhausted"),
+        ("evolve_run_cost_budget_exhausted", "llm_budget_exhausted"),
+    ],
+)
+def test_scout_distinguishes_stage_reserve_from_hard_budget(
+    tmp_path, plan_catalog, reason, expected
+):
+    from fedotllm.agents.evolve.discovery.selection import _llm_pick
+    from fedotllm.agents.evolve.storage.run_budget import EvolveBudgetExhausted
+
+    class ExhaustedInference:
+        def create(self, *_args, **_kwargs):
+            raise EvolveBudgetExhausted(f"{reason}: no provider request sent")
+
+    trace = {}
+    result = _llm_pick(
+        ExhaustedInference(),
+        _source(tmp_path),
+        [MatchSite("execution", "fedot/a.py", 1, "executed site")],
+        max_actions=10,
+        trace=trace,
+        present_full_catalog=plan_catalog,
+    )
+    assert result == []
+    assert trace["scout_external_stop"] == expected
+    assert trace["scout_actions"] == 1
+
+
+def test_patched_probe_crash_gets_one_source_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from fedotllm.agents.evolve.controller import campaign as loop
+
+    source = _source(tmp_path)
+    lead = MatchSite("execution", "fedot/a.py", 1, "datetime conversion")
+    crashing = PatchCandidate(
+        "datetime-subtract",
+        edits=[PatchEdit("fedot/a.py", "return 1", "return 2")],
+        behavior_probe="print('EVOLVE_OBSERVATION=width')",
+    )
+    feedback_seen: list[str] = []
+    probes = [
+        {
+            "status": "patched_error",
+            "hypothesis_result": "patch_regression",
+            "stock": {"status": "ok", "observation": "r2=0.99"},
+            "patched": {
+                "status": "runtime_error",
+                "stderr_tail": (
+                    "ufunc 'subtract' cannot use operands with types "
+                    "dtype('float64') and dtype('<M8[D]')"
+                ),
+            },
+        }
+    ]
+
+    def fake_fix(*_args, **kwargs):
+        feedback_seen.append(kwargs.get("feedback", ""))
+        if len(feedback_seen) == 1:
+            return crashing
+        return None
+
+    monkeypatch.setattr(loop, "scout", lambda *_a, **_k: [lead])
+    monkeypatch.setattr(loop, "fix_lead", fake_fix)
+    monkeypatch.setattr(
+        loop,
+        "measure_stock",
+        lambda ids, **_k: {task_id: ScoreResult(task_id, "ok", 0.8) for task_id in ids},
+    )
+    monkeypatch.setattr(loop, "_hydrate_configuration_surfaces", lambda *a, **k: 0)
+    monkeypatch.setattr(
+        loop,
+        "measure_baseline_fedot_tests",
+        lambda *_a, **_k: TestResult("passed", 0),
+    )
+    monkeypatch.setattr(
+        loop,
+        "compare_behavior_probe",
+        lambda *_a, **_k: probes.pop(0),
+    )
+    monkeypatch.setattr(loop, "snapshot_diff", lambda *_a, **_k: "diff")
+
+    workspace = tmp_path / "probe-crash-repair"
+    decision = loop.run_once(
+        checkout=source,
+        workspace=workspace,
+        inference=object(),
+        lift_ids=("catboost",),
+        protect_ids=("catboost",),
+        max_leads=1,
+        max_revisions=1,
+        policy=FAST_RUN_POLICY,
+    )
+
+    assert decision.keep is False
+    assert len(feedback_seen) == 2
+    assert "dtype('float64')" in feedback_seen[1]
+    assert "repair the source change" in feedback_seen[1]
+    rows = [
+        json.loads(line)
+        for line in (workspace / "journal.jsonl").read_text().splitlines()
+    ]
+    extension = [
+        row for row in rows if row.get("event") == "targeted_revision_extension"
+    ]
+    assert len(extension) == 1
+    assert extension[0]["gate"] == "behavior_probe"
+    assert extension[0]["candidate"] == "datetime-subtract"

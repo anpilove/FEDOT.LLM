@@ -15,7 +15,7 @@ from fedotllm.agents.evolve.evaluation.judge import (
     confirm_candidate_tests,
 )
 from fedotllm.agents.evolve.agents.fixer import fix_lead
-from fedotllm.agents.evolve.controller.campaign import compare_behavior_probe
+from fedotllm.agents.evolve.controller.probes import compare_behavior_probe
 from fedotllm.agents.evolve.controller.probes import _behavior_probe_blocks_candidate
 from fedotllm.agents.evolve.execution.checkout import (
     source_fingerprint,

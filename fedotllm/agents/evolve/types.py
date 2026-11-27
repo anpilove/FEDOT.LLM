@@ -198,6 +198,33 @@ class PatchCandidate:
 
 
 @dataclass(frozen=True)
+class HypothesisSite:
+    """Additional runtime source location in one proposed improvement."""
+
+    file_path: str
+    line: int
+    role: str = ""
+
+
+def hypothesis_sites_from_raw(raw) -> tuple[HypothesisSite, ...]:
+    """Restore bounded companion metadata; source paths are checked before reading."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)) or len(raw) > 5:
+        raise ValueError("proposal sites must be a list of at most five locations")
+    sites = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("proposal site must be an object")
+        path = item.get("file_path")
+        line = item.get("line")
+        if not isinstance(path, str) or not path or type(line) is not int or line < 1:
+            raise ValueError("proposal site requires a source path and positive line")
+        sites.append(HypothesisSite(path, line, str(item.get("role") or "")))
+    return tuple(sites)
+
+
+@dataclass(frozen=True)
 class MatchSite:
     """Candidate file+line for a patch. Not a found bug.
 
@@ -216,6 +243,7 @@ class MatchSite:
     proposed_change: str = ""
     expected_metric_effect: str = ""
     hypothesis_kind: Literal["correctness", "quality"] = "quality"
+    sites: tuple[HypothesisSite, ...] = ()
 
 
 @dataclass
@@ -233,16 +261,25 @@ class Decision:
     experiment_id: str = ""
     infrastructure_error: bool = False
     metric_goal_keep: bool = False
-    quality_failure: Literal[
-        "candidate_error", "evaluation_error", "fedot_budget_timeout", "unverified_metric"
-    ] | None = None
-    quality_outcome: Literal[
-        "broad_positive",
-        "local_positive",
-        "regression",
-        "insufficient_effect",
-        "not_evaluated",
-    ] | None = None
+    quality_failure: (
+        Literal[
+            "candidate_error",
+            "evaluation_error",
+            "fedot_budget_timeout",
+            "unverified_metric",
+        ]
+        | None
+    ) = None
+    quality_outcome: (
+        Literal[
+            "broad_positive",
+            "local_positive",
+            "regression",
+            "insufficient_effect",
+            "not_evaluated",
+        ]
+        | None
+    ) = None
     improved_task_count: int = 0
     regressed_task_count: int = 0
     unresolved_task_ids: tuple[str, ...] = ()

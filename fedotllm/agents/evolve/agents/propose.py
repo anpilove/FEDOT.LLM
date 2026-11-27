@@ -213,7 +213,11 @@ Use status=docs with query for FEDOT architectural concepts and operation metada
 
 def build_prompt(context: str, *, max_edits: int = 1) -> str:
     system = _SYSTEM if max_edits <= 1 else _SYSTEM_MULTI.format(n=max(1, max_edits))
-    return f"{system}\n\nSource context:\n{context}\n"
+    return (
+        f"{system}\n\nPreserve all required coordinated proposal sites within "
+        f"{max(1, max_edits)} hunks; return cannot_fix if the whole claim cannot fit."
+        f"\n\nSource context:\n{context}\n"
+    )
 
 
 def _stable_base_context(context: str) -> str:
@@ -301,7 +305,10 @@ def propose_patch(
             last_run_code = parsed.run_code.strip()
             run_result = run_fedot_snippet(checkout, parsed.run_code)
             if tool_observer is not None:
-                tool_observer("run_probe", run_result.status == "ok" and run_result.target_reached is True)
+                tool_observer(
+                    "run_probe",
+                    run_result.status == "ok" and run_result.target_reached is True,
+                )
             from fedotllm.agents.evolve.discovery.research_tools import (
                 format_snippet_feedback,
             )
@@ -333,14 +340,18 @@ def propose_patch(
                 )
             continue
         if status in {"search", "symbol", "callers", "docs"} and checkout is not None:
-            from fedotllm.agents.evolve.discovery.research_tools import run_research_tool
+            from fedotllm.agents.evolve.discovery.research_tools import (
+                run_research_tool,
+            )
 
             _, opened = run_research_tool(
                 checkout, status, query=parsed.query, symbol=parsed.symbol
             )
             if tool_observer is not None and status in {"symbol", "docs"}:
-                tool_observer("inspect_signature" if status == "symbol" else "inspect_docs",
-                              bool(opened) and not opened.lstrip().startswith("<"))
+                tool_observer(
+                    "inspect_signature" if status == "symbol" else "inspect_docs",
+                    bool(opened) and not opened.lstrip().startswith("<"),
+                )
             tool_history.append(f"Step {step} action={status}:\n{opened[:8_000]}")
             continue
         break
@@ -354,8 +365,14 @@ def propose_patch(
     rel = parsed.file_path.lstrip("/")
     if rel.startswith("fedot/") is False and "fedot/" in rel:
         rel = rel[rel.index("fedot/") :]
+    if len(parsed.edits) > max(1, max_edits):
+        if errors is not None:
+            errors.append(
+                f"edit_limit_exceeded:{len(parsed.edits)}>{max(1, max_edits)}"
+            )
+        return None
     edits: list[PatchEdit] = []
-    for item in list(parsed.edits or [])[: max(1, max_edits)]:
+    for item in parsed.edits:
         old_h = strip_gutter(item.old_code or "")
         new_h = strip_gutter(item.new_code or "")
         if old_h.strip() and not same_runtime(old_h, new_h):

@@ -23,9 +23,9 @@ from fedotllm.agents.evolve.discovery.context import (
 )
 from fedotllm.agents.evolve.execution.guard import deny_write
 from fedotllm.agents.evolve.discovery.repo_map import in_metric_scan
-from fedotllm.agents.evolve.discovery.navigation import architecture_contexts
+from fedotllm.agents.evolve.discovery.fedot_context import architecture_contexts
 from fedotllm.agents.evolve.storage.replay import semantic_site_id
-from fedotllm.agents.evolve.types import MatchSite, ToolAction
+from fedotllm.agents.evolve.types import HypothesisSite, MatchSite, ToolAction
 
 _RAW_PICK_CHARS = 32_000
 
@@ -70,6 +70,9 @@ passes after patching. You do not have to pick this file.
 status=pick — record this file (or an opened neighbor) as a match site. The catalog
 walk continues with the next file; pick does not stop the scan. Fill `mechanism`,
 `proposed_change`, `expected_metric_effect`, `hypothesis_kind`, and `change_line`.
+One proposal may require coordinated changes in several files or functions.
+List additional opened locations in `sites` with file_path, change_line and role.
+Keep one causal claim together; do not replace it with an unrelated local edit.
 Use hypothesis_kind=correctness only for a concrete violation of a stable data,
 parameter, lifecycle, or fit/predict contract which a public runtime probe can
 reproduce without consulting a metric. Use quality for valid behavior where an
@@ -120,6 +123,14 @@ Do not choose plotting, visualization, logging-only, cache-only, remote, tests,
 or research-harness code."""
 
 
+class HypothesisSiteProposal(BaseModel):
+    """Additional opened source location required by the same proposal."""
+
+    file_path: str
+    change_line: int = Field(ge=1)
+    role: str = ""
+
+
 class SiteProposal(BaseModel):
     """LLM verdict on the file just shown: pick, skip, or run a snippet."""
 
@@ -165,6 +176,7 @@ class SiteProposal(BaseModel):
             "valid alternative whose value depends on metric evaluation"
         ),
     )
+    sites: list[HypothesisSiteProposal] = Field(default_factory=list, max_length=5)
     operation_id: str = Field(
         default="",
         description=(
@@ -415,6 +427,10 @@ def _unique(leads: list[MatchSite]) -> list[MatchSite]:
             )
             or old.expected_metric_effect
             or lead.expected_metric_effect,
+            hypothesis_kind=old.hypothesis_kind
+            if old.channel == "llm"
+            else lead.hypothesis_kind,
+            sites=old.sites if old.channel == "llm" else lead.sites or old.sites,
         )
     return [by_key[key] for key in order]
 
@@ -727,7 +743,10 @@ def _matches_confirmed_defect_proposal(
     if len(proposed) < 8:
         return False
     for row in prior_hypotheses:
-        if row.get("history_kind") not in {"confirmed_defect", "known_benchmark_defect"}:
+        if row.get("history_kind") not in {
+            "confirmed_defect",
+            "known_benchmark_defect",
+        }:
             continue
         if str(row.get("file_path") or "").lstrip("/") != file_path:
             continue
@@ -761,7 +780,9 @@ def _first_pick_rejection(
     """
 
     is_defaults = picked.file_path.endswith("/default_operation_params.json")
-    if is_defaults and not _default_pick_matches_executed_operation(parsed, picked, checkout):
+    if is_defaults and not _default_pick_matches_executed_operation(
+        parsed, picked, checkout
+    ):
         return (
             "unexecuted_operation_default",
             "operation_id must name an operation from the runtime evidence and "
@@ -829,6 +850,25 @@ def _accept_pick(
         return None
     if not show_source(target, checkout=checkout, around=line):
         return None
+    sites = []
+    seen = {(rel, line)}
+    for site in parsed.sites:
+        companion = site.file_path
+        path = (checkout / companion).resolve()
+        if (
+            companion not in shown
+            or not companion.startswith("fedot/")
+            or deny_write(path, checkout=checkout)
+            or path.relative_to(checkout.resolve()).as_posix() != companion
+            or not path.is_file()
+            or not _metric_path(companion)
+        ):
+            return None
+        if site.change_line > len(path.read_text(encoding="utf-8").splitlines()):
+            return None
+        if (companion, site.change_line) not in seen:
+            sites.append(HypothesisSite(companion, site.change_line, site.role.strip()))
+            seen.add((companion, site.change_line))
     return MatchSite(
         channel="llm",
         file_path=rel,
@@ -850,6 +890,7 @@ def _accept_pick(
         proposed_change=parsed.proposed_change.strip(),
         expected_metric_effect=parsed.expected_metric_effect.strip(),
         hypothesis_kind=parsed.hypothesis_kind,
+        sites=tuple(sites),
     )
 
 
@@ -1041,6 +1082,7 @@ def _llm_pick(
             proposed_change=winner.proposed_change,
             expected_metric_effect=winner.expected_metric_effect,
             hypothesis_kind=winner.hypothesis_kind,
+            sites=winner.sites,
         )
     seen: set[str] = set()
     reviewed_catalog_files: list[str] = []
@@ -1063,7 +1105,11 @@ def _llm_pick(
     }
     if present_full_catalog and catalog and action_limit > 1:
         plan_catalog = _catalog_plan_shortlist(
-            [item for item in catalog if item.file_path not in unexecuted_default_files],
+            [
+                item
+                for item in catalog
+                if item.file_path not in unexecuted_default_files
+            ],
             limit=18,
         )
         paths = tuple(item.file_path for item in plan_catalog)
@@ -1110,7 +1156,9 @@ def _llm_pick(
             )
             preferred = [plan_catalog[index] for index in indices]
             preferred_ids = {id(item) for item in preferred}
-            catalog = preferred + [item for item in catalog if id(item) not in preferred_ids]
+            catalog = preferred + [
+                item for item in catalog if id(item) not in preferred_ids
+            ]
             catalog_plan = {
                 "presented": True,
                 "selected_indices": indices,
@@ -1120,7 +1168,11 @@ def _llm_pick(
             actions += 1
             if isinstance(exc, EvolveBudgetExhausted):
                 budget_exhausted = True
-                external_stop = "llm_budget_exhausted"
+                external_stop = (
+                    "scout_stage_reserve"
+                    if str(exc).startswith("evolve_run_stage_reserve_exhausted:")
+                    else "llm_budget_exhausted"
+                )
                 rounds.append(
                     {
                         "file_path": "<catalog-plan>",
@@ -1149,7 +1201,7 @@ def _llm_pick(
     excluded_exact = set(excluded_sites or ())
     excluded_semantic = set(excluded_semantic_sites or ())
     infra_failures = 0
-    for lead in (() if external_stop else catalog):
+    for lead in () if external_stop else catalog:
         if len(found) >= want or actions >= action_limit:
             budget_exhausted = actions >= action_limit
             break
@@ -1283,7 +1335,11 @@ def _llm_pick(
             except Exception as exc:
                 actions += 1
                 if isinstance(exc, EvolveBudgetExhausted):
-                    external_stop = "llm_budget_exhausted"
+                    external_stop = (
+                        "scout_stage_reserve"
+                        if str(exc).startswith("evolve_run_stage_reserve_exhausted:")
+                        else "llm_budget_exhausted"
+                    )
                     budget_exhausted = True
                     rounds.append(
                         {
@@ -1357,6 +1413,22 @@ def _llm_pick(
                 )
                 break
             if status == "run" and (parsed.run_code or "").strip():
+                requested_path = parsed.file_path or lead.file_path
+                requested_line = parsed.change_line or (
+                    parsed.line if "line" in parsed.model_fields_set else lead.line
+                )
+                if (requested_path, requested_line) in excluded_exact:
+                    rounds.append(
+                        {
+                            "file_path": requested_path,
+                            "line": requested_line,
+                            "status": "closed_catalog_no_run",
+                        }
+                    )
+                    tool_history.append(
+                        "This exact source site is cooling down. Inspect another line or skip."
+                    )
+                    continue
                 if runs >= run_limit:
                     rounds.append({"file_path": lead.file_path, "status": "run_limit"})
                     logger.info(
@@ -1427,7 +1499,9 @@ def _llm_pick(
                 )
                 continue
             if status in {"search", "symbol", "callers", "docs"}:
-                from fedotllm.agents.evolve.discovery.research_tools import run_research_tool
+                from fedotllm.agents.evolve.discovery.research_tools import (
+                    run_research_tool,
+                )
 
                 tool_query, output = run_research_tool(
                     checkout, status, query=parsed.query, symbol=parsed.symbol
@@ -1579,6 +1653,7 @@ def _llm_pick(
                         proposed_change=picked.proposed_change,
                         expected_metric_effect=picked.expected_metric_effect,
                         hypothesis_kind=picked.hypothesis_kind,
+                        sites=picked.sites,
                     )
             rejection = (
                 _first_pick_rejection(

@@ -14,7 +14,11 @@ from fedotllm.agents.evolve.discovery.context import (
     context_from_lead,
 )
 from fedotllm.agents.evolve.discovery.fedot_context import build_fedot_context
-from fedotllm.agents.evolve.storage.journal import append_journal, write_artifact, write_json_atomic
+from fedotllm.agents.evolve.storage.journal import (
+    append_journal,
+    write_artifact,
+    write_json_atomic,
+)
 from fedotllm.agents.evolve.execution.patch import apply_patch
 from fedotllm.agents.evolve.execution.run_code import run_fedot_snippet
 from fedotllm.agents.evolve.agents.probe_builder import repair_behavior_probe
@@ -23,7 +27,12 @@ from fedotllm.agents.evolve.agents.failures import (
     classify_model_failure,
 )
 from fedotllm.agents.evolve.agents.propose import propose_patch
-from fedotllm.agents.evolve.types import MatchSite, PatchCandidate, PatchEdit, SnippetResult
+from fedotllm.agents.evolve.types import (
+    MatchSite,
+    PatchCandidate,
+    PatchEdit,
+    SnippetResult,
+)
 
 
 _OBSERVATION_PREFIX = "EVOLVE_OBSERVATION="
@@ -279,7 +288,11 @@ def _regression_scope_diagnostics(
 def _edits_json(edits: list[PatchEdit]) -> str:
     return json.dumps(
         [
-            {"file_path": edit.file_path, "old_code": edit.old_code, "new_code": edit.new_code}
+            {
+                "file_path": edit.file_path,
+                "old_code": edit.old_code,
+                "new_code": edit.new_code,
+            }
             for edit in edits
         ],
         indent=2,
@@ -307,25 +320,38 @@ def fix_lead(
     ctx = context_from_lead(lead, checkout, max_chars=10_000)
     source_context = build_fedot_context(checkout, lead.file_path)
     if source_context is not None:
-        ctx += "\n\nFEDOT architecture context:\n" + source_context.render(max_chars=3_500)
+        ctx += "\n\nFEDOT architecture context:\n" + source_context.render(
+            max_chars=3_500
+        )
     if verification.strip():
         ctx += f"\n\nIndependent verifier result:\n{verification.strip()}\n"
     if feedback.strip():
         ctx += f"\n\nPrevious experiment feedback (DEV only):\n{feedback.strip()}\n"
     from fedotllm.agents.evolve.storage.procedures import (
-        CONTRACT_HASH, procedure_model_hash, render_fixer_procedures, render_validation_procedures,
+        CONTRACT_HASH,
+        procedure_model_hash,
+        render_fixer_procedures,
+        render_validation_procedures,
     )
     from fedotllm.agents.evolve.execution.checkout import source_fingerprint
 
     kind = "probe" if validate_behavior_probe else "patch"
     if procedure_context is not None and validation_procedure is not None:
-        raise ValueError("normal and validation procedure contexts are mutually exclusive")
+        raise ValueError(
+            "normal and validation procedure contexts are mutually exclusive"
+        )
     signals = (technical_identity or {}).get("signals", ())
     if validation_procedure is not None:
-        skill_text, offered = render_validation_procedures(validation_procedure, validate_behavior_probe, signals)
+        skill_text, offered = render_validation_procedures(
+            validation_procedure, validate_behavior_probe, signals
+        )
         procedure_context = validation_procedure
     else:
-        skill_text, offered = render_fixer_procedures(procedure_context, validate_behavior_probe, signals) if procedure_context is not None else ("", ())
+        skill_text, offered = (
+            render_fixer_procedures(procedure_context, validate_behavior_probe, signals)
+            if procedure_context is not None
+            else ("", ())
+        )
     if skill_text:
         ctx += "\n\nVerified procedures (technical guidance only):\n" + skill_text
     call_id = uuid.uuid4().hex
@@ -333,55 +359,91 @@ def fix_lead(
     identity.setdefault("contract_hash", CONTRACT_HASH)
     identity.setdefault("model_hash", procedure_model_hash(inference))
     if procedure_context is not None:
-        actual_identity = {"source_hash": source_fingerprint(checkout),
-                           "contract_hash": CONTRACT_HASH, "model_hash": procedure_model_hash(inference)}
-        if any(any(procedure[key] != value for key, value in actual_identity.items())
-               for procedure in procedure_context["proposals"]):
+        actual_identity = {
+            "source_hash": source_fingerprint(checkout),
+            "contract_hash": CONTRACT_HASH,
+            "model_hash": procedure_model_hash(inference),
+        }
+        if any(
+            any(procedure[key] != value for key, value in actual_identity.items())
+            for procedure in procedure_context["proposals"]
+        ):
             raise ValueError("procedure identity does not match actual Fixer input")
     run_id = identity.get("run_id") or call_id
     revision = identity.get("revision", 1)
     if workspace is not None:
         if "source_hash" not in identity:
             identity["source_hash"] = source_fingerprint(checkout)
-        write_json_atomic(workspace / "procedure_cases" / f"{call_id}.json", {
-            "schema_version": 1, "fixer_call_id": call_id,
-            "run_id": run_id, "revision": revision,
-            "source_path": str(identity.get("source_path") or checkout.resolve()),
-            **{key: identity[key] for key in ("source_hash", "contract_hash", "model_hash")},
-            "lead": asdict(lead), "max_edits": max_edits, "feedback": feedback,
-            "verification": verification, "validate_behavior_probe": validate_behavior_probe,
-            "hypothesis_id": hypothesis_id,
-            "signals": list(signals), "saved_candidate": saved_candidate is not None,
-            "lead_file_hash": hashlib.sha256((checkout / lead.file_path).read_bytes()).hexdigest()
-            if (checkout / lead.file_path).is_file() else "",
-        })
+        write_json_atomic(
+            workspace / "procedure_cases" / f"{call_id}.json",
+            {
+                "schema_version": 1,
+                "fixer_call_id": call_id,
+                "run_id": run_id,
+                "revision": revision,
+                "source_path": str(identity.get("source_path") or checkout.resolve()),
+                **{
+                    key: identity[key]
+                    for key in ("source_hash", "contract_hash", "model_hash")
+                },
+                "lead": asdict(lead),
+                "max_edits": max_edits,
+                "feedback": feedback,
+                "verification": verification,
+                "validate_behavior_probe": validate_behavior_probe,
+                "hypothesis_id": hypothesis_id,
+                "signals": list(signals),
+                "saved_candidate": saved_candidate is not None,
+                "lead_file_hash": hashlib.sha256(
+                    (checkout / lead.file_path).read_bytes()
+                ).hexdigest()
+                if (checkout / lead.file_path).is_file()
+                else "",
+            },
+        )
     sequence = 0
     observed_actions: list[str] = []
     proposal_id = "pending"
     attempt = 1
 
-    def technical(action, status="passed", reason="ok", *, stage=None, origin="controller"):
+    def technical(
+        action, status="passed", reason="ok", *, stage=None, origin="controller"
+    ):
         nonlocal sequence
         if workspace is None:
             return
         sequence += 1
         row = {
             "schema_version": 1,
-            "event": "technical_attempt", "fixer_call_id": call_id,
-            "run_id": run_id, "revision": revision,
-            "hypothesis_id": hypothesis_id or "unscoped", "proposal_id": proposal_id,
-            "attempt": attempt, "stage": stage or kind, "action": action,
-            "origin": origin, "category": "execution" if (stage or kind) == "probe" else "structural",
-            "status": status, "reason_code": reason,
-            **{key: identity[key] for key in ("source_hash", "contract_hash", "model_hash")},
+            "event": "technical_attempt",
+            "fixer_call_id": call_id,
+            "run_id": run_id,
+            "revision": revision,
+            "hypothesis_id": hypothesis_id or "unscoped",
+            "proposal_id": proposal_id,
+            "attempt": attempt,
+            "stage": stage or kind,
+            "action": action,
+            "origin": origin,
+            "category": "execution" if (stage or kind) == "probe" else "structural",
+            "status": status,
+            "reason_code": reason,
+            **{
+                key: identity[key]
+                for key in ("source_hash", "contract_hash", "model_hash")
+            },
         }
         relative = f"procedure_attempts/{call_id}/{sequence}.json"
         path = workspace / relative
         write_json_atomic(path, row)
-        append_journal(workspace / "technical_events.jsonl", {
-            **row, "evidence_path": relative,
-            "evidence_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
-        })
+        append_journal(
+            workspace / "technical_events.jsonl",
+            {
+                **row,
+                "evidence_path": relative,
+                "evidence_hash": hashlib.sha256(path.read_bytes()).hexdigest(),
+            },
+        )
 
     def observe_tool(action, passed):
         if passed:
@@ -391,17 +453,27 @@ def fix_lead(
     def record_usage():
         if workspace is not None and offered:
             # A matching action sequence is observational adherence, not attribution.
-            procedures = [p for p in procedure_context["proposals"] if p["id"] in offered]
+            procedures = [
+                p for p in procedure_context["proposals"] if p["id"] in offered
+            ]
             applied = []
             for procedure in procedures:
                 iterator = iter(observed_actions)
-                if all(any(action == step for action in iterator) for step in procedure["steps"]):
+                if all(
+                    any(action == step for action in iterator)
+                    for step in procedure["steps"]
+                ):
                     applied.append(procedure["id"])
-            append_journal(workspace / "procedure_usage.jsonl", {
-                "event": "procedure_use", "fixer_call_id": call_id,
-                "snapshot_id": procedure_context["id"], "offered": list(offered),
-                "applied": applied or "unknown",
-            })
+            append_journal(
+                workspace / "procedure_usage.jsonl",
+                {
+                    "event": "procedure_use",
+                    "fixer_call_id": call_id,
+                    "snapshot_id": procedure_context["id"],
+                    "offered": list(offered),
+                    "applied": applied or "unknown",
+                },
+            )
 
     technical("read_source")
     slug = f"{Path(lead.file_path).stem}-{lead.line}"
@@ -413,11 +485,15 @@ def fix_lead(
 
     def candidate_note(candidate: PatchCandidate, name: str, text: str) -> None:
         if workspace is not None:
-            write_artifact(workspace / "candidates" / candidate.candidate_id, name, text)
+            write_artifact(
+                workspace / "candidates" / candidate.candidate_id, name, text
+            )
 
     def candidate_payload_json(candidate: PatchCandidate, status: str) -> str:
         return json.dumps(
-            _candidate_payload(candidate, lead=lead, hypothesis_id=hypothesis_id, status=status),
+            _candidate_payload(
+                candidate, lead=lead, hypothesis_id=hypothesis_id, status=status
+            ),
             ensure_ascii=False,
             indent=2,
         )
@@ -471,7 +547,9 @@ def fix_lead(
             except AgentModelFailure as exc:
                 note("propose_error.txt", "\n".join([*all_errors, *errors, str(exc)]))
                 note("fix_status.txt", exc.category)
-                technical("patch_proposed", "not_evaluated", "model_error", stage="patch")
+                technical(
+                    "patch_proposed", "not_evaluated", "model_error", stage="patch"
+                )
                 record_usage()
                 raise
         all_errors.extend(errors)
@@ -481,6 +559,16 @@ def fix_lead(
                 if any("cannot_fix" in item for item in errors)
                 else "no_patch"
             )
+            if (
+                reason == "no_patch"
+                and "noop_or_empty_old" in errors
+                and apply_revision < max_apply_revisions
+            ):
+                working_ctx = ctx + (
+                    "\n\nPrevious response had status=patch and no edits. "
+                    "Return a non-empty source patch, or status=cannot_fix.\n"
+                )
+                continue
             if all_errors:
                 note("propose_error.txt", "\n".join(all_errors))
             note("fix_status.txt", reason)
@@ -503,29 +591,45 @@ def fix_lead(
                 preflight_result = run_fedot_snippet(checkout, candidate.behavior_probe)
                 probe_diagnostic = _probe_preflight_diagnostic(preflight_result)
             probe_reason = (
-                "missing_probe" if not candidate.behavior_probe.strip() else
-                "probe_timeout" if preflight_result.status == "timeout" else
-                "probe_runtime_error" if preflight_result.status != "ok" else
-                "observation_count"
+                "missing_probe"
+                if not candidate.behavior_probe.strip()
+                else "probe_timeout"
+                if preflight_result.status == "timeout"
+                else "probe_runtime_error"
+                if preflight_result.status != "ok"
+                else "observation_count"
             )
             probe_status = (
-                "not_evaluated" if preflight_result.status in {"timeout", "unavailable"}
-                else "failed" if probe_diagnostic else "passed"
+                "not_evaluated"
+                if preflight_result.status in {"timeout", "unavailable"}
+                else "failed"
+                if probe_diagnostic
+                else "passed"
             )
-            technical("probe_preflight", probe_status,
-                      probe_reason if probe_diagnostic else "ok", stage="probe")
+            technical(
+                "probe_preflight",
+                probe_status,
+                probe_reason if probe_diagnostic else "ok",
+                stage="probe",
+            )
             if probe_diagnostic:
                 all_errors.append(
                     f"behavior_probe_preflight_invalid: {probe_diagnostic}"
                 )
                 candidate_note(candidate, "behavior_probe.py", candidate.behavior_probe)
-                candidate_note(candidate, "probe_preflight_failed.txt", probe_diagnostic)
+                candidate_note(
+                    candidate, "probe_preflight_failed.txt", probe_diagnostic
+                )
                 # Preserve the already useful source proposal before the
                 # optional probe-only LLM call. A provider timeout must not
                 # erase a patch that can be replayed and validated offline.
-                candidate_note(candidate, "frozen_source_patch.txt", _frozen_patch_text(candidate))
                 candidate_note(
-                    candidate, "candidate.json", candidate_payload_json(candidate, "awaiting_probe_repair")
+                    candidate, "frozen_source_patch.txt", _frozen_patch_text(candidate)
+                )
+                candidate_note(
+                    candidate,
+                    "candidate.json",
+                    candidate_payload_json(candidate, "awaiting_probe_repair"),
                 )
                 try:
                     repaired_probe = repair_behavior_probe(
@@ -549,12 +653,16 @@ def fix_lead(
                     )
                     candidate_note(candidate, "probe_repair_error.txt", str(failure))
                     note("fix_status.txt", failure.category)
-                    technical("probe_repair", "not_evaluated", "model_error", stage="probe")
+                    technical(
+                        "probe_repair", "not_evaluated", "model_error", stage="probe"
+                    )
                     record_usage()
                     raise failure from exc
                 if repaired_probe:
                     candidate.behavior_probe = repaired_probe
-                    candidate_note(candidate, "behavior_probe_repaired.py", repaired_probe)
+                    candidate_note(
+                        candidate, "behavior_probe_repaired.py", repaired_probe
+                    )
                     # ProbeBuilder returns only after executing the repaired probe successfully.
                     attempt += 1
                     technical("probe_preflight", "passed", "repaired", stage="probe")
@@ -563,7 +671,11 @@ def fix_lead(
                     technical("probe_repair", "failed", "missing_probe", stage="probe")
                     record_usage()
                     return None
-        candidate_note(candidate, "candidate.json", candidate_payload_json(candidate, "ready_to_apply"))
+        candidate_note(
+            candidate,
+            "candidate.json",
+            candidate_payload_json(candidate, "ready_to_apply"),
+        )
         candidate_note(candidate, "rationale.txt", candidate.rationale)
         candidate_note(candidate, "contract.txt", candidate.contract)
         candidate_note(candidate, "behavior_probe.py", candidate.behavior_probe)
@@ -572,7 +684,9 @@ def fix_lead(
         candidate_note(candidate, "edits.json", _edits_json(candidate.edits))
         if candidate.proposed_test_edits:
             candidate_note(
-                candidate, "proposed_test_edits.json", _edits_json(candidate.proposed_test_edits)
+                candidate,
+                "proposed_test_edits.json",
+                _edits_json(candidate.proposed_test_edits),
             )
         diagnostics = _regression_scope_diagnostics(checkout, lead, candidate, feedback)
         try:
@@ -585,11 +699,17 @@ def fix_lead(
             technical("apply_patch", "not_evaluated", "apply_error", stage="patch")
             record_usage()
             return None
-        technical("apply_patch", "passed" if applied else "failed",
-                  "ok" if applied else "apply_failed", stage="patch")
+        technical(
+            "apply_patch",
+            "passed" if applied else "failed",
+            "ok" if applied else "apply_failed",
+            stage="patch",
+        )
         if applied:
             candidate_note(
-                candidate, "candidate.json", candidate_payload_json(candidate, "applied_awaiting_decision")
+                candidate,
+                "candidate.json",
+                candidate_payload_json(candidate, "applied_awaiting_decision"),
             )
             note("fix_status.txt", "applied")
             record_usage()

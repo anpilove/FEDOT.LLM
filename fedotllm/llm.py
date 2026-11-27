@@ -19,12 +19,28 @@ from fedotllm.log import logger
 from fedotllm.utils.parsers import parse_json
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def validate_structured_payload(payload: Any, response_model: Type[T]) -> T:
+    """Accept a repaired stream of JSON objects without changing list schemas."""
+    try:
+        return response_model.model_validate(payload)
+    except ValidationError:
+        if isinstance(payload, list) and not response_model.__pydantic_root_model__:
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    return response_model.model_validate(item)
+                except ValidationError:
+                    continue
+        raise
+
+
 LLM_TIMEOUT_SECONDS = float(os.getenv("FEDOTLLM_LLM_TIMEOUT", "120"))
 # One initial provider request plus at most one transient retry. Clamp the
 # legacy environment override so higher layers cannot multiply requests.
-LLM_RETRY_ATTEMPTS = min(
-    2, max(1, int(os.getenv("FEDOTLLM_LLM_RETRY_ATTEMPTS", "2")))
-)
+LLM_RETRY_ATTEMPTS = min(2, max(1, int(os.getenv("FEDOTLLM_LLM_RETRY_ATTEMPTS", "2"))))
 
 litellm._logging._disable_debugging()
 
@@ -56,7 +72,7 @@ _NON_RETRYABLE_PROVIDER_MARKERS = (
 def _retryable_provider_error(exc: BaseException) -> bool:
     """Retry one transient provider failure, never policy or run-budget stops."""
 
-    if type(exc).__name__ == "EvolveBudgetExhausted":
+    if getattr(exc, "stop_fallback", False):
         return False
     if any(marker in str(exc).lower() for marker in _NON_RETRYABLE_PROVIDER_MARKERS):
         return False
@@ -76,10 +92,16 @@ def _provider_retry_wait(retry_state) -> float:
         message = str(getattr(exc, "message", ""))
         start = message.find("{")
         try:
-            body, _ = json.JSONDecoder().raw_decode(message[start:]) if start >= 0 else ({}, 0)
+            body, _ = (
+                json.JSONDecoder().raw_decode(message[start:])
+                if start >= 0
+                else ({}, 0)
+            )
             metadata = body.get("error", {}).get("metadata", {})
             nested_headers = metadata.get("headers", {})
-            delay = nested_headers.get("Retry-After") or nested_headers.get("retry-after")
+            delay = nested_headers.get("Retry-After") or nested_headers.get(
+                "retry-after"
+            )
         except (ValueError, AttributeError, TypeError):
             delay = None
     try:
@@ -155,14 +177,18 @@ class AIInference:
 
     def _model_chain(self) -> list[str]:
         primary = self._primary_model()
-        raw = os.environ.get("FEDOTLLM_LLM_FALLBACK") or self.config.fallback_models or ""
+        raw = (
+            os.environ.get("FEDOTLLM_LLM_FALLBACK") or self.config.fallback_models or ""
+        )
         prefix = f"{self.config.provider}/"
         chain = [primary]
         for item in raw.split(","):
             name = item.strip()
             if not name:
                 continue
-            model = name if "/" in name and name.startswith(prefix) else f"{prefix}{name}"
+            model = (
+                name if "/" in name and name.startswith(prefix) else f"{prefix}{name}"
+            )
             if model not in chain:
                 chain.append(model)
         return chain
@@ -187,12 +213,12 @@ class AIInference:
             raise EmptyLLMResponse("LLM returned no structured response")
         json_obj = parse_json(response)
         try:
-            return response_model.model_validate(json_obj)
+            return validate_structured_payload(json_obj, response_model)
         except ValidationError as exc_info:
             messages = f"{prompts.utils.fix_structured_response(json_obj, str(exc_info), response_model)}"
             response = self.query(messages)
             json_obj = parse_json(response) if response else None
-            return response_model.model_validate(json_obj)
+            return validate_structured_payload(json_obj, response_model)
 
     @retry(
         stop=stop_after_attempt(LLM_RETRY_ATTEMPTS),
@@ -219,6 +245,8 @@ class AIInference:
                 try:
                     return self._complete(messages)
                 except LLMRequestTimeout as exc:
+                    if getattr(exc, "stop_fallback", False):
+                        raise
                     last = exc
                     logger.warning("LLM timeout on %s, trying fallback", model)
                     continue
@@ -256,7 +284,9 @@ class AIInference:
         self.usage["cached_tokens"] += int(number(details, "cached_tokens"))
         self.usage["cost_usd"] += cost
         content = response.choices[0].message.content or ""
-        logger.debug("LLM response %s: %s chars", self.completion_params["model"], len(content))
+        logger.debug(
+            "LLM response %s: %s chars", self.completion_params["model"], len(content)
+        )
         return content
 
 

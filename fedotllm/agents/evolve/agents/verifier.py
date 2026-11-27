@@ -189,13 +189,22 @@ def _linked_contract_context(checkout: Path, file_path: str, line: int) -> str:
     if initial is None:
         return ""
     tree, _ = initial
-    owners = [n for n in ast.walk(tree) if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-              and n.lineno <= line <= n.end_lineno]
+    owners = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and n.lineno <= line <= n.end_lineno
+    ]
     if not owners:
         return ""
     target = min(owners, key=lambda n: n.end_lineno - n.lineno)
-    requested_methods = {n.attr for n in ast.walk(target) if isinstance(n, ast.Attribute)
-                         and isinstance(n.value, ast.Name) and n.value.id == "self"}
+    requested_methods = {
+        n.attr
+        for n in ast.walk(target)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "self"
+    }
 
     def resolve(path, name, depth):
         if depth > 3 or len(seen) >= 8 or (str(path), name) in seen:
@@ -204,14 +213,25 @@ def _linked_contract_context(checkout: Path, file_path: str, line: int) -> str:
         if loaded is None:
             return
         module, lines = loaded
-        node = next((n for n in module.body if isinstance(n, ast.ClassDef) and n.name == name), None)
+        node = next(
+            (n for n in module.body if isinstance(n, ast.ClassDef) and n.name == name),
+            None,
+        )
         if node is None:
             for imp in module.body:
-                if not isinstance(imp, ast.ImportFrom) or imp.level or not (imp.module or "").startswith("fedot."):
+                if (
+                    not isinstance(imp, ast.ImportFrom)
+                    or imp.level
+                    or not (imp.module or "").startswith("fedot.")
+                ):
                     continue
                 for alias in imp.names:
                     if (alias.asname or alias.name) == name:
-                        resolve(root / (imp.module.replace(".", "/") + ".py"), alias.name, depth + 1)
+                        resolve(
+                            root / (imp.module.replace(".", "/") + ".py"),
+                            alias.name,
+                            depth + 1,
+                        )
             return
         seen.add((str(path), name))
         identity = f"{path.relative_to(root)}:{node.lineno} ({name}, resolved import/base reference)"
@@ -220,25 +240,40 @@ def _linked_contract_context(checkout: Path, file_path: str, line: int) -> str:
         else:
             chosen = [node.lineno - 1]
             for member in node.body:
-                if (isinstance(member, (ast.AnnAssign, ast.Assign))
-                    or isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant)
+                if (
+                    isinstance(member, (ast.AnnAssign, ast.Assign))
+                    or isinstance(member, ast.Expr)
+                    and isinstance(member.value, ast.Constant)
                     or isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and member.name in requested_methods | {"__init__"}):
+                    and member.name in requested_methods | {"__init__"}
+                ):
                     chosen.extend(range(member.lineno - 1, member.end_lineno))
         rendered = "\n".join(f"{i + 1}|{lines[i]}" for i in sorted(set(chosen)))
-        chunks.append(identity + "\n" + rendered[:4_000] +
-                      ("\n[truncated; missing portions are not evidence]" if len(rendered) > 4_000 else ""))
+        chunks.append(
+            identity
+            + "\n"
+            + rendered[:4_000]
+            + (
+                "\n[truncated; missing portions are not evidence]"
+                if len(rendered) > 4_000
+                else ""
+            )
+        )
         for base in node.bases:
             if isinstance(base, ast.Name):
                 resolve(path, base.id, depth + 1)
 
     references = []
     if isinstance(target, (ast.FunctionDef, ast.AsyncFunctionDef)) and target.returns:
-        references.extend(n.id for n in ast.walk(target.returns) if isinstance(n, ast.Name))
+        references.extend(
+            n.id for n in ast.walk(target.returns) if isinstance(n, ast.Name)
+        )
     for owner in owners:
         if isinstance(owner, ast.ClassDef):
             references.extend(b.id for b in owner.bases if isinstance(b, ast.Name))
-    references.extend(sorted({n.id for n in ast.walk(target) if isinstance(n, ast.Name)}))
+    references.extend(
+        sorted({n.id for n in ast.walk(target) if isinstance(n, ast.Name)})
+    )
     for name in dict.fromkeys(references):
         resolve(root / file_path, name, 0)
     return "\n\n".join(chunks)[:14_000]
@@ -259,9 +294,7 @@ def _audit_contract_support(
     unsupported precondition cannot be promoted into a correctness finding.
     """
 
-    symbol, source, docs = _target_contract_context(
-        checkout, lead.file_path, lead.line
-    )
+    symbol, source, docs = _target_contract_context(checkout, lead.file_path, lead.line)
     if not source:
         return ContractSupportAudit(
             verdict="inconclusive",
@@ -305,7 +338,7 @@ Reproduction code:
 
 Controller-observed stock execution (an earlier setup failure does not prove the
 claimed invariant was violated; never trust comments saying an API is valid):
-{stock_probe.output[-6_000:] if stock_probe is not None else '<not supplied; contract-only audit, not proof of reproduction>'}
+{stock_probe.output[-6_000:] if stock_probe is not None else "<not supplied; contract-only audit, not proof of reproduction>"}
 
 Exact target symbol:
 {source[:8_000]}
@@ -314,7 +347,7 @@ Repository documentation/docstrings:
 {docs[:8_000]}
 
 Resolved return/argument types and inherited runtime interfaces:
-{linked or '<no resolvable local type/base references>'}
+{linked or "<no resolvable local type/base references>"}
 
 Supplemental documentation search (check identity before using as evidence):
 {related_docs[:4_000]}
@@ -361,9 +394,14 @@ def verification_from_observed_crash(lead: MatchSite) -> VerificationResult | No
         ),
         "",
     )
-    if not crash or not frame_chain or not any(
-        item.startswith("workload operation") or item.startswith("runtime data flow")
-        for item in lead.evidence
+    if (
+        not crash
+        or not frame_chain
+        or not any(
+            item.startswith("workload operation")
+            or item.startswith("runtime data flow")
+            for item in lead.evidence
+        )
     ):
         return None
     return VerificationResult(
@@ -383,7 +421,9 @@ def verification_from_observed_crash(lead: MatchSite) -> VerificationResult | No
         current_approach=lead.mechanism or lead.why,
         proposed_approach=lead.proposed_change,
         generality=lead.expected_metric_effect,
-        risks=("the proposed site may be a downstream symptom rather than the root cause",),
+        risks=(
+            "the proposed site may be a downstream symptom rather than the root cause",
+        ),
     )
 
 
@@ -486,7 +526,9 @@ def _probe_is_meaningful(code: str) -> tuple[bool, str]:
     lowered = (code or "").lower()
     if "import fedot" not in lowered and "from fedot" not in lowered:
         return False, "probe must import FEDOT"
-    if any(token in lowered for token in ("monkeypatch", "unittest.mock", "mock.patch")):
+    if any(
+        token in lowered for token in ("monkeypatch", "unittest.mock", "mock.patch")
+    ):
         return False, "probe cannot mock runtime behavior"
     if re.search(r"\braise\s+AssertionError\b", code or ""):
         return False, "probe cannot raise AssertionError directly"
@@ -566,26 +608,23 @@ def _grounded_public_exception(
             "Fedot(",
         )
     )
+    stderr = (stock.stderr or "").replace("\\", "/")
+    terminal = next(
+        (line.strip() for line in reversed(stderr.splitlines()) if line.strip()),
+        "",
+    )
+    if terminal.startswith(
+        ("SyntaxError:", "NameError:", "ModuleNotFoundError:", "ImportError:")
+    ):
+        return False, f"likely probe setup failure: {terminal}"
     if not public_entry or "operation_implementations" in code:
         return False, "probe did not use a public FEDOT entry point"
     target = (proposal.file_path or "").strip().replace("\\", "/")
     if not target.startswith("fedot/") or not target.endswith(".py"):
         return False, "verify_bug did not identify a FEDOT runtime target"
-    stderr = (stock.stderr or "").replace("\\", "/")
     if target not in stderr:
         return False, "exception traceback did not reach the claimed runtime target"
-    terminal = next(
-        (line.strip() for line in reversed(stderr.splitlines()) if line.strip()),
-        "",
-    )
-    setup_failures = (
-        "SyntaxError:",
-        "NameError:",
-        "ModuleNotFoundError:",
-        "ImportError:",
-        "AttributeError:",
-    )
-    if terminal.startswith(setup_failures):
+    if terminal.startswith("AttributeError:"):
         return False, f"likely probe setup failure: {terminal}"
     if terminal.startswith("TypeError:") and any(
         marker in terminal
@@ -610,11 +649,15 @@ def verify_lead(
     correctness_only: bool = False,
 ) -> VerificationResult:
     if inference is None:
-        return VerificationResult("infrastructure_error", detail="verifier inference unavailable")
+        return VerificationResult(
+            "infrastructure_error", detail="verifier inference unavailable"
+        )
     base_context = context_from_lead(lead, checkout, max_chars=8_000)
     source_context = build_fedot_context(checkout, lead.file_path)
     if source_context is not None:
-        base_context += "\n\nFEDOT architecture context:\n" + source_context.render(max_chars=3_500)
+        base_context += "\n\nFEDOT architecture context:\n" + source_context.render(
+            max_chars=3_500
+        )
     tool_history: list[str] = []
     seen_tool_actions: set[tuple[str, str, str, int]] = set()
     seen_read_lines: dict[str, list[int]] = {}
@@ -624,11 +667,25 @@ def verify_lead(
     disproved_bug_claims: list[str] = []
     last_detail = "verification step budget exhausted"
     step = 0
-    step_budget = min(
-        MAX_VERIFY_STEPS,
-        max(1, int(max_model_calls)),
-    ) if max_model_calls is not None else MAX_VERIFY_STEPS
+    step_budget = (
+        min(
+            MAX_VERIFY_STEPS,
+            max(1, int(max_model_calls)),
+        )
+        if max_model_calls is not None
+        else MAX_VERIFY_STEPS
+    )
     probe_corrections = 0
+
+    def reserve_probe_correction() -> bool:
+        nonlocal probe_corrections, step_budget
+        limit = 1 if correctness_only else MAX_VERIFY_PROBE_CORRECTIONS
+        if probe_corrections >= limit:
+            return False
+        probe_corrections += 1
+        step_budget += 1
+        return True
+
     failed_quality_challenges = 0
     verdict_corrections = 0
     while step < step_budget:
@@ -636,15 +693,9 @@ def verify_lead(
         quality_challenge_turn = (
             provisional_quality is not None and quality_challenge_actions == 0
         )
-        final_verdict_turn = (
-            not quality_challenge_turn
-            and (
-                step == step_budget
-                or (
-                    provisional_quality is not None
-                    and quality_challenge_actions > 0
-                )
-            )
+        final_verdict_turn = not quality_challenge_turn and (
+            step == step_budget
+            or (provisional_quality is not None and quality_challenge_actions > 0)
         )
         prefix = (
             f"{_SYSTEM}\n\nStep {step}/{step_budget}.\n"
@@ -659,7 +710,7 @@ def verify_lead(
                 "\n\nThis is a bounded correctness check. Establish one public "
                 "functional contract with an executable reproduction, or reject it. "
                 "Do not propose a quality_hypothesis; metric alternatives use a "
-                "separate DEV path. At most three model calls are available."
+                "separate DEV path. Probe repair has one shared bounded correction turn."
             )
         if quality_challenge_turn:
             prompt += (
@@ -727,7 +778,9 @@ def verify_lead(
         }
         key = (
             action.value,
-            (parsed.file_path or parsed.query or parsed.symbol or parsed.test_node).strip(),
+            (
+                parsed.file_path or parsed.query or parsed.symbol or parsed.test_node
+            ).strip(),
             (parsed.run_code or "").strip(),
             int(parsed.line or 1),
         )
@@ -790,9 +843,9 @@ def verify_lead(
             )
             investigative_actions += 1
             if action in (VerificationAction.SYMBOL, VerificationAction.DOCS):
-                valid_quality_challenge = (
-                    bool(output.strip()) and not output.lstrip().startswith("<")
-                )
+                valid_quality_challenge = bool(
+                    output.strip()
+                ) and not output.lstrip().startswith("<")
         elif action is VerificationAction.READ:
             output = open_runtime(checkout, parsed.file_path, line=parsed.line)
             investigative_actions += 1
@@ -836,7 +889,9 @@ def verify_lead(
             if failed_quality_challenges >= MAX_QUALITY_CHALLENGE_FAILURES:
                 result = VerificationResult(
                     "inconclusive",
-                    claim=provisional_quality.claim if provisional_quality else lead.why,
+                    claim=provisional_quality.claim
+                    if provisional_quality
+                    else lead.why,
                     observed=output[:4_000],
                     detail=(
                         "post-hypothesis adversarial evidence failed twice; "
@@ -955,7 +1010,9 @@ def verify_lead(
             if valid and correctness_only:
                 try:
                     target_lead, resolved_target = resolve_verification_target(
-                        checkout, lead, file_path=parsed.file_path,
+                        checkout,
+                        lead,
+                        file_path=parsed.file_path,
                         line=parsed.line if "line" in parsed.model_fields_set else None,
                         symbol=parsed.symbol,
                     )
@@ -963,11 +1020,26 @@ def verify_lead(
                     valid, detail = False, f"unresolved verification target: {exc}"
             if not valid:
                 output = f"Probe rejected: {detail}"
+                repairable = (
+                    str(detail).startswith("probe syntax error")
+                    or detail == "probe must import FEDOT"
+                    or "symbol and source line disagree" in str(detail)
+                )
+                if repairable and reserve_probe_correction():
+                    output += (
+                        " The probe did not run. Return one corrected complete probe "
+                        "that imports FEDOT and names the enclosing symbol and source line."
+                    )
             else:
                 symbol = resolved_target.get("symbol", "")
-                trace_target = {"file_path": target_lead.file_path, "symbol": symbol} if symbol else None
+                trace_target = (
+                    {"file_path": target_lead.file_path, "symbol": symbol}
+                    if symbol
+                    else None
+                )
                 stock = run_fedot_snippet(
-                    checkout, parsed.reproduction_code,
+                    checkout,
+                    parsed.reproduction_code,
                     **({"trace_target": trace_target} if trace_target else {}),
                 )
                 asserted_failure = (
@@ -983,8 +1055,7 @@ def verify_lead(
                     detail = (
                         "probe did not execute the claimed target method; an earlier setup failure "
                         "or assertion about another component is not evidence for this lead. "
-                        "Use PipelineBuilder.add_node or PipelineNode with an operation name, "
-                        "not an unconfigured base Operation object"
+                        "Repair the setup and call the claimed method on the same object."
                     )
                 if reproduced:
                     evidence = list(filter(None, (parsed.why,)))
@@ -1021,8 +1092,21 @@ def verify_lead(
                             _write_verification(workspace, lead, result)
                             return result
                         if support_audit.verdict != "supported":
+                            if (
+                                support_audit.verdict == "inconclusive"
+                                and reserve_probe_correction()
+                            ):
+                                last_detail = (
+                                    f"Contract support was inconclusive: {support_audit.reason}. "
+                                    "Assert the failed behavior itself using the supported API. "
+                                    "Retrieve evidence for the precondition; do not assume it."
+                                )[:4_000]
+                                tool_history.append(last_detail)
+                                continue
                             result = VerificationResult(
-                                "rejected" if support_audit.verdict == "unsupported" else "inconclusive",
+                                "rejected"
+                                if support_audit.verdict == "unsupported"
+                                else "inconclusive",
                                 claim=parsed.claim or lead.why,
                                 expected=parsed.expected,
                                 observed=parsed.observed or stock.output,
@@ -1030,9 +1114,11 @@ def verify_lead(
                                 stock_probe=stock,
                                 evidence=tuple(support_audit.evidence),
                                 detail=(
-                                    ("unsupported public-contract precondition: "
-                                     if support_audit.verdict == "unsupported"
-                                     else "contract support inconclusive: ")
+                                    (
+                                        "unsupported public-contract precondition: "
+                                        if support_audit.verdict == "unsupported"
+                                        else "contract support inconclusive: "
+                                    )
                                     + support_audit.reason
                                 )[:1_000],
                             )
@@ -1054,7 +1140,13 @@ def verify_lead(
                     )
                     _write_verification(workspace, lead, result)
                     return result
-                if stock.status == "ok":
+                if (
+                    stock.status == "ok"
+                    and trace_target
+                    and stock.target_reached is not True
+                ):
+                    detail = "probe passed without executing the claimed target method"
+                elif stock.status == "ok":
                     detail = "stock satisfies the asserted healthy contract"
                     disproved_bug_claims.append(parsed.claim or lead.why)
                 elif stock.status != "runtime_error":
@@ -1065,12 +1157,21 @@ def verify_lead(
                         # Tell the model why the crash was not accepted as
                         # evidence (e.g. no public FEDOT entry point reached).
                         detail = f"{detail}: {exception_detail}"
-                    if (
-                        not correctness_only
-                        and probe_corrections < MAX_VERIFY_PROBE_CORRECTIONS
-                    ):
-                        probe_corrections += 1
-                        step_budget += 1
+                needs_correction = (
+                    trace_target
+                    and stock.target_reached is not True
+                    and stock.status in {"ok", "runtime_error"}
+                ) or (
+                    stock.status == "runtime_error"
+                    and "AssertionError" not in stock.stderr
+                )
+                correction_reserved = (
+                    bool(needs_correction) and reserve_probe_correction()
+                )
+                if correction_reserved:
+                    detail += (
+                        ". An extra correction turn has been reserved for this probe"
+                    )
                 probe_feedback = format_snippet_feedback(
                     checkout,
                     stock,
@@ -1081,13 +1182,15 @@ def verify_lead(
                     "correct the probe, classify a grounded quality_hypothesis, or reject.\n"
                     f"Probe status={stock.status}; output:\n{probe_feedback}"
                 )
-                if stock.status == "runtime_error" and "AssertionError" not in stock.stderr:
+                if (
+                    stock.status == "runtime_error"
+                    and "AssertionError" not in stock.stderr
+                ):
                     output += (
                         "\n\nIf a valid public operation call itself unexpectedly raised, "
                         "do not abandon that correctness finding. Put all input/setup "
                         "before the try block, catch only the tested public call into "
-                        "`caught`, then assert `caught is None`. An extra correction "
-                        "turn has been reserved for this probe. If setup or arguments "
+                        "`caught`, then assert `caught is None`. If setup or arguments "
                         "were invalid, retrieve the exact API and reject or correct it."
                     )
         elif not investigative:
@@ -1129,7 +1232,10 @@ def replay_reproduction(checkout: Path, verification: VerificationResult) -> dic
         "generality": verification.generality,
         "risks": list(verification.risks),
     }
-    if is_controller_observed_crash(verification) and not verification.reproduction_code:
+    if (
+        is_controller_observed_crash(verification)
+        and not verification.reproduction_code
+    ):
         return {
             "status": "verified_bug",
             "source": CONTROLLER_OBSERVED_CRASH,
@@ -1202,7 +1308,9 @@ def _write_verification(
         "expected": result.expected,
         "observed": result.observed,
         "reproduction_code": result.reproduction_code,
-        "stock_probe": None if result.stock_probe is None else result.stock_probe.__dict__,
+        "stock_probe": None
+        if result.stock_probe is None
+        else result.stock_probe.__dict__,
         "evidence": list(result.evidence),
         "detail": result.detail,
         "current_approach": result.current_approach,
@@ -1212,6 +1320,8 @@ def _write_verification(
         "risks": list(result.risks),
         "resolved_target": result.resolved_target,
     }
-    write_artifact(folder, "verification.json", json.dumps(payload, ensure_ascii=False, indent=2))
+    write_artifact(
+        folder, "verification.json", json.dumps(payload, ensure_ascii=False, indent=2)
+    )
     if result.reproduction_code:
         write_artifact(folder, "reproduction.py", result.reproduction_code)

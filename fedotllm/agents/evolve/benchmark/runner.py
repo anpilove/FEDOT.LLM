@@ -13,7 +13,10 @@ from fedotllm.agents.evolve.execution.checkout import (
     source_fingerprint,
 )
 from fedotllm.agents.evolve.evaluation.compare import compare_pack, protect_regression
-from fedotllm.agents.evolve.discovery.discover import default_parameter_leads, leads_from_scores
+from fedotllm.agents.evolve.discovery.discover import (
+    default_parameter_leads,
+    leads_from_scores,
+)
 from fedotllm.agents.evolve.agents.fixer import fix_lead
 from fedotllm.agents.evolve.evaluation.judge import (
     measure_fedot_tests,
@@ -53,7 +56,9 @@ _PCA_FILE = (
 _PCA_OLD = """        self.pca = PCA(**self.params.to_dict())
         self.number_of_features = None
 """
-_PCA_NEW = _PCA_OLD + """
+_PCA_NEW = (
+    _PCA_OLD
+    + """
     def fit(self, input_data: InputData) -> PCA:
         features = input_data.features
         if isinstance(features, pd.DataFrame):
@@ -116,17 +121,18 @@ _PCA_NEW = _PCA_OLD + """
         output_data.features_names = None
         return output_data
 """
+)
 
 _RF_DEFAULTS_FILE = "fedot/core/repository/data/default_operation_params.json"
-_RF_DEFAULTS_OLD = '''  "rf": {
+_RF_DEFAULTS_OLD = """  "rf": {
     "n_jobs": 1
   },
-'''
-_RF_DEFAULTS_NEW = '''  "rf": {
+"""
+_RF_DEFAULTS_NEW = """  "rf": {
     "n_jobs": 1,
     "min_samples_leaf": 2
   },
-'''
+"""
 
 _LAGGED_FILE = (
     "fedot/core/operations/evaluation/operation_implementations/"
@@ -371,13 +377,34 @@ def negative_controls() -> dict:
     protect = ("guard",)
     stock = {"lift": _score("lift", "ok", 0.80), "guard": _score("guard", "ok", 0.80)}
     packs = {
-        "no_op": {"lift": _score("lift", "ok", 0.80), "guard": _score("guard", "ok", 0.80)},
-        "inverse": {"lift": _score("lift", "ok", 0.70), "guard": _score("guard", "ok", 0.80)},
-        "neutral": {"lift": _score("lift", "ok", 0.805), "guard": _score("guard", "ok", 0.80)},
-        "regression": {"lift": _score("lift", "ok", 0.82), "guard": _score("guard", "ok", 0.70)},
-        "crash": {"lift": _score("lift", "crash", 0.5), "guard": _score("guard", "ok", 0.80)},
-        "timeout": {"lift": _score("lift", "timeout", float("nan")), "guard": _score("guard", "ok", 0.80)},
-        "invalid": {"lift": _score("lift", "invalid", float("nan")), "guard": _score("guard", "ok", 0.80)},
+        "no_op": {
+            "lift": _score("lift", "ok", 0.80),
+            "guard": _score("guard", "ok", 0.80),
+        },
+        "inverse": {
+            "lift": _score("lift", "ok", 0.70),
+            "guard": _score("guard", "ok", 0.80),
+        },
+        "neutral": {
+            "lift": _score("lift", "ok", 0.805),
+            "guard": _score("guard", "ok", 0.80),
+        },
+        "regression": {
+            "lift": _score("lift", "ok", 0.82),
+            "guard": _score("guard", "ok", 0.70),
+        },
+        "crash": {
+            "lift": _score("lift", "crash", 0.5),
+            "guard": _score("guard", "ok", 0.80),
+        },
+        "timeout": {
+            "lift": _score("lift", "timeout", float("nan")),
+            "guard": _score("guard", "ok", 0.80),
+        },
+        "invalid": {
+            "lift": _score("lift", "invalid", float("nan")),
+            "guard": _score("guard", "ok", 0.80),
+        },
     }
     rows = {}
     for name, patched in packs.items():
@@ -407,13 +434,19 @@ def _benchmark_verdict(
 
     # The frozen PCA case checks a known crash recovery against an absolute floor.
     recovered = patched.get(pca_task)
-    if recovered is None or recovered.status != "ok" or not math.isfinite(recovered.score):
+    if (
+        recovered is None
+        or recovered.status != "ok"
+        or not math.isfinite(recovered.score)
+    ):
         return Decision(False, "pca_crash_not_recovered", None)
     spec = load_task(pca_task)
     if recovered.score < spec.sentinel + spec.min_delta:
         return Decision(False, "pca_recovered_score_below_floor", None)
     deltas: dict[str, float | None] = {pca_task: None}
-    blocked = protect_regression(stock, patched, protect_ids=protect_ids, regressions=deltas)
+    blocked = protect_regression(
+        stock, patched, protect_ids=protect_ids, regressions=deltas
+    )
     if blocked is not None:
         return blocked
     return Decision(True, "pca_crash_recovered", None, deltas, correctness_keep=True)
@@ -460,7 +493,11 @@ def _judge_known_case(
             "ok": bool(dev.keep and final.keep),
             "case_id": candidate.candidate_id,
             "dev": {"keep": dev.keep, "reason": dev.reason, "delta": dev.target_delta},
-            "final": {"keep": final.keep, "reason": final.reason, "delta": final.target_delta},
+            "final": {
+                "keep": final.keep,
+                "reason": final.reason,
+                "delta": final.target_delta,
+            },
         }
     finally:
         discard_experiment_checkout(tree, workspace=workspace, source=source)
@@ -577,7 +614,9 @@ def benchmark_configuration(source: Path, workspace: Path) -> dict:
         applied = apply_patch(experiment, rf_leaf2_case())
         patched_hash = source_fingerprint(experiment) if applied else stock_hash
         if applied:
-            from fedotllm.agents.evolve.controller.campaign import compare_behavior_probe
+            from fedotllm.agents.evolve.controller.campaign import (
+                compare_behavior_probe,
+            )
 
             probe = compare_behavior_probe(
                 source,
@@ -685,13 +724,33 @@ def benchmark_configuration_search(source: Path, workspace: Path) -> dict:
             lift_ids=tasks,
             protect_ids=tasks,
         )
-        selected = outcome.trials[-1].get("variant") or {}
+        from fedotllm.agents.evolve.execution.checkout import snapshot_diff
+        from fedotllm.agents.evolve.execution.patch import candidate_diff
+
+        patch_path = workspace / "dev_candidate.patch"
+        patch_path.write_text(
+            candidate_diff(
+                outcome.experiment,
+                source,
+                outcome.candidate,
+                snapshot_diff_fn=snapshot_diff,
+            ).rstrip("\n")
+            + "\n",
+            encoding="utf-8",
+        )
+        selected_row = next(
+            row
+            for row in reversed(outcome.trials)
+            if row.get("candidate") == outcome.candidate.candidate_id
+            and row.get("stage") == "dev_keep"
+        )
+        selected = selected_row.get("variant") or {}
         checks = {
             "generated_without_canonical_patch": outcome.candidate.candidate_id.startswith(
                 "config-"
             ),
             "quick_dev_keep": bool(
-                (outcome.trials[-1].get("quick_decision") or {}).get("keep")
+                (selected_row.get("quick_decision") or {}).get("keep")
             ),
             "full_dev_keep": outcome.decision.keep,
             "behavior_changed": outcome.behavior_probe.get("status") == "changed",
@@ -703,6 +762,8 @@ def benchmark_configuration_search(source: Path, workspace: Path) -> dict:
             "component": "configuration-search",
             "checks": checks,
             "selected_variant": selected,
+            "dev_candidate_patch": str(patch_path),
+            "selection": "best passing DEV within the trial budget; FINAL is evaluation only",
             "candidate": outcome.candidate.candidate_id,
             "dev": asdict(outcome.decision),
             "final": asdict(final),
@@ -1157,7 +1218,9 @@ def run_component(
         payload["repeated_run_matches_previous"] = bool(
             previous is not None and old_comparable == comparable
         )
-        artifact.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+        artifact.write_text(
+            json.dumps(payload, indent=2, default=str), encoding="utf-8"
+        )
         return payload
     if component == "localization":
         return benchmark_localization(source, workspace)
@@ -1193,7 +1256,11 @@ def run_component(
         )
     verifier_client = verifier_inference or scout_inference or inference
     fixer_client = fixer_inference or inference
-    if component == "fixer" and fixer_client is not None and verifier_client is not None:
+    if (
+        component == "fixer"
+        and fixer_client is not None
+        and verifier_client is not None
+    ):
         return benchmark_fixer(
             source,
             workspace,

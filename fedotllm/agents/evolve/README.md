@@ -1,5 +1,7 @@
 # EvolveAgent
 
+[Объединение полезных PR и порядок ревью](../../../docs/evolve/pr-integration.md).
+
 EvolveAgent самостоятельно ищет улучшения в исходниках
 [FEDOT](https://github.com/aimclub/FEDOT), предлагает патчи и проверяет их
 на реальных задачах AutoML.

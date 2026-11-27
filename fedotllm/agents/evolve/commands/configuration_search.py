@@ -101,8 +101,23 @@ def generic_values(
     current: Any,
     *,
     classification: bool,
+    operation: str = "",
 ) -> list[tuple[Any, str]]:
     """Small general alternatives ordered from conservative to broader."""
+
+    if operation == "xgboost" and current is None:
+        if parameter == "reg_lambda":
+            return [
+                (2.0, "increase L2 above the unset default of 1"),
+                (10.0, "test stronger L2 above the unset default of 1"),
+            ]
+        if parameter == "learning_rate":
+            return [
+                (0.15, "slower updates than the unset default of 0.3"),
+                (0.6, "faster updates than the unset default of 0.3"),
+            ]
+        if parameter == "max_depth":
+            return [(4, "reduce depth below the unset default of 6")]
 
     if parameter == "min_samples_leaf" and current in (None, 1):
         return [
@@ -111,7 +126,12 @@ def generic_values(
         ]
     if parameter == "min_samples_split" and current in (None, 2):
         return [(4, "mild split regularization reduces fragile tiny partitions")]
-    if parameter in {"min_data_in_leaf", "min_child_weight"} and current in (None, 0, 1, 1.0):
+    if parameter in {"min_data_in_leaf", "min_child_weight"} and current in (
+        None,
+        0,
+        1,
+        1.0,
+    ):
         return [
             (2, "require minimal support for a learned leaf"),
             (4, "test stronger support for a learned leaf"),
@@ -143,18 +163,33 @@ def generic_values(
         ]
     if parameter == "max_features" and current == "sqrt":
         return [("log2", "test a nearby feature-subsampling regime")]
-    if parameter == "learning_rate" and isinstance(current, (int, float)) and current > 0:
+    if (
+        parameter == "learning_rate"
+        and isinstance(current, (int, float))
+        and current > 0
+    ):
         return [
-            (float(current) / 2.0, "slower updates may improve boosting generalization"),
-            (float(current) * 2.0, "faster updates test the opposing bias/variance tradeoff"),
+            (
+                float(current) / 2.0,
+                "slower updates may improve boosting generalization",
+            ),
+            (
+                float(current) * 2.0,
+                "faster updates test the opposing bias/variance tradeoff",
+            ),
         ]
     if parameter == "num_leaves" and isinstance(current, int) and current > 4:
         return [
             (max(4, current // 2), "reduce tree capacity to test variance control"),
-            (current * 2 + 1, "increase tree capacity to test the opposing bias mechanism"),
+            (
+                current * 2 + 1,
+                "increase tree capacity to test the opposing bias mechanism",
+            ),
         ]
     if parameter in {"colsample_bytree", "subsample"} and current in (None, 1, 1.0):
-        return [(0.8, "mild stochastic subsampling may improve ensemble generalization")]
+        return [
+            (0.8, "mild stochastic subsampling may improve ensemble generalization")
+        ]
     if parameter == "bagging_fraction" and isinstance(current, (int, float)):
         return [
             (0.7, "stronger row subsampling may reduce boosting variance"),
@@ -170,15 +205,26 @@ def generic_values(
     if parameter == "algorithm" and current == "parallel":
         return [("deflation", "test sequential independent-component extraction")]
     if parameter == "svd_solver" and current == "full":
-        return [("randomized", "test the stable truncated randomized decomposition path")]
+        return [
+            ("randomized", "test the stable truncated randomized decomposition path")
+        ]
     if parameter == "extra_trees" and current is False:
-        return [(True, "test randomized split thresholds as a variance-reduction alternative")]
+        return [
+            (
+                True,
+                "test randomized split thresholds as a variance-reduction alternative",
+            )
+        ]
     if parameter == "max_iter" and isinstance(current, int) and 0 < current < 2_000:
         return [(current * 2, "allow the iterative estimator more room to converge")]
     if parameter == "tol" and isinstance(current, (int, float)) and current > 0:
-        return [(float(current) / 10.0, "test a stricter numerical convergence tolerance")]
+        return [
+            (float(current) / 10.0, "test a stricter numerical convergence tolerance")
+        ]
     if parameter == "class_weight" and classification and current is None:
-        return [("balanced", "use training-label frequencies to correct class imbalance")]
+        return [
+            ("balanced", "use training-label frequencies to correct class imbalance")
+        ]
     return []
 
 
@@ -243,7 +289,10 @@ def propose_parameter_variants(
             tasks_by_operation.setdefault(operation, []).append(task_id)
     ordered = sorted(
         surfaces.values(),
-        key=lambda row: (-len(tasks_by_operation.get(row["operation"], ())), row["operation"]),
+        key=lambda row: (
+            -len(tasks_by_operation.get(row["operation"], ())),
+            row["operation"],
+        ),
     )
     variants: list[ParameterVariant] = []
     operations_with_variants = 0
@@ -272,6 +321,7 @@ def propose_parameter_variants(
                 parameter,
                 current,
                 classification=classification,
+                operation=operation,
             ):
                 if not _different(value, current):
                     continue
@@ -291,9 +341,8 @@ def propose_parameter_variants(
         if operation_variants:
             operations_with_variants += 1
             variants.extend(operation_variants)
-        if (
-            len(variants) >= max(1, max_total)
-            or operations_with_variants >= max(1, max_operations)
+        if len(variants) >= max(1, max_total) or operations_with_variants >= max(
+            1, max_operations
         ):
             break
     return variants[: max(1, max_total)]
@@ -308,7 +357,9 @@ def propose_parameter_bundles(
 
     grouped: dict[str, dict[str, list[ParameterVariant]]] = {}
     for variant in variants:
-        grouped.setdefault(variant.operation, {}).setdefault(variant.parameter, []).append(variant)
+        grouped.setdefault(variant.operation, {}).setdefault(
+            variant.parameter, []
+        ).append(variant)
 
     pair_order = (
         ("learning_rate", "num_leaves"),
@@ -318,13 +369,27 @@ def propose_parameter_bundles(
         ("colsample_bytree", "subsample"),
     )
 
-    def conservative(parameter: str, options: list[ParameterVariant]) -> ParameterVariant:
+    def conservative(
+        parameter: str, options: list[ParameterVariant]
+    ) -> ParameterVariant:
         if parameter in {"learning_rate", "num_leaves"}:
-            lower = [row for row in options if isinstance(row.value, (int, float)) and isinstance(row.current_value, (int, float)) and row.value < row.current_value]
+            lower = [
+                row
+                for row in options
+                if isinstance(row.value, (int, float))
+                and isinstance(row.current_value, (int, float))
+                and row.value < row.current_value
+            ]
             if lower:
                 return lower[0]
         if parameter == "min_child_samples":
-            higher = [row for row in options if isinstance(row.value, (int, float)) and isinstance(row.current_value, (int, float)) and row.value > row.current_value]
+            higher = [
+                row
+                for row in options
+                if isinstance(row.value, (int, float))
+                and isinstance(row.current_value, (int, float))
+                and row.value > row.current_value
+            ]
             if higher:
                 return higher[0]
         return options[0]
@@ -388,6 +453,60 @@ def schedule_parameter_variants(
 _REFINEMENT_MARKER = "execution-guided refinement"
 
 
+def spread_first_parameter_values(
+    variants: list[ParameterVariant | ParameterBundle],
+    prior_trials: list[dict] | None = None,
+) -> list[ParameterVariant | ParameterBundle]:
+    """Explore each parameter before second scales and historical refinements."""
+    first: list[ParameterVariant | ParameterBundle] = []
+    rest: list[ParameterVariant | ParameterBundle] = []
+    refinements: list[ParameterVariant | ParameterBundle] = []
+    seen: set[tuple[str, str]] = set()
+    for variant in variants:
+        if _REFINEMENT_MARKER in variant.rationale:
+            refinements.append(variant)
+        elif isinstance(variant, ParameterBundle):
+            first.append(variant)
+        else:
+            key = (variant.operation, variant.parameter)
+            (rest if key in seen else first).append(variant)
+            seen.add(key)
+    measured: set[tuple[str, str, str]] = set()
+    for trial in prior_trials or []:
+        if trial.get("stage") not in {
+            "quick_dev",
+            "full_dev",
+            "shadow_dev",
+            "dev_keep",
+            "dev_keep_not_better",
+        }:
+            continue
+        payload = trial.get("variant")
+        if not isinstance(payload, dict):
+            continue
+        for part in payload.get("variants") or [payload]:
+            if isinstance(part, dict) and "parameter" in part and "value" in part:
+                measured.add(
+                    (
+                        str(part.get("operation") or payload.get("operation") or ""),
+                        str(part["parameter"]),
+                        json.dumps(part["value"], sort_keys=True),
+                    )
+                )
+    ordered: list[ParameterVariant | ParameterBundle] = []
+    deferred: list[ParameterVariant | ParameterBundle] = []
+    for variant in [*first, *rest, *refinements]:
+        if isinstance(variant, ParameterBundle) and all(
+            (part.operation, part.parameter, json.dumps(part.value, sort_keys=True))
+            in measured
+            for part in variant.variants
+        ):
+            deferred.append(variant)
+        else:
+            ordered.append(variant)
+    return [*ordered, *deferred]
+
+
 def _refined_numeric_value(
     current: Any,
     selected: Any,
@@ -400,14 +519,21 @@ def _refined_numeric_value(
         or not isinstance(selected, (int, float))
     ):
         return None
-    if not all(math.isfinite(float(value)) and float(value) > 0 for value in (current, selected)):
+    if not all(
+        math.isfinite(float(value)) and float(value) > 0
+        for value in (current, selected)
+    ):
         return None
     value = float(current) + (float(selected) - float(current)) * fraction
     if isinstance(current, int) and isinstance(selected, int):
         refined: int | float = int(round(value))
     else:
         refined = round(value, 12)
-    if refined <= 0 or not _different(refined, current) or not _different(refined, selected):
+    if (
+        refined <= 0
+        or not _different(refined, current)
+        or not _different(refined, selected)
+    ):
         return None
     return refined
 
@@ -419,7 +545,9 @@ def refine_parameter_choice(
 
     if _REFINEMENT_MARKER in variant.rationale:
         return []
-    parts = list(variant.variants) if isinstance(variant, ParameterBundle) else [variant]
+    parts = (
+        list(variant.variants) if isinstance(variant, ParameterBundle) else [variant]
+    )
     refined: list[ParameterVariant | ParameterBundle] = []
     for position, part in enumerate(parts):
         for fraction, direction in (
@@ -453,7 +581,9 @@ def refine_parameter_choice(
     return refined
 
 
-def _variant_from_payload(payload: dict[str, Any]) -> ParameterVariant | ParameterBundle | None:
+def _variant_from_payload(
+    payload: dict[str, Any],
+) -> ParameterVariant | ParameterBundle | None:
     try:
         operation = str(payload["operation"])
         nested = payload.get("variants")
@@ -464,7 +594,9 @@ def _variant_from_payload(payload: dict[str, Any]) -> ParameterVariant | Paramet
                     parameter=str(row["parameter"]),
                     value=row.get("value"),
                     current_value=row.get("current_value"),
-                    rationale=str(row.get("rationale") or "historical configuration choice"),
+                    rationale=str(
+                        row.get("rationale") or "historical configuration choice"
+                    ),
                 )
                 for row in nested
                 if isinstance(row, dict)
@@ -474,14 +606,18 @@ def _variant_from_payload(payload: dict[str, Any]) -> ParameterVariant | Paramet
             return ParameterBundle(
                 operation=operation,
                 variants=parts,
-                rationale=str(payload.get("rationale") or "historical parameter bundle"),
+                rationale=str(
+                    payload.get("rationale") or "historical parameter bundle"
+                ),
             )
         return ParameterVariant(
             operation=operation,
             parameter=str(payload["parameter"]),
             value=payload.get("value"),
             current_value=payload.get("current_value"),
-            rationale=str(payload.get("rationale") or "historical configuration choice"),
+            rationale=str(
+                payload.get("rationale") or "historical configuration choice"
+            ),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -505,7 +641,9 @@ def _positive_near_miss(row: dict[str, Any]) -> float | None:
     return numeric
 
 
-def refinements_from_trials(trials: list[dict[str, Any]]) -> list[ParameterVariant | ParameterBundle]:
+def refinements_from_trials(
+    trials: list[dict[str, Any]],
+) -> list[ParameterVariant | ParameterBundle]:
     """Rank historical DEV near-misses and turn them into fresh local choices."""
 
     ranked: list[tuple[float, ParameterVariant | ParameterBundle]] = []
@@ -539,7 +677,7 @@ def _operation_block(text: str, operation: str) -> tuple[str, dict] | None:
 def _format_operation(operation: str, params: dict) -> str:
     encoded = json.dumps(params, ensure_ascii=False, indent=2, sort_keys=True)
     encoded = encoded.replace("\n", "\n  ")
-    return f'  {json.dumps(operation)}: {encoded}'
+    return f"  {json.dumps(operation)}: {encoded}"
 
 
 def candidate_for_variant(
@@ -552,19 +690,28 @@ def candidate_for_variant(
         payload = json.loads(text)
     except (OSError, json.JSONDecodeError):
         return None
-    parts = list(variant.variants) if isinstance(variant, ParameterBundle) else [variant]
+    parts = (
+        list(variant.variants) if isinstance(variant, ParameterBundle) else [variant]
+    )
     located = _operation_block(text, variant.operation)
     if located is None:
         params = {item.parameter: item.value for item in parts}
-        first_operation = next(iter(payload), None) if isinstance(payload, dict) else None
-        first = _operation_block(text, str(first_operation)) if first_operation else None
+        first_operation = (
+            next(iter(payload), None) if isinstance(payload, dict) else None
+        )
+        first = (
+            _operation_block(text, str(first_operation)) if first_operation else None
+        )
         if first is None:
             old_code = text
-            new_code = json.dumps(
-                {variant.operation: params},
-                ensure_ascii=False,
-                indent=2,
-            ) + "\n"
+            new_code = (
+                json.dumps(
+                    {variant.operation: params},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n"
+            )
         else:
             old_code, _first_params = first
             new_code = _format_operation(variant.operation, params) + ",\n" + old_code
@@ -665,268 +812,353 @@ def search_configuration_variants(
     from fedotllm.agents.evolve.controller.campaign import compare_behavior_probe
     from fedotllm.agents.evolve.execution.patch import apply_patch
 
+    if not parameter_surfaces(operation_hints, stock):
+        unmeasured = next(
+            (
+                task_id
+                for task_id in operation_hints
+                if task_id not in stock or stock[task_id].status != "ok"
+            ),
+            None,
+        )
+        if unmeasured is not None:
+            return ConfigurationSearchOutcome(
+                decision=Decision(
+                    False,
+                    f"configuration_stock_unmeasured {unmeasured}",
+                    None,
+                    infrastructure_error=True,
+                )
+            )
+
+    lift_operations = {
+        operation
+        for task_id in lift_ids
+        for operation in operation_hints.get(task_id, ())
+    }
+    proposal_hints = {
+        task_id: tuple(
+            operation for operation in operations if operation in lift_operations
+        )
+        for task_id, operations in operation_hints.items()
+    }
     # Build a deeper ordered queue than the per-campaign execution budget.
     # Durable duplicates are filtered below and must not prevent later
     # parameters of the same estimator from ever being reached.
     single_variants = propose_parameter_variants(
-        operation_hints,
+        proposal_hints,
         stock,
         problem_by_task=problem_by_task,
         max_operations=max_operations,
         # Keep enough alternatives behind the already-tried prefix of one
         # estimator.  Per-operation truncation must not recreate the same
         # durable-memory starvation at a smaller level.
-        max_variants_per_operation=max(16, max_trials * 4),
-        max_total=max(16, max_trials * max(2, max_operations)),
-    )
-    variants: list[ParameterVariant | ParameterBundle] = [
-        *refinements_from_trials(prior_trials or []),
-        *schedule_parameter_variants(
-            single_variants,
-            propose_parameter_bundles(single_variants),
+        max_variants_per_operation=max(len(_PARAMETER_PRIORITY) * 2, max_trials * 4),
+        max_total=max(
+            len(_PARAMETER_PRIORITY) * 2, max_trials * max(2, max_operations)
         ),
-    ]
+    )
+    variants = spread_first_parameter_values(
+        [
+            *(
+                variant
+                for variant in refinements_from_trials(prior_trials or [])
+                if variant.operation in lift_operations
+            ),
+            *schedule_parameter_variants(
+                single_variants,
+                propose_parameter_bundles(single_variants),
+            ),
+        ],
+        prior_trials=prior_trials,
+    )
     skipped = set(skip_patch_hashes or ())
     trials: list[dict] = []
+    best: ConfigurationSearchOutcome | None = None
     full_ids = tuple(dict.fromkeys((*lift_ids, *protect_ids)))
     last = Decision(False, "no_configuration_keep", None)
     evaluated_trials = 0
     queued_signatures = {
-        json.dumps(asdict(variant), sort_keys=True, default=str)
-        for variant in variants
+        json.dumps(asdict(variant), sort_keys=True, default=str) for variant in variants
     }
+
+    def discard_best() -> None:
+        if best is not None and best.experiment is not None:
+            discard_experiment_checkout(
+                best.experiment, workspace=workspace, source=source
+            )
+
     cursor = 0
     index = 0
-    while cursor < len(variants):
-        variant = variants[cursor]
-        cursor += 1
-        index += 1
-        candidate = candidate_for_variant(source, variant)
-        if candidate is None:
-            continue
-        patch_hash = normalized_patch_hash(candidate, source_hash)
-        if patch_hash in skipped:
-            row = {
-                "event": "configuration_trial",
-                "index": index,
-                "variant": asdict(variant),
-                "candidate": candidate.candidate_id,
-                "patch_hash": patch_hash,
-                "stage": "dedup",
-                "reason": "previously_evaluated_patch",
-            }
-            trials.append(row)
-            append_journal(workspace / "configuration_trials.jsonl", row)
-            continue
-        if evaluated_trials >= max(1, max_trials):
-            break
-        evaluated_trials += 1
-        skipped.add(patch_hash)
-        experiment = create_experiment_checkout(
-            source,
-            workspace,
-            run_id=run_id,
-            candidate_id=f"configuration-{index}-{candidate.candidate_id}",
-        )
-        keep_experiment = False
-        try:
-            diagnostics: list[str] = []
-            if not apply_patch(experiment, candidate, diagnostics=diagnostics):
-                last = Decision(False, "configuration_patch_invalid", None)
+    try:
+        while cursor < len(variants):
+            variant = variants[cursor]
+            cursor += 1
+            index += 1
+            candidate = candidate_for_variant(source, variant)
+            if candidate is None:
+                continue
+            patch_hash = normalized_patch_hash(candidate, source_hash)
+            if patch_hash in skipped:
                 row = {
                     "event": "configuration_trial",
                     "index": index,
                     "variant": asdict(variant),
                     "candidate": candidate.candidate_id,
                     "patch_hash": patch_hash,
-                    "stage": "patch",
-                    "reason": "; ".join(diagnostics),
+                    "stage": "dedup",
+                    "reason": "previously_evaluated_patch",
                 }
                 trials.append(row)
                 append_journal(workspace / "configuration_trials.jsonl", row)
                 continue
-            affected = tuple(
-                task_id
-                for task_id in full_ids
-                if variant.operation in operation_hints.get(task_id, ())
-            )
-            if not affected:
-                last = Decision(False, "configuration_no_affected_workload", None)
-                row = {
-                    "event": "configuration_trial",
-                    "index": index,
-                    "variant": asdict(variant),
-                    "candidate": candidate.candidate_id,
-                    "patch_hash": patch_hash,
-                    "stage": "scope",
-                    "reason": last.reason,
-                }
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                continue
-            quick_patched = measure_patched(
-                affected,
-                checkout=experiment,
-                split="dev",
-                seed=dev_seed,
-            )
-            quick_stock = {task_id: stock[task_id] for task_id in affected}
-            quick = verdict(
-                quick_stock,
-                quick_patched,
-                lift_ids=affected,
-                protect_ids=affected,
-            )
-            row = {
-                "event": "configuration_trial",
-                "index": index,
-                "variant": asdict(variant),
-                "candidate": candidate.candidate_id,
-                "patch_hash": patch_hash,
-                "stage": "quick_dev",
-                "quick_decision": asdict(quick),
-                "quick_scores": _score_rows(quick_patched),
-            }
-            if not quick.keep:
-                last = quick
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                if (
-                    quick.target_delta is not None
-                    and quick.target_delta > 0
-                    and str(quick.reason).startswith("target_delta")
-                ):
-                    fresh: list[ParameterVariant | ParameterBundle] = []
-                    for refined in refine_parameter_choice(variant):
-                        signature = json.dumps(asdict(refined), sort_keys=True, default=str)
-                        if signature in queued_signatures:
-                            continue
-                        queued_signatures.add(signature)
-                        fresh.append(refined)
-                    # Use DEV feedback immediately. Depth is bounded because a
-                    # refinement never refines another refinement.
-                    variants[cursor:cursor] = fresh
-                continue
-
-            full_patched = measure_patched(
-                full_ids,
-                checkout=experiment,
-                split="dev",
-                seed=dev_seed,
-            )
-            full = verdict(
-                stock,
-                full_patched,
-                lift_ids=lift_ids,
-                protect_ids=protect_ids,
-            )
-            row["stage"] = "full_dev"
-            row["full_decision"] = asdict(full)
-            row["full_scores"] = _score_rows(full_patched)
-            if not full.keep:
-                last = full
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                continue
-
-            # A model-seed confirmation still evaluates the same frozen DEV
-            # rows.  Reject a split-specific default before expensive pytest and
-            # before returning control to the outer campaign.  Keeping this
-            # check inside the queue means a SHADOW drop advances immediately to
-            # the next parameter variant instead of requiring another run.
-            shadow_stock = measure_stock(
-                affected,
-                checkout=source,
-                split="shadow",
-                seed=dev_seed,
-            )
-            shadow_patched = measure_patched(
-                affected,
-                checkout=experiment,
-                split="shadow",
-                seed=dev_seed,
-            )
-            shadow = verdict(
-                shadow_stock,
-                shadow_patched,
-                lift_ids=affected,
-                protect_ids=affected,
-            )
-            row["stage"] = "shadow_dev"
-            row["shadow_decision"] = asdict(shadow)
-            row["shadow_scores"] = _score_rows(shadow_patched)
-            if not shadow.keep:
-                last = shadow
-                row["reason"] = shadow.reason
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                continue
-
-            probe = compare_behavior_probe(
+            if evaluated_trials >= max(1, max_trials):
+                break
+            evaluated_trials += 1
+            skipped.add(patch_hash)
+            experiment = create_experiment_checkout(
                 source,
-                experiment,
-                configuration_probe_code(variant.operation),
+                workspace,
+                run_id=run_id,
+                candidate_id=f"configuration-{index}-{candidate.candidate_id}",
             )
-            row["behavior_probe"] = probe
-            if probe.get("status") != "changed":
-                last = Decision(False, f"behavior_probe_{probe.get('status')}", None)
-                row["stage"] = "behavior_probe"
-                row["reason"] = last.reason
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                continue
-
-            first_tests = normalize_test_result(measure_fedot_tests(experiment))
-            after_tests, blocked, test_attempts = confirm_candidate_tests(
-                baseline_tests,
-                experiment,
-                first=first_tests,
-                runner=measure_fedot_tests,
-            )
-            row["tests"] = asdict(after_tests)
-            row["test_attempts"] = [
-                {
-                    "status": item.status,
-                    "failed_nodes": sorted(item.failed_nodes),
-                    "duration_s": item.duration_s,
-                }
-                for item in test_attempts
-            ]
-            if blocked is not None:
-                last = blocked
-                row["stage"] = "tests"
-                row["reason"] = blocked.reason
-                trials.append(row)
-                append_journal(workspace / "configuration_trials.jsonl", row)
-                if blocked.infrastructure_error:
-                    return ConfigurationSearchOutcome(
-                        decision=blocked,
-                        tests=after_tests,
-                        trials=trials,
-                    )
-                continue
-
-            full.experiment_id = experiment.name
-            candidate.behavior_probe = configuration_probe_code(variant.operation)
-            row["stage"] = "dev_keep"
-            row["reason"] = full.reason
-            trials.append(row)
-            append_journal(workspace / "configuration_trials.jsonl", row)
-            keep_experiment = True
-            return ConfigurationSearchOutcome(
-                candidate=candidate,
-                experiment=experiment,
-                decision=full,
-                tests=after_tests,
-                patched=full_patched,
-                behavior_probe=probe,
-                trials=trials,
-            )
-        finally:
-            if not keep_experiment:
-                discard_experiment_checkout(
-                    experiment,
-                    workspace=workspace,
-                    source=source,
+            keep_experiment = False
+            try:
+                diagnostics: list[str] = []
+                if not apply_patch(experiment, candidate, diagnostics=diagnostics):
+                    last = Decision(False, "configuration_patch_invalid", None)
+                    row = {
+                        "event": "configuration_trial",
+                        "index": index,
+                        "variant": asdict(variant),
+                        "candidate": candidate.candidate_id,
+                        "patch_hash": patch_hash,
+                        "stage": "patch",
+                        "reason": "; ".join(diagnostics),
+                    }
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+                affected = tuple(
+                    task_id
+                    for task_id in full_ids
+                    if variant.operation in operation_hints.get(task_id, ())
                 )
-    return ConfigurationSearchOutcome(decision=last, trials=trials)
+                if not affected:
+                    last = Decision(False, "configuration_no_affected_workload", None)
+                    row = {
+                        "event": "configuration_trial",
+                        "index": index,
+                        "variant": asdict(variant),
+                        "candidate": candidate.candidate_id,
+                        "patch_hash": patch_hash,
+                        "stage": "scope",
+                        "reason": last.reason,
+                    }
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+                quick_patched = measure_patched(
+                    affected,
+                    checkout=experiment,
+                    split="dev",
+                    seed=dev_seed,
+                )
+                quick_stock = {task_id: stock[task_id] for task_id in affected}
+                quick = verdict(
+                    quick_stock,
+                    quick_patched,
+                    lift_ids=affected,
+                    protect_ids=affected,
+                )
+                row = {
+                    "event": "configuration_trial",
+                    "index": index,
+                    "variant": asdict(variant),
+                    "candidate": candidate.candidate_id,
+                    "patch_hash": patch_hash,
+                    "stage": "quick_dev",
+                    "quick_decision": asdict(quick),
+                    "quick_scores": _score_rows(quick_patched),
+                }
+                if not quick.keep:
+                    if quick.infrastructure_error:
+                        trials.append(row)
+                        append_journal(workspace / "configuration_trials.jsonl", row)
+                        discard_best()
+                        return ConfigurationSearchOutcome(decision=quick, trials=trials)
+                    last = quick
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    if (
+                        quick.target_delta is not None
+                        and quick.target_delta > 0
+                        and str(quick.reason).startswith("target_delta")
+                    ):
+                        fresh: list[ParameterVariant | ParameterBundle] = []
+                        for refined in refine_parameter_choice(variant):
+                            signature = json.dumps(
+                                asdict(refined), sort_keys=True, default=str
+                            )
+                            if signature in queued_signatures:
+                                continue
+                            queued_signatures.add(signature)
+                            fresh.append(refined)
+                        # Explore untried generic values before refining a near-miss.
+                        # A refinement never refines another refinement.
+                        variants.extend(fresh)
+                    continue
+
+                full_patched = measure_patched(
+                    full_ids,
+                    checkout=experiment,
+                    split="dev",
+                    seed=dev_seed,
+                )
+                full = verdict(
+                    stock,
+                    full_patched,
+                    lift_ids=lift_ids,
+                    protect_ids=protect_ids,
+                )
+                row["stage"] = "full_dev"
+                row["full_decision"] = asdict(full)
+                row["full_scores"] = _score_rows(full_patched)
+                if not full.keep:
+                    if full.infrastructure_error:
+                        trials.append(row)
+                        append_journal(workspace / "configuration_trials.jsonl", row)
+                        discard_best()
+                        return ConfigurationSearchOutcome(decision=full, trials=trials)
+                    last = full
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+
+                # A model-seed confirmation still evaluates the same frozen DEV
+                # rows.  Reject a split-specific default before expensive pytest and
+                # before returning control to the outer campaign.  Keeping this
+                # check inside the queue means a SHADOW drop advances immediately to
+                # the next parameter variant instead of requiring another run.
+                shadow_stock = measure_stock(
+                    affected,
+                    checkout=source,
+                    split="shadow",
+                    seed=dev_seed,
+                )
+                shadow_patched = measure_patched(
+                    affected,
+                    checkout=experiment,
+                    split="shadow",
+                    seed=dev_seed,
+                )
+                shadow = verdict(
+                    shadow_stock,
+                    shadow_patched,
+                    lift_ids=affected,
+                    protect_ids=affected,
+                )
+                row["stage"] = "shadow_dev"
+                row["shadow_decision"] = asdict(shadow)
+                row["shadow_scores"] = _score_rows(shadow_patched)
+                if not shadow.keep:
+                    if shadow.infrastructure_error:
+                        trials.append(row)
+                        append_journal(workspace / "configuration_trials.jsonl", row)
+                        discard_best()
+                        return ConfigurationSearchOutcome(
+                            decision=shadow, trials=trials
+                        )
+                    last = shadow
+                    row["reason"] = shadow.reason
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+
+                probe = compare_behavior_probe(
+                    source,
+                    experiment,
+                    configuration_probe_code(variant.operation),
+                )
+                row["behavior_probe"] = probe
+                if probe.get("status") != "changed":
+                    last = Decision(
+                        False, f"behavior_probe_{probe.get('status')}", None
+                    )
+                    row["stage"] = "behavior_probe"
+                    row["reason"] = last.reason
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+
+                first_tests = normalize_test_result(measure_fedot_tests(experiment))
+                after_tests, blocked, test_attempts = confirm_candidate_tests(
+                    baseline_tests,
+                    experiment,
+                    first=first_tests,
+                    runner=measure_fedot_tests,
+                )
+                row["tests"] = asdict(after_tests)
+                row["test_attempts"] = [
+                    {
+                        "status": item.status,
+                        "failed_nodes": sorted(item.failed_nodes),
+                        "duration_s": item.duration_s,
+                    }
+                    for item in test_attempts
+                ]
+                if blocked is not None:
+                    last = blocked
+                    row["stage"] = "tests"
+                    row["reason"] = blocked.reason
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    if blocked.infrastructure_error:
+                        discard_best()
+                        return ConfigurationSearchOutcome(
+                            decision=blocked,
+                            tests=after_tests,
+                            trials=trials,
+                        )
+                    continue
+
+                if best is not None and (
+                    full.target_delta is None
+                    or (
+                        best.decision.target_delta is not None
+                        and full.target_delta <= best.decision.target_delta
+                    )
+                ):
+                    row["stage"] = "dev_keep_not_better"
+                    row["reason"] = full.reason
+                    trials.append(row)
+                    append_journal(workspace / "configuration_trials.jsonl", row)
+                    continue
+                discard_best()
+                full.experiment_id = experiment.name
+                candidate.behavior_probe = configuration_probe_code(variant.operation)
+                row["stage"] = "dev_keep"
+                row["reason"] = full.reason
+                trials.append(row)
+                append_journal(workspace / "configuration_trials.jsonl", row)
+                keep_experiment = True
+                best = ConfigurationSearchOutcome(
+                    candidate=candidate,
+                    experiment=experiment,
+                    decision=full,
+                    tests=after_tests,
+                    patched=full_patched,
+                    behavior_probe=probe,
+                    trials=trials,
+                )
+            finally:
+                if not keep_experiment:
+                    discard_experiment_checkout(
+                        experiment,
+                        workspace=workspace,
+                        source=source,
+                    )
+    except BaseException:
+        discard_best()
+        raise
+    return best or ConfigurationSearchOutcome(decision=last, trials=trials)

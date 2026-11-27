@@ -42,6 +42,8 @@ Never return an unexecuted probe. A successful `run` with exactly one observatio
 accepted immediately. Every run_code is standalone and must repeat imports and setup.
 FEDOT implementation classes accept `OperationParameters`, not a raw `dict`; use
 `OperationParameters(key=value, ...)` for direct construction, or PipelineBuilder.
+Data-operation transform returns OutputData: read the transformed matrix from
+`out.predict`; `out.features` can still contain the input table.
 Do not inspect source text from the probe, import EvolveAgent evaluators, use mocks, or
 read benchmark data. Prefer PipelineBuilder/PipelineNode and valid InputData. Treat the
 runtime traceback and automatic API recovery below as ground truth."""
@@ -129,6 +131,32 @@ def repair_behavior_probe(
         ProbeProposal,
         stage="probe_builder",
         metadata={**(audit_metadata or {}), "tool_step": max_steps + 1, "final": True},
+    )
+    if parsed.action != "run" or not (parsed.run_code or "").strip():
+        return None
+    code = parsed.run_code.strip()
+    result = run_fedot_snippet(checkout, code)
+    if result.status == "ok" and _observation_count(result.stdout) == 1:
+        return code
+    # One correction keeps the frozen source proposal while repairing the probe.
+    correction_prompt = (
+        final_prompt
+        + f"\n\nFinal probe that failed:\n```python\n{code[:6_000]}\n```"
+        + "\n\nThe final probe did not produce one valid observation. "
+        "Return action=run with one corrected complete probe, or action=cannot_fix.\n"
+        + format_snippet_feedback(checkout, result, max_chars=6_000)
+    )
+    parsed, _ = capture_structured_create(
+        inference,
+        correction_prompt,
+        ProbeProposal,
+        stage="probe_builder",
+        metadata={
+            **(audit_metadata or {}),
+            "tool_step": max_steps + 2,
+            "final": True,
+            "correction": True,
+        },
     )
     if parsed.action != "run" or not (parsed.run_code or "").strip():
         return None
