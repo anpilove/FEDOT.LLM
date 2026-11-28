@@ -87,6 +87,7 @@ def run_confirmation(
             raise ValueError("confirmation requires its matching prepared workspace")
         recovered = _recover_accounting(store, ledger)
         candidate_ids = store.selection_revision_ids()
+        terminal_issue = store.terminal_dev_issue()
         calibration = calibrate_null(protocol, store.load_pairs("calibration", "r0"))
         journal = {row["revision_id"]: row for row in store.dev_journal()}
         if any(journal[key]["coverage"] != "complete" for key in candidate_ids):
@@ -96,6 +97,7 @@ def run_confirmation(
         if (
             protocol.can_confirm
             and protocol.portfolio is None
+            and terminal_issue is None
             and set(candidate_ids) != set(STUDY_REVISIONS)
         ):
             raise ValueError(
@@ -119,7 +121,8 @@ def run_confirmation(
                 protocol.mode,
                 protocol.study_id,
                 protocol.hash,
-                reason="no eligible DEV mechanism under the approved causal scope",
+                reason=terminal_issue
+                or "no eligible DEV mechanism under the approved causal scope",
                 work_kind=protocol.work_kind,
             )
         revisions = [store.load_revision(revision_id) for revision_id in candidate_ids]

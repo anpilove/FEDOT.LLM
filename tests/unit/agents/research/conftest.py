@@ -254,6 +254,9 @@ def scripted_provider(monkeypatch, request):
             diagnosis,
         ]
     scenario = getattr(request, "param", None)
+    if scenario == "invalid-diagnosis":
+        responses[2] = diagnosis | {"next_check": " "}
+        responses = responses[:3]
     if scenario in {"portfolio", "portfolio-empty", "portfolio-unchanged"}:
         responses[0]["claim_scope"] = "component"
         responses += [

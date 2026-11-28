@@ -218,6 +218,70 @@ def test_preparation_builds_two_real_revisions_then_seals(
     assert ledger.snapshot()["spent"]["requests"] == (8 if autonomous else 5)
 
 
+@pytest.mark.parametrize("scripted_provider", ["invalid-diagnosis"], indirect=True)
+@pytest.mark.parametrize("interrupt_before_seal", [False, True])
+def test_single_proposal_invalid_diagnosis_is_terminal(
+    study, scripted_provider, monkeypatch, request, interrupt_before_seal
+):
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from fedotllm.agents.evolve.research.confirmation_run import run_confirmation
+    from fedotllm.agents.evolve.research.development_run import (
+        prepare_study,
+        resume_study,
+    )
+
+    protocol, workspace, control_root = (
+        study["protocol"],
+        study["workspace"],
+        study["control_root"],
+    )
+    assert protocol.portfolio is None
+    scheduler = study["scheduler"]
+    if interrupt_before_seal:
+
+        def interrupt(self):
+            raise RuntimeError("interrupted after terminal DEV outcome")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(BudgetLedger, "seal_provider", interrupt)
+            with pytest.raises(
+                RuntimeError, match="interrupted after terminal DEV outcome"
+            ):
+                prepare_study(**study, client_factory=study_clients)
+        scheduler = SharedPairScheduler(2)
+        request.addfinalizer(scheduler.shutdown)
+    else:
+        seal = prepare_study(**study, client_factory=study_clients)
+
+    store = EvidenceStore.open_readonly(workspace, protocol, control_root=control_root)
+    ledger = BudgetLedger(control_root / "ledger", protocol)
+    assert store.dev_outcome("r1")["issue"] == "invalid_diagnosis"
+    assert store.dev_outcome("r1")["diagnosis"] is None
+    assert store.saved_revision("r2") is None
+    assert len(scripted_provider) == 3
+    spent = ledger.snapshot()["spent"]
+    assert (spent["requests"], spent["sides"]) == (3, 51)
+
+    monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
+    monkeypatch.setattr(runner, "profile_development", forbidden)
+    resumed = resume_study(
+        protocol, workspace, control_root, scheduler=scheduler, client_factory=forbidden
+    )
+    assert resumed == store.sealed_dev_digest()
+    if not interrupt_before_seal:
+        assert resumed == seal
+    assert store.selection_revision_ids() == ()
+    assert store.load_exposed() is None
+    first = run_confirmation(protocol, workspace, control_root, scheduler=scheduler)
+    assert (first.status, first.reason) == ("not_evaluated", "invalid_diagnosis")
+    assert (
+        run_confirmation(protocol, workspace, control_root, scheduler=scheduler)
+        == first
+    )
+    assert ledger.snapshot()["spent"] == spent
+    assert len(scripted_provider) == 3
+
+
 def test_preparation_refuses_partial_workspace_before_spending(study, monkeypatch):
     from fedotllm.agents.evolve.research.development_run import prepare_study
 

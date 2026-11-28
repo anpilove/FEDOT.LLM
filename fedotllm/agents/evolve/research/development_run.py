@@ -349,8 +349,6 @@ def _advance_proposal(
             )
             store.record_dev_outcome(revision_id, diagnosis=diagnosis)
         except (EmptyLLMResponse, ValidationError, InvalidDiagnosis):
-            if protocol.portfolio is None:
-                raise
             store.record_dev_outcome(revision_id, issue="invalid_diagnosis")
             return "invalid_diagnosis"
         except ProviderBudgetExceeded:
@@ -534,6 +532,12 @@ def prepare_study(
                     raise ValueError("sealed workspace lacks its durable provider seal")
                 store.recover_worker_accounting(ledger)
                 return seal
+            if store.terminal_dev_issue() is not None:
+                # A crash may leave the terminal outcome saved before either seal.
+                store.check_revision_recovery()
+                store.recover_worker_accounting(ledger)
+                ledger.seal_provider()
+                return store.seal_dev_memory()
         for binding in protocol.datasets:
             registry = runner.registry_for_case(protocol, binding, protocol.seeds[0])
             job_spec(binding.descriptor, registry=registry)

@@ -1942,11 +1942,23 @@ class EvidenceStore:
             raise ValueError("sealed DEV journal changed")
         return digest
 
+    def terminal_dev_issue(self):
+        return self._terminal_dev_issue(self._db.read())
+
+    def _terminal_dev_issue(self, state):
+        if self.protocol.portfolio is None and any(
+            row.get("issue") == "invalid_diagnosis" for row in state["journal"].values()
+        ):
+            return "invalid_diagnosis"
+        return None
+
     def _selection_ids(self, state):
         if self.protocol.portfolio:
             if not state["seal"]:
                 return ()
             return tuple(state["portfolio_resolution"]["selection_ids"])
+        if self._terminal_dev_issue(state):
+            return ()
         return tuple(sorted(state["revisions"]))
 
     def selection_revision_ids(self):
