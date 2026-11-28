@@ -155,6 +155,7 @@ def run_confirmation(
                 protocol.study_id,
                 protocol.hash,
                 reason="selection did not yield an eligible revision",
+                work_kind=protocol.work_kind,
             )
         if frozen is None:
             frozen = store.freeze(winner, store.selection_digest())

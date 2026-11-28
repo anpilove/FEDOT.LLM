@@ -47,17 +47,28 @@ def register(subparsers, *, default_presets):
                 type=Path,
                 help="Explicit immutable FEDOT checkout",
             )
-            cmd.add_argument(
-                "--file", required=True, help="Relative source path for the study"
-            )
+            cmd.add_argument("--file", help="Relative source path for the study")
             cmd.add_argument(
                 "--related-file",
                 action="append",
                 default=[],
                 help="Read an additional runtime module or JSON settings file; repeat for each file",
             )
-            cmd.add_argument("--line", required=True, type=int)
+            cmd.add_argument("--line", type=int)
+            cmd.add_argument(
+                "--paper",
+                action="append",
+                default=[],
+                help="Optional DOI, arXiv ID or URL (unread reference)",
+            )
             cmd.add_argument("--presets", default=default_presets)
+            cmd.add_argument(
+                "--paper-method",
+                action="append",
+                default=[],
+                type=Path,
+                help="JSON with reference, excerpt, provenance and applicability; supplied excerpt only",
+            )
 
 
 def _execute(args):
@@ -89,6 +100,11 @@ def _execute(args):
         }
         return {
             "study_id": protocol.study_id,
+            **(
+                {"work_kind": protocol.work_kind}
+                if protocol.work_kind is not None
+                else {}
+            ),
             "protocol_hash": protocol.hash,
             "proposal_id": store.checked_proposal_id(),
             "recorded_sides": {
@@ -122,6 +138,10 @@ def _execute(args):
                 file_path=args.file,
                 line=args.line,
                 related_files=args.related_file,
+                papers=[
+                    *args.paper,
+                    *(json.loads(path.read_text()) for path in args.paper_method),
+                ],
                 scheduler=scheduler,
                 client_factory=lambda: _stage_inferences(args.presets),
             )

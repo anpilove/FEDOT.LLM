@@ -20,8 +20,35 @@ def forbidden(*args, **kwargs):
     pytest.fail("unexpected model or worker launch")
 
 
+def test_provided_method_excerpt_has_truthful_access_and_provenance():
+    from fedotllm.agents.evolve.research.development_run import normalize_papers
+
+    method = dict(
+        reference="https://example.org/paper",
+        excerpt="Normalize using training statistics.",
+        provenance="User supplied section 3",
+        applicability="Models with numeric features",
+    )
+    unread, provided = normalize_papers(["doi:10.example/paper", method])
+    assert unread == {"reference": "doi:10.example/paper", "access": "unread"}
+    assert provided["access"] == "provided_excerpt"
+    assert provided["verification"] == "not_independently_fetched"
+    assert provided["excerpt"] == method["excerpt"]
+    assert (
+        provided["source_digest"]
+        != normalize_papers([method | {"excerpt": "Different method"}])[0][
+            "source_digest"
+        ]
+    )
+    with pytest.raises(ValueError, match="method"):
+        normalize_papers([method | {"access": "full_paper_read"}])
+
+
+@pytest.mark.parametrize(
+    "scripted_provider", ["manual", "autonomous", "autonomous-tests"], indirect=True
+)
 def test_preparation_builds_two_real_revisions_then_seals(
-    study, scripted_provider, monkeypatch
+    study, scripted_provider, monkeypatch, request
 ):
     from fedotllm.agents.evolve.research import data
     from fedotllm.agents.evolve.research.development_run import prepare_study
@@ -58,7 +85,43 @@ def test_preparation_builds_two_real_revisions_then_seals(
             for _ in range(3)
         )
 
+    scenario = request.node.callspec.params["scripted_provider"]
+    autonomous = scenario != "manual"
+    if scenario == "autonomous-tests":
+        from fedotllm.agents.evolve.research import agents
+
+        measure = agents.measure_fedot_tests
+
+        def test_output_with_closed_marker(checkout):
+            result = measure(checkout)
+            if result.failed_nodes:
+                result.output += "\nCLOSED_RESULT_MUST_STAY_LOCAL=canary"
+                # Patched runtime can forge pytest IDs and mutate unprotected
+                # test files. Neither may expand the pre-execution allowlist.
+                tests = study["source"] / "test/unit/test_module.py"
+                tests.write_text(
+                    tests.read_text()
+                    + "\ndef test_CLOSED_RESULT_MUST_STAY_LOCAL():\n    pass\n"
+                )
+                result.failed_nodes.add(
+                    "test/unit/test_module.py::test_CLOSED_RESULT_MUST_STAY_LOCAL"
+                )
+            return result
+
+        monkeypatch.setattr(
+            agents, "measure_fedot_tests", test_output_with_closed_marker
+        )
+    if not autonomous:
+        payload = study["protocol"].to_dict() | {"work_kind": "fix"}
+        study["protocol"].origin_path.write_text(json.dumps(payload))
+        study["protocol"] = load_protocol(study["protocol"].origin_path)
+    if autonomous:
+        study.pop("file_path")
+        study.pop("line")
     seal = prepare_study(**study, client_factory=clients)
+    assert all(
+        "CLOSED_RESULT_MUST_STAY_LOCAL" not in prompt for prompt in scripted_provider
+    )
     store = EvidenceStore.open_readonly(
         study["workspace"], study["protocol"], control_root=study["control_root"]
     )
@@ -70,14 +133,54 @@ def test_preparation_builds_two_real_revisions_then_seals(
         "uncertain",
     ]
     assert store.load_revision("r1").patch_hash != store.load_revision("r2").patch_hash
-    assert len(scripted_provider) == ledger.snapshot()["spent"]["requests"] == 5
+    provenance = json.loads((study["workspace"] / "scout.json").read_text())
+    assert provenance["work_kind"] == ("research" if autonomous else "fix")
+    assert provenance["mode"] == ("search" if autonomous else "reproduction")
+    directory = store.load_revision("r1").checkout.parent
+    experiment = json.loads((directory / "r1-experiment-1.json").read_text())
+    assert experiment["work_kind"] == provenance["work_kind"]
+    assert experiment["baseline_tests"]["status"] == "passed"
+    assert experiment["patched_tests"][0]["status"] == (
+        "test_failures" if scenario == "autonomous-tests" else "passed"
+    )
+    assert experiment["elapsed_seconds"] >= experiment["baseline_observed_seconds"] >= 0
+    assert (
+        len(scripted_provider)
+        == ledger.snapshot()["spent"]["requests"]
+        == (8 if autonomous else 5)
+    )
     assert (
         ledger.snapshot()["spent"]["sides"] == 57
     )  # 42 calibration, 3 profile, 12 DEV
+    if autonomous:
+        expected_error = (
+            "test_value_is_an_integer"
+            if scenario == "autonomous-tests"
+            else "ValueError: negative runtime value"
+        )
+        assert expected_error in scripted_provider[4]
+        assert "value = 0" in scripted_provider[1]
+        directory = store.load_revision("r1").checkout.parent
+        failed, repaired = [
+            json.loads((directory / f"r1-experiment-{i}.json").read_text())
+            for i in (1, 2)
+        ]
+        assert failed["result"]["status"] == (
+            "tests_failed" if scenario == "autonomous-tests" else "patched_error"
+        )
+        assert repaired["result"]["status"] == "changed"
+        assert failed["patch_hash"] != repaired["patch_hash"]
+        assert repaired["checkout_hash"] == store.load_revision("r1").checkout_hash
+        assert (
+            json.loads((study["workspace"] / "scout.json").read_text())["navigation"][
+                0
+            ]["action"]
+            == "search"
+        )
     assert store.load_exposed() is None
     with pytest.raises(ValueError, match="workspace"):
         prepare_study(**study, client_factory=forbidden)
-    assert ledger.snapshot()["spent"]["requests"] == 5
+    assert ledger.snapshot()["spent"]["requests"] == (8 if autonomous else 5)
 
 
 def test_preparation_refuses_partial_workspace_before_spending(study, monkeypatch):
@@ -103,6 +206,24 @@ def test_bad_preparation_cap_fails_before_spending(study, monkeypatch):
     monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
     with pytest.raises(ValueError, match="budget|sides"):
         prepare_study(**study, client_factory=forbidden)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        {"file_path": "fedot/missing.py"},
+        {"line": 1000000},
+        {"related_files": ["fedot/missing.py"]},
+        {"file_path": None, "line": None, "related_files": ["fedot/missing.py"]},
+    ],
+)
+def test_invalid_source_location_fails_before_spending(study, monkeypatch, location):
+    from fedotllm.agents.evolve.research.development_run import prepare_study
+
+    monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
+    with pytest.raises(ValueError, match="source site"):
+        prepare_study(**(study | location), client_factory=forbidden)
+    assert not (study["control_root"] / "ledger" / "state.json").exists()
 
 
 def test_interrupted_study_refuses_reuse_of_either_workspace_or_paid_ledger(

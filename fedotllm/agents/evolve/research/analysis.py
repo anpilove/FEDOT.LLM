@@ -295,6 +295,7 @@ def confirm_revision(protocol, frozen, calibration, observations):
             else None,
             reason=reason,
             proof_digest=proof_digest,
+            work_kind=protocol.work_kind,
         )
 
     if not isinstance(frozen, FrozenRevision) or not isinstance(
@@ -369,4 +370,6 @@ def confirm_revision(protocol, frozen, calibration, observations):
     }.get(assessment.signal)
     if assessment.signal == "gain":
         status = "confirmed" if protocol.can_confirm else "inconclusive"
+        if status == "confirmed" and protocol.work_kind == "fix":
+            status = "confirmed_fix"
     return decision(status, proof_digest=proof)

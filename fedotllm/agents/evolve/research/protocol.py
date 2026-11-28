@@ -360,9 +360,12 @@ class StudyProtocol(_Record):
     limits: BudgetLimits
     M: int
     origin_path: Path | None = dataclass_field(default=None, compare=False)
+    work_kind: str | None = dataclass_field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self):
         _integer(self.schema_version, "schema_version", 1)
+        if self.work_kind is not None:
+            _choice(self.work_kind, {"research", "fix"}, "work_kind")
         if self.schema_version != 1:
             raise ValueError("unsupported protocol schema_version")
         _choice(self.mode, {"research", "engineering"}, "mode")
@@ -495,6 +498,7 @@ class StudyProtocol(_Record):
         return {
             "study_id": self.study_id,
             "mode": self.mode,
+            "work_kind": self.work_kind,
             "protocol_hash": self.hash,
             "physical_sides": sides,
             "side_count": total,
@@ -688,21 +692,35 @@ class ResearchDecision(_Record):
     revision_id: str | None = None
     reason: str = ""
     proof_digest: str | None = None
+    work_kind: str | None = dataclass_field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self):
         _choice(
             self.status,
-            {"not_evaluated", "regressed", "confirmed", "no_effect", "inconclusive"},
+            {
+                "not_evaluated",
+                "regressed",
+                "confirmed",
+                "confirmed_fix",
+                "no_effect",
+                "inconclusive",
+            },
             "decision",
         )
         _choice(self.mode, {"research", "engineering"}, "mode")
+        if self.work_kind is not None:
+            _choice(self.work_kind, {"research", "fix"}, "work_kind")
+        if self.status == "confirmed" and self.work_kind == "fix":
+            raise ValueError("fix cannot confirm an algorithmic research improvement")
+        if self.status == "confirmed_fix" and self.work_kind != "fix":
+            raise ValueError("confirmed_fix requires fix work_kind")
         _text(self.study_id, "study_id")
         _digest(self.protocol_hash, "protocol_hash")
         _optional_text(self.revision_id, "revision_id")
         _string(self.reason, "reason")
         if self.proof_digest is not None:
             _digest(self.proof_digest, "proof_digest")
-        if self.mode == "engineering" and self.status == "confirmed":
+        if self.mode == "engineering" and self.status in {"confirmed", "confirmed_fix"}:
             raise ValueError("engineering cannot confirm scientific quality")
 
 

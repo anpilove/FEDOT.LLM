@@ -1,5 +1,6 @@
 """Prepare two revisions from calibrated DEV evidence and seal the study for selection."""
 
+import json
 from itertools import count
 
 from fedotllm.agents.evolve.model_contract import build_model_contract
@@ -10,10 +11,46 @@ from .analysis import assess_batch, assess_effects, calibrate_null
 from .budget import BudgetLedger, ProviderBudgetBridge, controller_lock
 from .data import prepare_data_contract
 from .evidence import EvidenceStore, export_dev_evidence
-from .protocol import BudgetAmount, ExperimentIdentity, _absolute_path, load_protocol
+from .protocol import (
+    BudgetAmount,
+    ExperimentIdentity,
+    _absolute_path,
+    canonical_digest,
+    load_protocol,
+)
 
 
-def _check_plan(protocol, scheduler):
+def normalize_papers(papers):
+    """Accept unread references or explicitly supplied method excerpts, without fetching."""
+    result = []
+    fields = {"reference", "excerpt", "provenance", "applicability"}
+    for item in papers:
+        if isinstance(item, str) and item.strip():
+            result.append({"reference": item, "access": "unread"})
+        elif (
+            isinstance(item, dict)
+            and item.keys() == fields
+            and all(
+                isinstance(value, str) and value.strip() and len(value) <= 12000
+                for value in item.values()
+            )
+        ):
+            result.append(
+                item
+                | {
+                    "access": "provided_excerpt",
+                    "verification": "not_independently_fetched",
+                    "source_digest": canonical_digest(item),
+                }
+            )
+        else:
+            raise ValueError(
+                "method source requires reference, excerpt, provenance and applicability"
+            )
+    return result
+
+
+def _check_plan(protocol, scheduler, *, autonomous=False):
     if not 1 <= scheduler.max_pairs <= protocol.profile.max_parallel_pairs:
         raise ValueError("scheduler exceeds the approved pair cap")
     limits = protocol.limits
@@ -48,7 +85,7 @@ def _check_plan(protocol, scheduler):
             "study side budget cannot cover the required checks and FINAL reserve"
         )
     if (
-        total.requests - final.requests < 5
+        total.requests - final.requests < 5 + int(autonomous)
         or total.usd_micros - final.usd_micros
         < limits.provider_attempt.max_cost_usd_micros
     ):
@@ -93,9 +130,10 @@ def _require_dev_baseline(protocol, evidence):
 
 
 def _build_portfolio(
-    protocol, source, workspace, source_context, run_args, client_factory
+    protocol, source, workspace, location, papers, run_args, client_factory
 ):
     store, ledger = run_args["store"], run_args["ledger"]
+    allowed_test_nodes = agents.snapshot_test_nodes(source)
     before = export_dev_evidence(store, protocol)
     _require_dev_baseline(protocol, before)
     scout, verifier, fixer = client_factory()
@@ -149,8 +187,46 @@ def _build_portfolio(
             / 1_000_000,
         ),
     ):
+        file_path, line, related_files = location
+        trace = []
+        study_context = dict(
+            profile=protocol.profile.to_dict(),
+            task_classes=sorted({b.descriptor.problem for b in protocol.datasets}),
+            metric_families=sorted({b.descriptor.metric for b in protocol.datasets}),
+            total_budget=limits.total.to_dict(),
+            final_reserve=limits.reserved_final.to_dict(),
+        )
+        if file_path is None:
+            stage = "discovery"
+            file_path, line, trace = agents.discover_site(
+                scout,
+                source,
+                before,
+                papers,
+                min(4, limits.total.requests - limits.reserved_final.requests - 5),
+                work_kind=protocol.work_kind,
+                study_context=study_context,
+            )
+        source_context = agents.collect_source_context(
+            source, file_path, line=line, related_files=related_files
+        )
+        provenance = dict(
+            mode="search" if trace else "reproduction",
+            work_kind=protocol.work_kind,
+            study_context=study_context,
+            file_path=file_path,
+            line=line,
+            navigation=trace,
+            papers=papers,
+            evidence_digest=before.hash,
+        )
+        (workspace / "scout.json").write_text(json.dumps(provenance, indent=2))
+        stage = "proposal"
         proposal = agents.propose_research(
-            inference=scout, source_context=source_context, evidence=before
+            inference=scout,
+            source_context=source_context,
+            evidence=before,
+            discovery=provenance,
         )
         store.record_proposal(proposal)
         proposal_id = proposal.proposal_id
@@ -166,6 +242,8 @@ def _build_portfolio(
                 inference=fixer,
                 evidence=evidence,
                 diagnosis=diagnosis,
+                work_kind=protocol.work_kind,
+                _allowed_test_nodes=allowed_test_nodes,
             )
             store.record_revision(revision)
             runner.evaluate_pairs(**run_args, revision=revision, role="dev")
@@ -187,8 +265,9 @@ def prepare_study(
     workspace,
     control_root,
     *,
-    file_path,
-    line,
+    file_path=None,
+    line=None,
+    papers=(),
     related_files=(),
     scheduler,
     client_factory,
@@ -214,11 +293,20 @@ def prepare_study(
             raise ValueError(
                 "development requires a new empty workspace; cannot replay partial work"
             )
-        _check_plan(protocol, scheduler)
+        _check_plan(protocol, scheduler, autonomous=file_path is None)
         control = runner.stock_control_revision(protocol, source)
-        source_context = agents.collect_source_context(
-            source, file_path, line=line, related_files=related_files
-        )
+        if (file_path is None) != (line is None):
+            raise ValueError("--file and --line must be supplied together")
+        # Reject invalid reproduction input before any worker or provider spending.
+        # The context is opened again after DEV so the proposal binds current bytes.
+        if file_path is not None:
+            agents.collect_source_context(
+                source, file_path, line=line, related_files=related_files
+            )
+        else:
+            for related in related_files:
+                agents.collect_source_context(source, related, line=1)
+        papers = normalize_papers(papers)
         ledger = BudgetLedger(control_root / "ledger", protocol)
         if ledger.snapshot()["tickets"]:
             raise ValueError("development requires an unused budget ledger")
@@ -234,7 +322,13 @@ def prepare_study(
             calibrate_null(protocol, store.load_pairs("calibration", "r0"))
             runner.profile_development(**args, source=source)
             return _build_portfolio(
-                protocol, source, workspace, source_context, args, client_factory
+                protocol,
+                source,
+                workspace,
+                (file_path, line, related_files),
+                papers,
+                args,
+                client_factory,
             )
         except BaseException as error:
             # A failed scheduler group can return while other workers are still

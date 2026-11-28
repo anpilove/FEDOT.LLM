@@ -152,6 +152,7 @@ def study(tmp_path, protocol_payload, monkeypatch):
     from tests.unit.agents.research.test_evidence import install_external_worker
     from tests.unit.agents.research.test_runner import runner_case
 
+    protocol_payload["work_kind"] = "research"
     protocol_payload["datasets"] = [
         b
         for b in protocol_payload["datasets"]
@@ -193,7 +194,7 @@ def study(tmp_path, protocol_payload, monkeypatch):
 
 
 @pytest.fixture
-def scripted_provider(monkeypatch):
+def scripted_provider(monkeypatch, request):
     from types import SimpleNamespace
     from fedotllm import llm
 
@@ -235,6 +236,20 @@ def scripted_provider(monkeypatch):
                 line=1,
             ),
             diagnosis,
+        ]
+    if getattr(request, "param", None) in {"autonomous", "autonomous-tests"}:
+        responses[1]["behavior_probe"] = (
+            "from fedot.module import value\n"
+            "if value < 0: raise ValueError('negative runtime value')\n"
+            "print('EVOLVE_OBSERVATION=' + str(value))"
+        )
+        broken = (
+            "value = 'broken'" if request.param == "autonomous-tests" else "value = -1"
+        )
+        responses.insert(1, responses[1] | {"new_code": broken})
+        responses[:0] = [
+            dict(action="search", query="value ="),
+            dict(action="open", file_path="fedot/module.py", line=1),
         ]
     prompts = []
 

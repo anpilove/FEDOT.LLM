@@ -48,6 +48,26 @@ def test_json_order_does_not_change_hash_but_values_do(protocol_payload, tmp_pat
     )
 
 
+def test_work_kind_is_frozen_without_relabeling_legacy_protocols(
+    protocol_payload, tmp_path
+):
+    legacy = load_protocol(write_payload(protocol_payload, tmp_path))
+    assert "work_kind" not in legacy.to_dict()
+    research = load_protocol(
+        write_payload(protocol_payload | {"work_kind": "research"}, tmp_path)
+    )
+    fix = load_protocol(
+        write_payload(protocol_payload | {"work_kind": "fix"}, tmp_path)
+    )
+    assert len({legacy.hash, research.hash, fix.hash}) == 3
+    assert research.plan()["work_kind"] == "research"
+    assert fix.plan()["work_kind"] == "fix"
+    with pytest.raises(ValueError, match="work_kind"):
+        load_protocol(
+            write_payload(protocol_payload | {"work_kind": "reproduction"}, tmp_path)
+        )
+
+
 def test_same_source_cannot_hide_behind_another_role(protocol_payload, tmp_path):
     protocol_payload["datasets"][-1]["group_id"] = protocol_payload["datasets"][0][
         "group_id"

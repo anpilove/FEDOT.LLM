@@ -372,8 +372,8 @@ def confirmation_factory(matrix_factory, tmp_path):
 
     base, make = matrix_factory
 
-    def setup(mode="research", delta=0.02):
-        protocol = replace(base, mode=mode)
+    def setup(mode="research", delta=0.02, work_kind=None):
+        protocol = replace(base, mode=mode, work_kind=work_kind)
 
         def bind(rows, token=None):
             result = []
@@ -429,6 +429,19 @@ def test_confirmation_statuses_and_engineering_gate(confirmation_factory):
         assert confirm_revision(p, f, c, r).status == expected
     p, f, c, r = confirmation_factory(mode="engineering")
     assert confirm_revision(p, f, c, r).status != "confirmed"
+
+
+def test_confirmed_fix_is_separate_from_research_success(confirmation_factory):
+    from fedotllm.agents.evolve.research.analysis import confirm_revision
+
+    protocol, frozen, calibration, rows = confirmation_factory(work_kind="fix")
+    result = confirm_revision(protocol, frozen, calibration, rows)
+    assert result.status == "confirmed_fix"
+    assert result.to_dict()["work_kind"] == "fix"
+    protocol, frozen, calibration, rows = confirmation_factory(work_kind="research")
+    result = confirm_revision(protocol, frozen, calibration, rows)
+    assert result.status == "confirmed"
+    assert result.to_dict()["work_kind"] == "research"
 
 
 @pytest.mark.parametrize(

@@ -57,6 +57,33 @@ def scripted_client(response):
     return client, messages
 
 
+def test_discovery_recovers_invalid_open_inside_navigation_budget(
+    tmp_path, dev_evidence
+):
+    from fedotllm.agents.evolve.research.agents import discover_site
+
+    (tmp_path / "fedot").mkdir()
+    (tmp_path / "fedot/module.py").write_text("value = 0\n")
+    client, prompts = scripted_client({})
+    steps = iter(
+        [
+            {"action": "open", "file_path": "fedot/missing.py", "line": 1},
+            {"action": "open", "file_path": "fedot/module.py", "line": 1},
+        ]
+    )
+
+    def complete(prompt):
+        prompts.append(prompt)
+        return json.dumps(next(steps))
+
+    client._complete = complete
+    path, line, trace = discover_site(client, tmp_path, dev_evidence, [], 2)
+    assert (path, line) == ("fedot/module.py", 1)
+    assert trace[0]["error"] == "invalid_runtime_site"
+    assert "invalid_runtime_site" in str(prompts[1])
+    assert len(prompts) == 2
+
+
 def test_analyze_dev_binds_model_diagnosis_to_checked_evidence(proposal, dev_evidence):
     from fedotllm.agents.evolve.research.agents import analyze_dev
 
