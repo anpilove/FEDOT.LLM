@@ -140,19 +140,31 @@ def test_native_counter_observes_fast_changed_branch_only(tmp_path):
 
 def test_lazy_module_execution_cannot_attest_to_an_unrun_method(tmp_path):
     source = "fedot/lazy.py"
-    module = compile(
+    text = (
         "config = 2\n"
+        "lookup = tuple(\n"
+        "    x for x in range(8)\n"
+        "    if x > 3\n"
+        ")\n"
         "class Composed:\n"
-        "    default = 3\n"
+        "    default = tuple(\n"
+        "        x for x in range(8)\n"
+        "        if x > 3\n"
+        "    )\n"
         "    def mechanism(self):\n"
-        "        return self.default + config\n",
-        str(tmp_path / source),
-        "exec",
+        "        return tuple(\n"
+        "            x for x in self.default\n"
+        "            if x > 5\n"
+        "        )\n"
     )
-    counts = {source: {"1": 0, "3": 0, "5": 0}}
+    path = tmp_path / source
+    path.parent.mkdir()
+    path.write_text(text, encoding="utf-8")
+    module = compile(text, str(path), "exec")
+    counts = {source: dict.fromkeys(("1", "4", "9", "14"), 0)}
     namespace = {}
     with python_line_trace.count_native_lines(tmp_path, counts):
         exec(module, namespace)
-        assert counts == {source: {"1": 0, "3": 0, "5": 0}}
-        assert namespace["Composed"]().mechanism() == 5
-    assert counts == {source: {"1": 0, "3": 0, "5": 1}}
+        assert not any(counts[source].values())
+        assert namespace["Composed"]().mechanism() == (6, 7)
+    assert {line for line, hits in counts[source].items() if hits} == {"14"}

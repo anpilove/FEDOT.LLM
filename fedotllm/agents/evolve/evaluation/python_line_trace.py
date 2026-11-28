@@ -221,18 +221,32 @@ def python_line_samples_from_environment(*, output_dir=None, interval_seconds=No
     )
 
 
+def _function_body_codes(source: str, filename: str) -> Iterator[CodeType]:
+    pending = [(compile(source, filename, "exec", dont_inherit=True), False)]
+    while pending:
+        code, in_function = pending.pop()
+        # Named optimized code starts a def body. Synthetic code inherits its
+        # lexical scope, and unoptimized module/class code resets that scope.
+        in_function = bool(code.co_flags & CO_OPTIMIZED) and (
+            code.co_name.isidentifier() or in_function
+        )
+        if in_function:
+            yield code
+        pending.extend(
+            (child, in_function)
+            for child in code.co_consts
+            if isinstance(child, CodeType)
+        )
+
+
 def executable_body_lines(source: str, filename: str) -> set[int]:
     """Return Python function-body line locations, excluding declaration lines."""
-    codes = [compile(source, filename, "exec", dont_inherit=True)]
-    lines = set()
-    while codes:
-        code = codes.pop()
-        codes.extend(item for item in code.co_consts if isinstance(item, CodeType))
-        if code.co_flags & CO_OPTIMIZED:
-            lines.update(
-                line for _, line in findlinestarts(code) if line > code.co_firstlineno
-            )
-    return lines
+    return {
+        line
+        for code in _function_body_codes(source, filename)
+        for _, line in findlinestarts(code)
+        if line > code.co_firstlineno
+    }
 
 
 @contextmanager
@@ -242,11 +256,18 @@ def count_native_lines(source_root, counts):
     This scope covers the calling thread and newly started Python threads.
     Processes without the hook and native frames are outside the observation.
     """
-    if not counts:
+    by_filename = {}
+    for name, hits in (counts or {}).items():
+        if hits:
+            path = Path(source_root) / name
+            filename = str(path)
+            body_codes = set(
+                _function_body_codes(path.read_text(encoding="utf-8"), filename)
+            )
+            by_filename[filename] = (body_codes, hits)
+    if not by_filename:
         yield
         return
-    by_filename = {str(Path(source_root) / path): hits for path, hits in counts.items()}
-    known = {}
     active = True
     lock = threading.Lock()
 
@@ -254,12 +275,11 @@ def count_native_lines(source_root, counts):
         if not active or event != "call":
             return None
         code = frame.f_code
-        if not code.co_flags & CO_OPTIMIZED:
+        target = by_filename.get(code.co_filename)
+        if target is None:
             return None
-        if code not in known:
-            known[code] = by_filename.get(code.co_filename)
-        hits = known[code]
-        if hits is None:
+        body_codes, hits = target
+        if code not in body_codes:
             return None
 
         def trace_line(current, event, _arg):

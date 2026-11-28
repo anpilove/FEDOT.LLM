@@ -722,9 +722,26 @@ def test_changed_line_targets_exclude_import_and_definition_sites(tmp_path):
     from types import SimpleNamespace
     from fedotllm.agents.evolve.research.runner import revision_trace_targets
 
+    template = (
+        "import {module}\n"
+        "LOOKUP = tuple(\n"
+        "    x for x in range(8)\n"
+        "    if x > {limit}\n"
+        ")\n"
+        "class Evaluation:\n"
+        "    DEFAULT = tuple(\n"
+        "        x for x in range(8)\n"
+        "        if x > {limit}\n"
+        "    )\n"
+        "    async def {name}(self):\n"
+        "        return tuple(\n"
+        "            x for x in self.DEFAULT\n"
+        "            if x > {limit}\n"
+        "        )\n"
+    )
     files = {
-        "stock": "import math\ndef original():\n    return 0\n",
-        "patch": "import time\ndef changed():\n    return 1\n",
+        "stock": template.format(module="math", name="original", limit=3),
+        "patch": template.format(module="time", name="changed", limit=5),
     }
     for side, text in files.items():
         (tmp_path / side / "fedot").mkdir(parents=True)
@@ -735,4 +752,4 @@ def test_changed_line_targets_exclude_import_and_definition_sites(tmp_path):
         candidate=SimpleNamespace(edits=[SimpleNamespace(file_path="fedot/module.py")]),
     )
     for side in files:
-        assert revision_trace_targets(revision, side) == {"fedot/module.py": [3]}
+        assert revision_trace_targets(revision, side) == {"fedot/module.py": [14]}
