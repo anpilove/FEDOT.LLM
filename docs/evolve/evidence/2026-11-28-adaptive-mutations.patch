@@ -1,0 +1,41 @@
+--- a/fedot/api/api_utils/api_params_repository.py
++++ b/fedot/api/api_utils/api_params_repository.py
+@@ -1,6 +1,8 @@
+ import datetime
+ from typing import Sequence
+ 
++from golem.core.optimisers.adaptive.operator_agent import MutationAgentTypeEnum
++from golem.core.optimisers.genetic.operators.crossover import CrossoverTypesEnum
+ from golem.core.optimisers.genetic.operators.inheritance import GeneticSchemeTypesEnum
+ from golem.core.optimisers.genetic.operators.mutation import MutationTypesEnum
+ 
+@@ -66,6 +68,7 @@
+             use_input_preprocessing=True,
+             use_auto_preprocessing=False,
+             use_meta_rules=False,
++            adaptive_mutation_type='bandit',
+             cache_dir=default_fedot_data_dir(),
+             keep_history=True,
+             history_dir=default_fedot_data_dir(),
+@@ -120,6 +123,21 @@
+         if params.get('genetic_scheme') == 'steady_state':
+             gp_algorithm_params['genetic_scheme_type'] = GeneticSchemeTypesEnum.steady_state
+ 
++        # Adaptive operator selection reuses the existing GOLEM MultiArmedBanditAgent via
++        # ``GPAlgorithmParameters.adaptive_mutation_type`` (no duplicate controller). It is the
++        # default policy; users may opt out explicitly with 'default' or 'random'. Only the
++        # learning-based adaptive agents require crossover to be disabled so that fitness
++        # changes depend solely on the chosen mutation (GOLEM contract).
++        adaptive_mutation_type = params.get('adaptive_mutation_type')
++        if adaptive_mutation_type:
++            if isinstance(adaptive_mutation_type, str):
++                adaptive_mutation_type = MutationAgentTypeEnum[adaptive_mutation_type]
++            gp_algorithm_params['adaptive_mutation_type'] = adaptive_mutation_type
++            if adaptive_mutation_type in (MutationAgentTypeEnum.bandit,
++                                          MutationAgentTypeEnum.contextual_bandit,
++                                          MutationAgentTypeEnum.neural_bandit):
++                gp_algorithm_params['crossover_types'] = (CrossoverTypesEnum.none,)
++
+         gp_algorithm_params['mutation_types'] = ApiParamsRepository._get_default_mutations(self.task_type, params)
+         gp_algorithm_params['seed'] = params['seed']
+         return gp_algorithm_params
