@@ -11,13 +11,24 @@ from dataclasses import asdict
 from pathlib import Path
 
 from fedotllm.log import logger
-from fedotllm.agents.evolve.execution.checkout import resolve_fedot_src, source_commit, source_fingerprint
+from fedotllm.agents.evolve.execution.checkout import (
+    resolve_fedot_src,
+    source_commit,
+    source_fingerprint,
+)
 from fedotllm.agents.evolve.evaluation.compare import compare_pack
-from fedotllm.agents.evolve.discovery.discover import pytest_failure_excerpt, pytest_snapshot
+from fedotllm.agents.evolve.discovery.discover import (
+    pytest_failure_excerpt,
+    pytest_snapshot,
+)
 from fedotllm.agents.evolve.evaluation.eval import run_patched, run_stock
 from fedotllm.agents.evolve.execution.guard import repo_root
 from fedotllm.agents.evolve.storage.journal import write_json_atomic
-from fedotllm.agents.evolve.evaluation.tasks import coverage_task_limit, hidden_exam, load_task
+from fedotllm.agents.evolve.evaluation.tasks import (
+    coverage_task_limit,
+    hidden_exam,
+    load_task,
+)
 from fedotllm.agents.evolve.types import Decision, MatchSite, ScoreResult, TestResult
 from fedotllm.agents.evolve.evaluation.test_contracts import run_with_test_repairs
 
@@ -98,7 +109,9 @@ def measure_fedot_tests(checkout: Path) -> TestResult:
     """FEDOT unit tests after a patch. Not an agent hunt signal."""
 
     # Discovery may stop early, acceptance must compare complete suites.
-    return run_with_test_repairs(checkout, lambda tree: pytest_snapshot(tree, maxfail=0))
+    return run_with_test_repairs(
+        checkout, lambda tree: pytest_snapshot(tree, maxfail=0)
+    )
 
 
 def _baseline_test_fingerprint(checkout: Path) -> str:
@@ -108,7 +121,11 @@ def _baseline_test_fingerprint(checkout: Path) -> str:
     digest = hashlib.sha256()
     digest.update(Path(__file__).with_name("test_contracts.py").read_bytes())
     evolve = Path(__file__).resolve().parents[1]
-    for relative in ("evaluation/judge.py", "discovery/signals.py", "execution/process.py"):
+    for relative in (
+        "evaluation/judge.py",
+        "discovery/signals.py",
+        "execution/process.py",
+    ):
         digest.update((evolve / relative).read_bytes())
     digest.update(source_fingerprint(checkout).encode())
     digest.update(source_commit(checkout).encode())
@@ -141,6 +158,19 @@ def _baseline_test_fingerprint(checkout: Path) -> str:
     return digest.hexdigest()
 
 
+def encode_test_result(result: TestResult) -> dict:
+    payload = asdict(result)
+    payload["failed_nodes"] = sorted(result.failed_nodes)
+    return payload
+
+
+def decode_test_result(payload: dict) -> TestResult:
+    result = dict(payload)
+    result["failed_nodes"] = set(result.get("failed_nodes") or ())
+    result["leads"] = [MatchSite(**item) for item in result.get("leads") or ()]
+    return TestResult(**result)
+
+
 def measure_baseline_fedot_tests(checkout: Path, *, runner=None) -> TestResult:
     """Cache only immutable stock pytest, never a patched candidate result."""
 
@@ -157,21 +187,16 @@ def measure_baseline_fedot_tests(checkout: Path, *, runner=None) -> TestResult:
         try:
             payload = json.loads(cache_file.read_text(encoding="utf-8"))
             if payload.get("fingerprint") == fingerprint:
-                result = dict(payload["result"])
-                result["failed_nodes"] = set(result.get("failed_nodes") or ())
-                result["leads"] = [
-                    item if isinstance(item, MatchSite) else MatchSite(**item)
-                    for item in result.get("leads") or ()
-                ]
-                return TestResult(**result)
+                return decode_test_result(payload["result"])
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
     run_tests = runner or measure_fedot_tests
     result = normalize_test_result(run_tests(checkout))
     if use_cache and result.completed:
-        payload = asdict(result)
-        payload["failed_nodes"] = sorted(result.failed_nodes)
-        write_json_atomic(cache_file, {"fingerprint": fingerprint, "result": payload})
+        write_json_atomic(
+            cache_file,
+            {"fingerprint": fingerprint, "result": encode_test_result(result)},
+        )
     return result
 
 

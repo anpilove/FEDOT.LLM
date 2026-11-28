@@ -66,24 +66,28 @@ def sealed(campaign):
     return campaign
 
 
+@pytest.mark.parametrize("interrupt_at", [1, 6])
 def test_confirm_runs_selection_and_final_once_then_revalidates_proof(
-    sealed, monkeypatch, capsys
+    sealed, monkeypatch, capsys, interrupt_at
 ):
     from fedotllm.agents.evolve.__main__ import main
     from fedotllm.agents.evolve.research.confirmation_run import run_confirmation
 
-    store, ledger, _, scheduler = sealed
+    store, ledger, _, _ = sealed
     protocol = store.protocol
 
     def confirm():
-        return run_confirmation(
-            protocol, store.workspace, store.control_root, scheduler=scheduler
-        )
+        scheduler = SharedPairScheduler(1)
+        try:
+            return run_confirmation(
+                protocol, store.workspace, store.control_root, scheduler=scheduler
+            )
+        finally:
+            scheduler.shutdown()
 
     starts = ledger.snapshot()["physical_starts"]
-    # Interrupt after the native parent's last FINAL acknowledgement but before
-    # it admits the witness or reconciles its budget ticket.
-    remaining = 6
+    # Interrupt after the first or last FINAL acknowledgment, before admission.
+    remaining = interrupt_at
     lock = Lock()
     original = EvidenceStore.record_side
 
@@ -100,14 +104,18 @@ def test_confirm_runs_selection_and_final_once_then_revalidates_proof(
         scoped.setattr(EvidenceStore, "record_side", interrupt_last)
         with pytest.raises(RuntimeError, match="interrupted"):
             confirm()
-    assert store.load_exposed().revision.revision_id == "r1"
-    assert ledger.snapshot()["physical_starts"] == starts + 18
+    exposure = store.load_exposed()
+    assert exposure.revision.revision_id == "r1"
+    assert ledger.snapshot()["physical_starts"] == starts + 12 + interrupt_at
 
     def forbidden(*args, **kwargs):
         pytest.fail("replay started a worker")
 
-    monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
+    if interrupt_at == 6:
+        monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
     first = confirm()
+    assert store.load_exposed() == exposure
+    monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
     assert (
         first.revision_id == "r1"
         and first.proof_digest
@@ -259,3 +267,80 @@ def test_final_concurrent_reservations_must_fit_before_exposure(sealed, monkeypa
     finally:
         parallel.shutdown()
     assert store.load_exposed() is None
+
+
+@pytest.mark.parametrize(
+    "point",
+    [
+        "reserve",
+        "plan_side",
+        "start",
+        "acknowledge_side",
+        "record_side",
+        "reconcile",
+        "worker_return",
+    ],
+)
+def test_dev_side_recovery_uses_only_authenticated_work(campaign, monkeypatch, point):
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+
+    store, ledger, source, _ = campaign
+    worker = fedot_quality.run_worker
+    calls, used_nonce = [], []
+
+    def external(*args, **kwargs):
+        result = worker(*args, **kwargs)
+        cmd = args[0]
+        from pathlib import Path
+
+        spec = json.loads(Path(cmd[cmd.index("--spec-json") + 1]).read_text())
+        calls.append(spec["worker_invocation_id"])
+        return result
+
+    monkeypatch.setattr(fedot_quality, "run_worker", external)
+    owner = {
+        "reserve": ledger,
+        "plan_side": store,
+        "start": ledger,
+        "acknowledge_side": store,
+        "record_side": store,
+        "reconcile": ledger,
+        "worker_return": fedot_quality,
+    }[point]
+    attr = "run_worker" if point == "worker_return" else point
+    original = getattr(owner, attr)
+
+    def interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        if point == "plan_side":
+            used_nonce.append(kwargs["worker_paths"]["worker_invocation_id"])
+        raise RuntimeError("failpoint")
+
+    def profile():
+        scheduler = SharedPairScheduler(1)
+        try:
+            runner.profile_development(
+                protocol=store.protocol,
+                source=source,
+                scheduler=scheduler,
+                ledger=ledger,
+                store=store,
+            )
+        finally:
+            scheduler.shutdown()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(owner, attr, interrupt)
+        with pytest.raises(RuntimeError, match="failpoint"):
+            profile()
+    if point in ("start", "worker_return"):
+        with pytest.raises(ValueError, match="ambiguous worker"):
+            profile()
+        assert len(calls) == int(point == "worker_return")
+        assert ledger.snapshot()["physical_starts"] == 1
+        return
+    profile()
+    assert len(calls) == len(set(calls)) == 3
+    assert not used_nonce or calls[0] == used_nonce[0]
+    assert ledger.snapshot()["physical_starts"] == 3
+    assert len(store.checked_dev_baseline_results()) == 3

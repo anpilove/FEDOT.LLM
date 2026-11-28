@@ -145,7 +145,7 @@ def identity_factory(protocol_file):
 
 
 @pytest.fixture
-def study(tmp_path, protocol_payload, monkeypatch):
+def study(tmp_path, protocol_payload, monkeypatch, request):
     from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
     from fedotllm.agents.evolve.execution.checkout import source_fingerprint
     from tests.unit.agents.research.data_utils import bind_protocol, prepared_fold
@@ -153,11 +153,23 @@ def study(tmp_path, protocol_payload, monkeypatch):
     from tests.unit.agents.research.test_runner import runner_case
 
     protocol_payload["work_kind"] = "research"
+    portfolio = getattr(request, "param", None) == "portfolio"
+    if portfolio:
+        protocol_payload["M"] = 4
+        protocol_payload["portfolio"] = {
+            "proposals": 2,
+            "revisions_per_proposal": 2,
+            "selection": 1,
+        }
+    calibration_groups = 9 if portfolio else 7
     protocol_payload["datasets"] = [
         b
         for b in protocol_payload["datasets"]
         if b["dataset_id"].endswith("-0")
-        or (b["role"] == "calibration" and int(b["dataset_id"].split("-")[-1]) < 7)
+        or (
+            b["role"] == "calibration"
+            and int(b["dataset_id"].split("-")[-1]) < calibration_groups
+        )
     ]
     protocol_payload["limits"]["provider_attempt"] = {
         "max_output_tokens": 8000,
@@ -235,6 +247,14 @@ def scripted_provider(monkeypatch, request):
                 symbol="",
                 line=1,
             ),
+            diagnosis,
+        ]
+    if getattr(request, "param", None) == "portfolio":
+        responses += [
+            responses[0] | {"hypothesis": "A larger value changes output"},
+            responses[1] | {"new_code": "value = 3"},
+            diagnosis,
+            responses[3] | {"new_code": "value = 4"},
             diagnosis,
         ]
     if getattr(request, "param", None) in {"autonomous", "autonomous-tests"}:

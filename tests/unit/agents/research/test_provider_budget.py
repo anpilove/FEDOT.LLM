@@ -376,3 +376,84 @@ def test_existing_unknown_wrapper_is_not_assumed_one_provider_attempt(
         with bridge:
             pass
     assert client._complete is existing
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["none", "after_reserve", "after_start", "after_response", "unknown_cost"],
+)
+def test_reopens_paid_structured_response_without_transport(
+    tmp_path, protocol_file, identity_factory, client, monkeypatch, failure
+):
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        answer: int
+
+    calls = []
+
+    def transport(**params):
+        calls.append(params["caching"])
+        response = _response({} if failure == "unknown_cost" else {"cost": 0.000002})
+        response.id = "gen-original"
+        response.choices[0].message.content = '{"answer": 7}'
+        return response
+
+    monkeypatch.setattr(llm.litellm, "completion", transport)
+    ledger, bridge = _bridge(tmp_path, protocol_file, identity_factory, client)
+    boundary = {
+        "after_reserve": "reserve",
+        "after_start": "start",
+        "after_response": "publish_provider_response",
+    }.get(failure)
+    if boundary:
+        original = getattr(ledger, boundary)
+
+        def interrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ledger, boundary, interrupt)
+            with bridge, pytest.raises(KeyboardInterrupt):
+                client.create("hello", Answer)
+    else:
+        with bridge:
+            assert client.create("hello", Answer).answer == 7
+
+    ledger, bridge = _bridge(tmp_path, protocol_file, identity_factory, client)
+    if failure == "after_start":
+        with pytest.raises(budget.ProviderAttemptUnknown):
+            ledger.check_provider_recovery()
+        with bridge, pytest.raises(budget.ProviderAttemptUnknown):
+            client.create("hello", Answer)
+        assert calls == []
+        return
+    with bridge:
+        assert client.create("hello", Answer).answer == 7
+    assert calls == [False]
+    snapshot = ledger.snapshot()
+    assert snapshot["physical_starts"] == 1
+    assert snapshot["spent"]["usd_micros"] == (0 if failure == "unknown_cost" else 2)
+    assert snapshot["reserved"]["usd_micros"] == (
+        100 if failure == "unknown_cost" else 0
+    )
+    assert "gen-original" in next((ledger.root / "provider").glob("*.json")).read_text()
+
+    _, bridge = _bridge(tmp_path, protocol_file, identity_factory, client)
+    with bridge, pytest.raises(budget.LedgerError, match="configuration differs"):
+        client.create("changed prompt", Answer)
+    assert calls == [False]
+
+
+def test_provider_seal_blocks_new_physical_requests(
+    tmp_path, protocol_file, identity_factory, client, monkeypatch
+):
+    ledger, bridge = _bridge(tmp_path, protocol_file, identity_factory, client)
+    monkeypatch.setattr(
+        llm.litellm, "completion", lambda **_: pytest.fail("provider called")
+    )
+    ledger.seal_provider()
+    with bridge, pytest.raises(budget.TicketStateError, match="sealed"):
+        client.query("hello")
+    assert ledger.snapshot()["physical_starts"] == 0

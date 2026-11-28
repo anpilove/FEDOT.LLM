@@ -26,6 +26,7 @@ from fedotllm.agents.evolve.research.protocol import (
     BudgetAmount,
     ExperimentIdentity,
     PairedObservation,
+    Receipt,
     Revision,
 )
 
@@ -200,8 +201,12 @@ def _run_side(
     ledger,
     store,
     queue_seconds,
+    recovered,
 ):
     identity = _identity(protocol, revision, binding, seed, side, stage)
+    saved = recovered.get(identity.hash)
+    if isinstance(saved, Receipt):
+        return saved
     registry = registry_for_case(protocol, binding, seed)
     checkout = revision.source_checkout if side == "stock" else revision.checkout
     if source_fingerprint(checkout) != identity.checkout_hash:
@@ -210,13 +215,16 @@ def _run_side(
         identity,
         BudgetAmount(sides=1, worker_seconds=protocol.profile.watchdog_seconds),
     )
-    paths = create_worker_artifact_plan(
-        binding.descriptor.task_id,
-        side,
-        revision.proposal_id,
-        identity.attempt,
-        artifact_root=store.workspace / "attempts",
-    )
+    if saved is None:
+        paths = create_worker_artifact_plan(
+            binding.descriptor.task_id,
+            side,
+            revision.proposal_id,
+            identity.attempt,
+            artifact_root=store.workspace / "attempts",
+        )
+    else:
+        paths, queue_seconds = saved["paths"], saved["queue_seconds"]
     trace_targets = store.plan_side(
         identity, worker_paths=paths, ticket=ticket, queue_seconds=queue_seconds
     )
@@ -258,7 +266,9 @@ def _cases(protocol, role):
     return cases
 
 
-def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
+def evaluate_pairs(
+    *, protocol, revision, role, scheduler, ledger, store, recovered=None
+):
     protocol.check_scientific_roster()
     store.check_lineage()
     if role == "final":
@@ -282,6 +292,8 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
         )
     if scheduler.max_pairs > protocol.profile.max_parallel_pairs:
         raise ValueError("scheduler exceeds protocol pair cap")
+    if recovered is None:
+        recovered = store.recover_worker_accounting(ledger)
     # Hash rank fixes a balanced order across the roster before any outcome.
     roster = _cases(protocol, role)
     ranked = sorted(
@@ -293,19 +305,23 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
         )
         for index, (binding, seed) in enumerate(ranked)
     }
+    complete, pending = {}, []
+    for binding, seed in roster:
+        sides = [
+            recovered.get(_identity(protocol, revision, binding, seed, side, role).hash)
+            for side in ("stock", "patch")
+        ]
+        if all(isinstance(side, Receipt) for side in sides):
+            complete[binding.dataset_id, seed] = PairedObservation(*sides)
+        else:
+            pending.append((binding, seed))
     contracts = {
         binding.dataset_id: prepare_data_contract(protocol, binding)
-        for binding in protocol.datasets
-        if binding.role == role
+        for binding in dict.fromkeys(binding for binding, _ in pending)
     }
     cases = [
-        (
-            binding,
-            seed,
-            contracts[binding.dataset_id],
-            orders[binding.dataset_id, seed],
-        )
-        for binding, seed in roster
+        (binding, seed, contracts[binding.dataset_id], orders[binding.dataset_id, seed])
+        for binding, seed in pending
     ]
     submitted = time.monotonic()
 
@@ -325,25 +341,34 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
                 ledger,
                 store,
                 queue_seconds,
+                recovered,
             )
         return PairedObservation(stock=sides["stock"], patch=sides["patch"])
 
-    return tuple(scheduler.run_group(cases, run_one))
+    if cases:
+        complete.update(
+            ((pair.stock.identity.dataset_id, pair.stock.identity.seed), pair)
+            for pair in scheduler.run_group(cases, run_one)
+        )
+    return tuple(complete[binding.dataset_id, seed] for binding, seed in roster)
 
 
-def profile_development(*, protocol, source, scheduler, ledger, store):
+def profile_development(*, protocol, source, scheduler, ledger, store, recovered=None):
     protocol.check_scientific_roster()
     store.check_lineage()
     revision = stock_control_revision(protocol, source)
     if scheduler.max_pairs > protocol.profile.max_parallel_pairs:
         raise ValueError("scheduler exceeds protocol pair cap")
+    if recovered is None:
+        recovered = store.recover_worker_accounting(ledger)
     contracts = {
         binding.dataset_id: prepare_data_contract(protocol, binding)
         for binding in protocol.datasets
         if binding.role == "dev"
     }
+    saved_profiles = store.checked_train_profile()
     for binding in protocol.datasets:
-        if binding.role == "dev":
+        if binding.role == "dev" and binding.dataset_id not in saved_profiles:
             store.record_train_profile(
                 train_profile(
                     binding, load_research_fold(contracts[binding.dataset_id])[1]
@@ -363,7 +388,21 @@ def profile_development(*, protocol, source, scheduler, ledger, store):
             ledger,
             store,
             time.monotonic() - submitted,
+            recovered,
         )
 
-    submitted = time.monotonic()
-    scheduler.run_group(_cases(protocol, "dev"), run_one)
+    pending = [
+        (binding, seed)
+        for binding, seed in _cases(protocol, "dev")
+        if not isinstance(
+            recovered.get(
+                _identity(
+                    protocol, revision, binding, seed, "stock", "profile_development"
+                ).hash
+            ),
+            Receipt,
+        )
+    ]
+    if pending:
+        submitted = time.monotonic()
+        scheduler.run_group(pending, run_one)

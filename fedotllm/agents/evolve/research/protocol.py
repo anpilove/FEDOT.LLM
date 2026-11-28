@@ -389,6 +389,30 @@ class DatasetBinding(_Record):
 
 
 @dataclass(frozen=True)
+class PortfolioLimits(_Record):
+    proposals: int
+    revisions_per_proposal: int
+    selection: int
+
+    def __post_init__(self):
+        for field in fields(self):
+            _integer(getattr(self, field.name), field.name, 1)
+        if self.selection > self.dev_comparisons:
+            raise ValueError("selection cap exceeds the DEV revision cap")
+
+    @property
+    def dev_comparisons(self):
+        return self.proposals * self.revisions_per_proposal
+
+    def revisions(self, slot):
+        _integer(slot, "proposal slot", 1)
+        if slot > self.proposals:
+            raise ValueError("proposal slot exceeds the approved portfolio")
+        first = (slot - 1) * self.revisions_per_proposal + 1
+        return tuple(f"r{i}" for i in range(first, first + self.revisions_per_proposal))
+
+
+@dataclass(frozen=True)
 class StudyProtocol(_Record):
     schema_version: int
     mode: str
@@ -406,6 +430,9 @@ class StudyProtocol(_Record):
     origin_path: Path | None = dataclass_field(default=None, compare=False)
     work_kind: str | None = dataclass_field(default=None, metadata={"omit_none": True})
     wall_reserve_seconds: int | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    portfolio: PortfolioLimits | None = dataclass_field(
         default=None, metadata={"omit_none": True}
     )
 
@@ -431,6 +458,13 @@ class StudyProtocol(_Record):
             raise ValueError("research v1 requires gain_margin=0.01")
         if self.M != self.policy.M:
             raise ValueError("protocol and policy M disagree")
+        if self.portfolio is not None:
+            if not isinstance(self.portfolio, PortfolioLimits):
+                raise ValueError("portfolio requires PortfolioLimits")
+            if self.portfolio.dev_comparisons > self.M:
+                raise ValueError(
+                    "approved M does not cover planned portfolio comparisons"
+                )
         seeds = _sequence(self.seeds, "seeds")
         for seed in seeds:
             _integer(seed, "seed")
@@ -563,6 +597,17 @@ class StudyProtocol(_Record):
                 self, "origin_path", _absolute_path(self.origin_path, "protocol path")
             )
 
+    @property
+    def portfolio_limits(self):
+        return self.portfolio or PortfolioLimits(
+            1, len(STUDY_REVISIONS), len(STUDY_REVISIONS)
+        )
+
+    def accepts_revision(self, revision_id):
+        if not is_patch_revision_id(revision_id):
+            return False
+        return int(revision_id[1:]) <= self.portfolio_limits.dev_comparisons
+
     def _scientific_roster(self):
         # A unanimous sign test is the strongest possible evidence at a given n.
         roles = ("calibration", "dev", "selection", "final")
@@ -591,14 +636,15 @@ class StudyProtocol(_Record):
         if parallel > self.profile.max_parallel_pairs:
             raise ValueError("scheduler exceeds the approved pair cap")
         counts = Counter(binding.role for binding in self.datasets)
-        matrices = len(STUDY_REVISIONS)
+        portfolio = self.portfolio_limits
+        matrices = portfolio.dev_comparisons
         # Cases are held by one slot across both sides. Each revision runs as a
         # separate group and cannot share an unused slot with a later revision.
         phases = {
             "calibration": ("calibration", 1, 2),
             "dev_profile": ("dev", 1, 1),
             "dev": ("dev", matrices, 2),
-            "selection": ("selection", matrices, 2),
+            "selection": ("selection", portfolio.selection, 2),
             "final": ("final", 1, 2),
         }
         cases = {
@@ -653,7 +699,11 @@ class StudyProtocol(_Record):
             if self.schema_version >= 2
             else "legacy",
             "seeds": self.seeds,
-            "comparison_counts": {"dev": matrices, "selection": matrices, "final": 1},
+            "comparison_counts": {
+                "dev": matrices,
+                "selection": portfolio.selection,
+                "final": 1,
+            },
             "family_comparison_cap": self.M,
             "dev_causal_check": {
                 "funded_component_ablation_sides": 0,
@@ -684,8 +734,8 @@ class StudyProtocol(_Record):
                 for partition, count in partition_sides.items()
             },
             "provider_budget": {
-                "minimum_targeted_requests": 1 + 2 * matrices,
-                "minimum_autonomous_requests": 2 + 2 * matrices,
+                "minimum_targeted_requests": portfolio.proposals + 2 * matrices,
+                "minimum_autonomous_requests": 2 * portfolio.proposals + 2 * matrices,
                 "allowed_requests": provider_request_budget,
                 "allowed_cost_usd_micros": provider_usd_micros_budget,
                 "per_attempt": attempt.to_dict() if attempt else None,
@@ -830,6 +880,11 @@ def load_protocol(path: Path | str) -> StudyProtocol:
             datasets=tuple(bindings),
             seeds=tuple(payload["seeds"]),
             origin_path=path,
+            portfolio=(
+                _construct(PortfolioLimits, payload["portfolio"])
+                if payload.get("portfolio") is not None
+                else None
+            ),
         )
     except (KeyError, TypeError) as error:
         raise ValueError(f"invalid protocol structure: {error}") from error
@@ -1049,6 +1104,12 @@ class FrozenCandidate(_Record):
                     _string(getattr(edit, field_name), f"PatchEdit.{field_name}")
 
 
+def is_patch_revision_id(value):
+    return (
+        isinstance(value, str) and re.fullmatch(r"r[1-9][0-9]{0,8}", value) is not None
+    )
+
+
 @dataclass(frozen=True)
 class Revision(_Record):
     study_id: str
@@ -1064,6 +1125,9 @@ class Revision(_Record):
     candidate: FrozenCandidate | None
     # Complete modules actually supplied to the model before this revision.
     opened_files: tuple[str, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    parent_revision_id: str | None = dataclass_field(
         default=None, metadata={"omit_none": True}
     )
 
@@ -1110,13 +1174,20 @@ class Revision(_Record):
             if (
                 self.revision_id != "r0"
                 or self.candidate is not None
+                or self.parent_revision_id is not None
                 or self.checkout_hash != self.source_hash
             ):
                 raise ValueError(
                     "stock_control requires r0, candidate=None, unchanged source"
                 )
         else:
-            _choice(self.revision_id, {"r1", "r2"}, "applied revision ID")
+            if not is_patch_revision_id(self.revision_id):
+                raise ValueError("invalid applied revision ID")
+            if self.parent_revision_id is not None and (
+                not is_patch_revision_id(self.parent_revision_id)
+                or int(self.parent_revision_id[1:]) >= int(self.revision_id[1:])
+            ):
+                raise ValueError("invalid parent revision ID")
             _text(self.proposal_id, "proposal_id")
             if (
                 not isinstance(self.candidate, FrozenCandidate)
@@ -1439,7 +1510,7 @@ class ResearchProposal(_Record):
     observation: str
     conditions: tuple[str, ...]
     alternative: str
-    revision_intents: tuple[str, str]
+    revision_intents: tuple[str, ...]
     opened_site: FrozenSourceSite
     # None identifies legacy records whose edit scope was a single AST site.
     related_sites: tuple[FrozenSourceSite, ...] | None = dataclass_field(
@@ -1477,8 +1548,8 @@ class ResearchProposal(_Record):
         _text(self.alternative, "alternative")
         _strings(self, "conditions")
         _strings(self, "revision_intents")
-        if not self.conditions or len(self.revision_intents) != 2:
-            raise ValueError("conditions and exactly two revision intents required")
+        if not self.conditions or not self.revision_intents:
+            raise ValueError("conditions and revision intents required")
         for name in (
             "study_id",
             "proposal_id",

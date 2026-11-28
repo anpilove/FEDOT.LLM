@@ -393,19 +393,41 @@ class EvidenceStore:
             raise ValueError("unregistered revision origin")
         return _revision(state["revisions"][revision_id])
 
-    def record_proposal(self, proposal: ResearchProposal):
+    def record_proposal(self, proposal: ResearchProposal, *, slot=1):
         if not isinstance(proposal, ResearchProposal) or (
             proposal.study_id,
             proposal.source_hash,
             proposal.protocol_hash,
         ) != (self.protocol.study_id, self.protocol.source_hash, self.protocol.hash):
             raise ValueError("proposal origin mismatch")
+        key = self._proposal_slot_key(slot)
         with self._change() as state:
-            _immutable(state["proposal"], "proposal", proposal.to_dict())
+            proposals = state["proposal"]
+            if key not in proposals and (
+                state["seal"]
+                or any(
+                    raw["proposal_id"] == proposal.proposal_id
+                    for raw in proposals.values()
+                )
+            ):
+                raise ValueError("duplicate proposal or sealed portfolio")
+            _immutable(proposals, key, proposal.to_dict())
 
-    def load_proposal(self):
-        raw = self._db.read()["proposal"].get("proposal")
+    def _proposal_slot_key(self, slot):
+        self.protocol.portfolio_limits.revisions(slot)
+        return str(slot) if self.protocol.portfolio else "proposal"
+
+    def load_proposal(self, *, slot=1):
+        raw = self._db.read()["proposal"].get(self._proposal_slot_key(slot))
         return ResearchProposal(**raw) if raw else None
+
+    def _proposal_for_revision(self, state, revision_id):
+        number = int(revision_id[1:])
+        slot = (number - 1) // self.protocol.portfolio_limits.revisions_per_proposal + 1
+        raw = state["proposal"].get(self._proposal_slot_key(slot))
+        if raw is None:
+            raise ValueError("revision has no registered proposal")
+        return ResearchProposal(**raw), slot
 
     def _check_checkout(self, revision):
         if (
@@ -449,15 +471,24 @@ class EvidenceStore:
 
     def record_revision(self, revision: Revision):
         self._check_checkout(revision)
+        if not self.protocol.accepts_revision(revision.revision_id):
+            raise ValueError("revision exceeds the approved portfolio")
         with self._change() as state:
-            if (
-                state["proposal"].get("proposal", {}).get("proposal_id")
-                != revision.proposal_id
-                or state["seal"]
-                and revision.revision_id not in state["revisions"]
+            proposal, slot = self._proposal_for_revision(state, revision.revision_id)
+            if proposal.proposal_id != revision.proposal_id or (
+                state["seal"] and revision.revision_id not in state["revisions"]
             ):
                 raise ValueError("revision conflicts with proposal or sealed portfolio")
-            proposal = ResearchProposal(**state["proposal"]["proposal"])
+            if self.protocol.portfolio:
+                revisions = self.protocol.portfolio.revisions(slot)
+                index = revisions.index(revision.revision_id)
+                parent = revisions[index - 1] if index else None
+                if revision.parent_revision_id != parent or (
+                    parent is not None and parent not in state["journal"]
+                ):
+                    raise ValueError(
+                        "revision parent differs from the completed proposal chain"
+                    )
             if (revision.opened_files is None) != (proposal.related_sites is None):
                 raise ValueError("revision source context differs from proposal format")
             if revision.opened_files is not None:
@@ -473,6 +504,118 @@ class EvidenceStore:
         revision = self._registered(self._db.read(), revision_id)
         self._check_checkout(revision)
         return revision
+
+    def saved_revision(self, revision_id):
+        state = self._db.read()
+        if revision_id not in state["revisions"]:
+            return None
+        revision = self._registered(state, revision_id)
+        self._check_checkout(revision)
+        return revision
+
+    def study_binding(self):
+        record = self._db.read().get("study_binding")
+        if record is not None and record["inputs"][
+            "test_allowlist_hash"
+        ] != canonical_digest(record["test_nodes"]):
+            raise ValueError("workspace test declaration allowlist has changed")
+        return record
+
+    def bind_study(self, binding, *, test_nodes):
+        """Persist pre-execution test declarations with the immutable owner inputs."""
+        with self._change() as state:
+            record = state.get("study_binding")
+            if record is None:
+                if any(state.values()) or test_nodes is None:
+                    raise ValueError(
+                        "workspace cannot adopt previous evidence or missing test declarations"
+                    )
+                record = {"inputs": binding, "test_nodes": sorted(test_nodes)}
+                state["study_binding"] = record
+            if record["inputs"] != binding or binding[
+                "test_allowlist_hash"
+            ] != canonical_digest(record["test_nodes"]):
+                raise ValueError(
+                    "workspace study input binding or test declaration allowlist differs"
+                )
+            return frozenset(record["test_nodes"])
+
+    def revision_step(self, revision_id, name):
+        return self._db.read().get("revision_steps", {}).get(revision_id, {}).get(name)
+
+    def record_revision_step(self, revision_id, name, value):
+        """Durably save a local stage's input or result before the next stage."""
+        with self._change() as state:
+            if state["seal"] or not self.protocol.accepts_revision(revision_id):
+                raise ValueError("cannot change a sealed or foreign revision step")
+            steps = state.setdefault("revision_steps", {}).setdefault(revision_id, {})
+            _immutable(steps, name, value)
+
+    def check_revision_recovery(self):
+        steps = self._db.read().get("revision_steps", {})
+        for revision_id, records in steps.items():
+            for key in records:
+                if (
+                    key.endswith(":started")
+                    and key.removesuffix(":started") not in records
+                ):
+                    raise ValueError(
+                        f"{revision_id} local experiment {key} lacks a trusted completion"
+                    )
+
+    def portfolio_progress(self):
+        state = self._db.read()
+        return {
+            "proposals": {
+                slot: row["proposal_id"] for slot, row in state["proposal"].items()
+            },
+            "branch_stops": state.get("branch_stops", {}),
+            "selection_revision_ids": self._selection_ids(state)
+            if state["seal"]
+            else (),
+        }
+
+    def branch_stop(self, slot):
+        return self._db.read().get("branch_stops", {}).get(str(slot))
+
+    def record_branch_stop(self, slot, reason):
+        if reason not in {
+            "revision_cap_reached",
+            "budget_exhausted",
+            "invalid_hypothesis",
+            "rejected_revision",
+            "invalid_dev_measurement",
+            "infrastructure_failure",
+            "implementation_failure",
+            "invalid_diagnosis",
+        }:
+            raise ValueError("unknown proposal branch outcome")
+        revisions = self.protocol.portfolio_limits.revisions(slot)
+        with self._change() as state:
+            if state["seal"]:
+                raise ValueError("proposal branch cannot change after DEV seal")
+            if reason == "revision_cap_reached" and any(
+                state["journal"].get(key, {}).get("diagnosis") is None
+                for key in revisions
+            ):
+                raise ValueError("branch revision cap requires all planned diagnoses")
+            _immutable(state.setdefault("branch_stops", {}), str(slot), reason)
+
+    def prior_dev_history(self):
+        """Expose only revalidated DEV observations from completed earlier branches."""
+        state = self._db.read()
+        history = []
+        for key, row in state["journal"].items():
+            if row["coverage"] != "complete":
+                continue
+            projection = project_dev_evidence(self._export(state, key))
+            history.append(
+                {
+                    name: projection[name]
+                    for name in ("proposal_id", "revision_id", "observations")
+                }
+            )
+        return history
 
     @staticmethod
     def _slot(identity):
@@ -502,9 +645,120 @@ class EvidenceStore:
             state["seal"] or identity.revision_id in state["journal"]
         ):
             raise ValueError("DEV outcome is closed")
-        if identity.role == "selection" and (not state["seal"] or state["frozen"]):
-            raise ValueError("selection requires sealed DEV before freezing")
+        if identity.role == "selection" and (
+            not state["seal"]
+            or state["frozen"]
+            or identity.revision_id not in self._selection_ids(state)
+        ):
+            raise ValueError(
+                "selection requires a sealed DEV candidate before freezing"
+            )
         return exposed
+
+    def recover_worker_accounting(self, ledger):
+        """Authenticate paid sides and preflight all pending starts before scheduling."""
+        state = self._db.read()
+        workers = {
+            key: row
+            for key, row in ledger.snapshot()["tickets"].items()
+            if row["identity"]["kind"] == "fedot"
+        }
+        plans, acknowledgments, witnesses = (
+            state["plans"],
+            state["completions"],
+            state["witnesses"],
+        )
+        if (
+            plans.keys() - workers.keys()
+            or (acknowledgments.keys() | witnesses.keys()) - plans.keys()
+        ):
+            raise ValueError(
+                "worker attempt missing its matching budget ticket or plan"
+            )
+
+        reusable, unsettled = {}, []
+        exposed = None
+        slots = set()
+        upper = BudgetAmount(
+            sides=1, worker_seconds=self.protocol.profile.watchdog_seconds
+        )
+        for key, record in workers.items():
+            identity = ExperimentIdentity(**record["identity"])
+            binding = self._check_identity(state, identity)
+            if identity.role == "selection" and (
+                not state["seal"]
+                or identity.revision_id not in self._selection_ids(state)
+            ):
+                raise ValueError(f"unauthorized selection worker attempt {key}")
+            slot = self._slot(identity)
+            if (
+                identity.attempt != 1
+                or slot in slots
+                or record["upper"] != upper.to_dict()
+            ):
+                raise ValueError(f"worker attempt {key} differs from planned matrix")
+            slots.add(slot)
+            plan = plans.get(key)
+            if plan is not None:
+                if (
+                    plan["identity"] != record["identity"]
+                    or plan["ticket"]
+                    != replace(ledger._ticket(record), state="reserved").to_dict()
+                    or plan["slot"] != slot
+                ):
+                    raise ValueError(f"worker attempt {key} conflicts with its plan")
+                paths = self._paths(binding, identity, plan["paths"])
+
+            if record["starts"] == 0 and record["state"] == "reserved":
+                self._mutable_side(state, identity)
+                if (
+                    key in acknowledgments
+                    or key in witnesses
+                    or (
+                        plan is not None
+                        and Path(paths["worker_spec_path"]).parent.exists()
+                    )
+                ):
+                    raise ValueError(f"unstarted worker attempt {key} has side effects")
+                if plan is not None:
+                    reusable[key] = plan
+                continue
+            if record["starts"] != 1 or key not in acknowledgments or plan is None:
+                raise ValueError(f"ambiguous worker attempt {key}; cannot relaunch")
+            side_exposure = None
+            if identity.role == "final":
+                if exposed is None:
+                    exposed = self._exposed(state)
+                    if exposed is None:
+                        raise ValueError(
+                            "FINAL evidence requires its original exposure"
+                        )
+                side_exposure = exposed
+            if key in witnesses:
+                receipt, _ = self._checked_artifact(state, identity, side_exposure)
+                if record["receipt_hash"] not in (None, receipt.hash):
+                    raise ValueError(
+                        f"worker receipt conflicts with budget ticket {key}"
+                    )
+            elif record["state"] == "complete":
+                raise ValueError(f"settled worker attempt {key} lost its witness")
+            else:
+                receipt, _ = self._physical(
+                    state, identity, paths["worker_result_path"], side_exposure
+                )
+            reusable[key] = receipt
+            if record["receipt_hash"] is None:
+                unsettled.append((identity, receipt, plan, upper, key in witnesses))
+
+        # Validate every existing side before mutating or granting any work.
+        for identity, receipt, plan, upper, witnessed in unsettled:
+            if not witnessed:
+                receipt = self.record_side(
+                    identity, plan["paths"]["worker_result_path"]
+                )
+            ticket = ledger.reserve(identity, upper)
+            ledger.reconcile(ticket, receipt)
+        return reusable
 
     def plan_side(self, identity, *, worker_paths, ticket, queue_seconds):
         with self._change() as state:
@@ -834,6 +1088,21 @@ class EvidenceStore:
                 completion["parent_timeout"] = terminal
             if exited is not None:
                 completion["parent_exit"] = exited
+            persisted = [
+                paths[name]
+                for name, digest in completion["artifact_sha256"].items()
+                if digest is not None
+            ]
+            if outcome.status == "timeout" and terminal is not None:
+                persisted.append(paths["timeout_manifest_path"])
+            for name in persisted:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            budget._sync_directory(Path(paths["worker_spec_path"]).parent)
+            budget._sync_directory(self.workspace / "attempts")
             _immutable(state.setdefault("completions", {}), identity.hash, completion)
 
     def _physical(self, state, identity, result_path, exposed):
@@ -1171,13 +1440,15 @@ class EvidenceStore:
             profiles.append(profile)
         return tuple(profiles)
 
-    def _export(self, state, revision_id):
+    def _export(self, state, revision_id, *, proposal_id=None):
         if revision_id is not None:
-            self._registered(state, revision_id)
+            proposal_id = self._registered(state, revision_id).proposal_id
+        elif proposal_id is None and self.protocol.portfolio is None:
+            proposal_id = state["proposal"].get("proposal", {}).get("proposal_id")
         profiles = self._profiles(state)
         return DevEvidence(
             self.protocol.study_id,
-            state["proposal"].get("proposal", {}).get("proposal_id"),
+            proposal_id,
             self.protocol.hash,
             profiles,
             self._checked(state, "dev", "r0"),
@@ -1188,12 +1459,32 @@ class EvidenceStore:
             self._memory_digest(state),
         )
 
+    def dev_outcome(self, revision_id):
+        return self._db.read()["journal"].get(revision_id)
+
+    @staticmethod
+    def _diagnosis_inputs(state, row):
+        if row is None:
+            return state
+        return dict(
+            state,
+            journal={k: state["journal"][k] for k in row["prior_revision_ids"]},
+            proposal=(
+                {k: state["proposal"][k] for k in row["prior_proposal_slots"]}
+                if "prior_proposal_slots" in row
+                else state["proposal"]
+            ),
+            portfolio_resolution=None,
+        )
+
     def dev_journal(self):
         state = self._db.read()
         self._memory_digest(state)
         return tuple(state["journal"][k] for k in sorted(state["journal"]))
 
-    def record_dev_outcome(self, revision_id, *, diagnosis: DevDiagnosis | None = None):
+    def record_dev_outcome(
+        self, revision_id, *, diagnosis: DevDiagnosis | None = None, issue=None
+    ):
         with self._change() as state:
             rev = self._registered(state, revision_id)
             sides = self._checked(state, "dev", revision_id)
@@ -1215,7 +1506,7 @@ class EvidenceStore:
                 ) != (rev.study_id, rev.proposal_id, rev.protocol_hash, revision_id):
                     raise ValueError("diagnosis origin mismatch")
                 # The model saw the evidence immediately BEFORE this journal admission.
-                prior = dict(state, journal={k: state["journal"][k] for k in prior_ids})
+                prior = self._diagnosis_inputs(state, saved)
                 if diagnosis.evidence_digest != self._export(prior, revision_id).hash:
                     raise ValueError("diagnosis evidence digest mismatch")
                 allowed = (
@@ -1258,6 +1549,14 @@ class EvidenceStore:
                 sides=rows,
                 diagnosis=diagnosis.to_dict() if diagnosis else None,
             )
+            if issue is not None:
+                row["issue"] = issue
+            if self.protocol.portfolio:
+                row["prior_proposal_slots"] = (
+                    saved["prior_proposal_slots"]
+                    if saved
+                    else sorted(state["proposal"])
+                )
             if state["seal"] and revision_id not in state["journal"]:
                 raise ValueError("DEV journal sealed")
             _immutable(state["journal"], revision_id, row)
@@ -1283,7 +1582,7 @@ class EvidenceStore:
             return self._checked(state, role, revision_id)
         return tuple(
             r
-            for revision in ("r0", "r1", "r2")
+            for revision in ("r0", *sorted(state["revisions"]))
             for r in self._checked(state, role, revision)
         )
 
@@ -1454,8 +1753,21 @@ class EvidenceStore:
         ]
         slots.extend(
             (role, role, revision)
-            for role in ("dev", "selection")
-            for revision in STUDY_REVISIONS
+            for role, revision_ids in (
+                (
+                    "dev",
+                    sorted(state["revisions"])
+                    if protocol.portfolio
+                    else STUDY_REVISIONS,
+                ),
+                (
+                    "selection",
+                    self._selection_ids(state)
+                    if protocol.portfolio
+                    else STUDY_REVISIONS,
+                ),
+            )
+            for revision in revision_ids
         )
         if exposed is not None:
             slots.append(("final", "final", exposed.revision.revision_id))
@@ -1483,8 +1795,11 @@ class EvidenceStore:
             "study_id": protocol.study_id,
             "mode": protocol.mode,
             "work_kind": protocol.work_kind,
-            "proposal_id": state["proposal"].get("proposal", {}).get("proposal_id"),
-            "claim_scope": state["proposal"].get("proposal", {}).get("claim_scope")
+            **({"portfolio": self.portfolio_progress()} if protocol.portfolio else {}),
+            "proposal_id": next(iter(state["proposal"].values()), {}).get(
+                "proposal_id"
+            ),
+            "claim_scope": next(iter(state["proposal"].values()), {}).get("claim_scope")
             or "undetermined",
             "dev_causal_check": protocol.plan()["dev_causal_check"]
             | {
@@ -1541,10 +1856,11 @@ class EvidenceStore:
     def _memory_digest(self, state):
         for revision_id in state["journal"]:
             self._checked(state, "dev", revision_id)
-        if self.protocol.schema_version >= 2:
-            return canonical_digest(
-                {"proposal": state["proposal"], "journal": state["journal"]}
-            )
+        if self.protocol.schema_version >= 2 or self.protocol.portfolio:
+            memory = {"proposal": state["proposal"], "journal": state["journal"]}
+            if state.get("portfolio_resolution") is not None:
+                memory["portfolio_resolution"] = state["portfolio_resolution"]
+            return canonical_digest(memory)
         return canonical_digest(state["journal"])
 
     def dev_memory_digest(self):
@@ -1554,9 +1870,7 @@ class EvidenceStore:
         row = state["journal"].get(revision_id)
         if not row or row["diagnosis"] is None:
             raise ValueError("no admitted diagnosis for revision")
-        prior = dict(
-            state, journal={k: state["journal"][k] for k in row["prior_revision_ids"]}
-        )
+        prior = self._diagnosis_inputs(state, row)
         evidence = self._export(prior, revision_id)
         diagnosis = DevDiagnosis(**row["diagnosis"])
         if evidence.hash != diagnosis.evidence_digest:
@@ -1571,16 +1885,71 @@ class EvidenceStore:
 
     def seal_dev_memory(self):
         with self._change() as state:
-            if (
-                not state["revisions"]
-                or state["journal"].keys() != state["revisions"].keys()
+            if state["journal"].keys() != state["revisions"].keys() or (
+                not self.protocol.portfolio and not state["revisions"]
             ):
                 raise ValueError(
                     "seal requires an outcome for every registered revision"
                 )
+            if self.protocol.portfolio:
+                branches = state.get("branch_stops", {})
+                expected = {
+                    str(i) for i in range(1, self.protocol.portfolio.proposals + 1)
+                }
+                if branches.keys() != expected:
+                    raise ValueError(
+                        "seal requires a terminal outcome for every proposal slot"
+                    )
+                resolution = {
+                    "selection_ids": list(self._rank_dev_candidates(state)),
+                    "branch_stops": branches,
+                }
+                _immutable(state, "portfolio_resolution", resolution)
             digest = self._sealed_inputs(state)
             _immutable(state["seal"], "digest", digest)
             return digest
+
+    def sealed_dev_digest(self):
+        state = self._db.read()
+        if not state["seal"]:
+            return None
+        digest = self._sealed_inputs(state)
+        if state["seal"]["digest"] != digest:
+            raise ValueError("sealed DEV journal changed")
+        return digest
+
+    def _selection_ids(self, state):
+        if self.protocol.portfolio:
+            if not state["seal"]:
+                return ()
+            return tuple(state["portfolio_resolution"]["selection_ids"])
+        return tuple(sorted(state["revisions"]))
+
+    def selection_revision_ids(self):
+        if self.sealed_dev_digest() is None:
+            raise ValueError("selection requires sealed DEV journal")
+        return self._selection_ids(self._db.read())
+
+    def _rank_dev_candidates(self, state):
+        from .analysis import rank_revisions
+
+        complete = [
+            key
+            for key, row in state["journal"].items()
+            if row["coverage"] == "complete"
+        ]
+        pairs = [
+            pair
+            for key in complete
+            for pair in self._pairs(self._checked(state, "dev", key))
+        ]
+        eligible = (
+            self._eligible_dev_mechanisms(state) if self.protocol.can_confirm else None
+        )
+        ranked = rank_revisions(
+            self.protocol, pairs, role="dev", eligible_revisions=eligible
+        )
+        return ranked[: self.protocol.portfolio.selection]
 
     def _sealed_inputs(self, state):
         self._profiles(state)
@@ -1593,12 +1962,10 @@ class EvidenceStore:
     def _eligible_dev_mechanisms(self, state):
         from .analysis import assess_batch, primary_native_execution_observed
 
-        proposal = state["proposal"].get("proposal", {})
-        if proposal.get("claim_scope") != "whole_revision":
-            return {}
         eligible = {}
         for key, row in state["journal"].items():
-            if row["diagnosis"] is None:
+            proposal, _ = self._proposal_for_revision(state, key)
+            if proposal.claim_scope != "whole_revision" or row["diagnosis"] is None:
                 continue
             evidence, diagnosis = self._diagnosed_evidence(state, key)
             targets = diagnosis.mechanism_targets
@@ -1630,7 +1997,8 @@ class EvidenceStore:
         represented = set()
         scientific = self.protocol.can_confirm and self.protocol.schema_version >= 2
         eligible = self._eligible_dev_mechanisms(state) if scientific else None
-        for key in sorted(state["revisions"]):
+        candidates = self._selection_ids(state)
+        for key in candidates:
             receipts = self._checked(state, "selection", key)
             checked_pairs = self._pairs(receipts)
             if checked_pairs:
@@ -1651,7 +2019,11 @@ class EvidenceStore:
         winner = (
             select_revision(self.protocol, pairs, eligible_revisions=eligible)
             if represented == rows.keys()
-            and (not scientific or represented == set(STUDY_REVISIONS))
+            and (
+                self.protocol.portfolio
+                or not scientific
+                or represented == set(STUDY_REVISIONS)
+            )
             else None
         )
         return digest, winner
@@ -1856,7 +2228,7 @@ class EvidenceStore:
             return checked.exposure_token
 
 
-def export_dev_evidence(store, protocol, *, revision_id=None):
+def export_dev_evidence(store, protocol, *, revision_id=None, proposal_id=None):
     if store.protocol.hash != protocol.hash:
         raise ValueError("DEV export protocol mismatch")
-    return store._export(store._db.read(), revision_id)
+    return store._export(store._db.read(), revision_id, proposal_id=proposal_id)

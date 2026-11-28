@@ -7,54 +7,18 @@ from .analysis import calibrate_null, confirm_revision
 from .budget import BudgetExceeded, BudgetLedger, controller_lock
 from .evidence import EvidenceStore
 from .protocol import (
-    BudgetAmount,
-    ExperimentIdentity,
     ResearchDecision,
     STUDY_REVISIONS,
-    canonical_digest,
     load_protocol,
 )
 
 
 def _recover_accounting(store, ledger):
-    # The store's authenticated journal is the only source of the native
-    # parent's completion and invocation path between record_side and a crash.
-    evidence = store._db.read()
-    tickets = ledger.snapshot()["tickets"]
-    workers = {key: t for key, t in tickets.items() if t["identity"]["kind"] == "fedot"}
-    if workers.keys() != evidence["plans"].keys():
-        raise ValueError(
-            "worker attempt missing its matching budget ticket or evidence plan"
-        )
-    pending = []
-    for key, record in workers.items():
-        plan = evidence["plans"][key]
-        if (
-            record["identity"] != plan["identity"]
-            or record["generation"] != plan["ticket"]["generation"]
-            or record["starts"] != 1
-            or key not in evidence["completions"]
-        ):
-            raise ValueError(f"ambiguous worker attempt {key}; cannot relaunch")
-        witness = evidence["witnesses"].get(key)
-        if record["receipt_hash"] is not None:
-            if (
-                witness is None
-                or canonical_digest(witness["receipt"]) != record["receipt_hash"]
-            ):
-                raise ValueError(f"worker receipt conflicts with budget ticket {key}")
-        else:
-            pending.append((record, plan))
-
-    for record, plan in pending:
-        identity = ExperimentIdentity(**record["identity"])
-        receipt = store.record_side(identity, plan["paths"]["worker_result_path"])
-        ticket = ledger.reserve(identity, BudgetAmount(**record["upper"]))
-        ledger.reconcile(ticket, receipt)
+    return store.recover_worker_accounting(ledger)
 
 
 def _matrix_ready(protocol, store, role, revision_id):
-    """An entirely new matrix may start. A partly paid matrix may not restart."""
+    """Check authenticated coverage; the runner resumes only safe missing sides."""
     receipts = store.checked_receipts(role, protocol.hash, revision_id)
     if not receipts:
         return False
@@ -68,9 +32,9 @@ def _matrix_ready(protocol, store, role, revision_id):
         for seed in protocol.seeds
         for side in ("stock", "patch")
     }
-    if actual != expected or len(actual) != len(receipts):
-        raise ValueError(f"partial {role} matrix for {revision_id}; cannot relaunch")
-    return True
+    if actual - expected or len(actual) != len(receipts):
+        raise ValueError(f"foreign or duplicate {role} side for {revision_id}")
+    return actual == expected
 
 
 def _evaluate_matrix(*, scheduler, **kwargs):
@@ -87,7 +51,7 @@ def _evaluate_matrix(*, scheduler, **kwargs):
 def run_confirmation(
     protocol, workspace, control_root, *, scheduler
 ) -> ResearchDecision:
-    """Use native paired workers for untouched matrices and reopen completed ones.
+    """Complete the sealed selection and FINAL matrices using trusted receipts.
 
     The caller owns the scheduler. The prepared ledger lives at control_root/ledger.
     This entry point never invokes a model or regenerates a candidate.
@@ -109,14 +73,30 @@ def run_confirmation(
         store = EvidenceStore(workspace, protocol, control_root=control_root)
         ledger = BudgetLedger(ledger_root, protocol)
         store.check_lineage()
-        _recover_accounting(store, ledger)
+        budget = ledger.snapshot()
+        bound = store.study_binding()
+        if bound is not None and (
+            budget.get("study_binding") != bound["inputs"]
+            or not budget.get("provider_sealed")
+            or scheduler.max_pairs != bound["inputs"]["max_parallel_pairs"]
+        ):
+            raise ValueError(
+                "confirmation differs from the bound study or provider seal"
+            )
+        if bound is None and (protocol.portfolio or budget.get("study_binding")):
+            raise ValueError("confirmation requires its matching prepared workspace")
+        recovered = _recover_accounting(store, ledger)
+        candidate_ids = store.selection_revision_ids()
         calibration = calibrate_null(protocol, store.load_pairs("calibration", "r0"))
-        store.selection_digest()  # Verifies that the DEV journal is already sealed.
-        journal = store.dev_journal()
-        if not journal or any(row["coverage"] != "complete" for row in journal):
-            raise ValueError("confirmation requires complete sealed DEV outcomes")
-        if protocol.can_confirm and {row["revision_id"] for row in journal} != set(
-            STUDY_REVISIONS
+        journal = {row["revision_id"]: row for row in store.dev_journal()}
+        if any(journal[key]["coverage"] != "complete" for key in candidate_ids):
+            raise ValueError(
+                "confirmation requires complete DEV outcomes for sealed candidates"
+            )
+        if (
+            protocol.can_confirm
+            and protocol.portfolio is None
+            and set(candidate_ids) != set(STUDY_REVISIONS)
         ):
             raise ValueError(
                 "sealed DEV portfolio differs from planned selection comparisons"
@@ -130,7 +110,10 @@ def run_confirmation(
                 "prepared DEV profiles and baseline receipts are incomplete"
             )
 
-        if protocol.can_confirm and not store.eligible_dev_mechanisms():
+        if not candidate_ids or (
+            protocol.can_confirm
+            and not (store.eligible_dev_mechanisms().keys() & set(candidate_ids))
+        ):
             return ResearchDecision(
                 "not_evaluated",
                 protocol.mode,
@@ -139,7 +122,7 @@ def run_confirmation(
                 reason="no eligible DEV mechanism under the approved causal scope",
                 work_kind=protocol.work_kind,
             )
-        revisions = [store.load_revision(row["revision_id"]) for row in journal]
+        revisions = [store.load_revision(revision_id) for revision_id in candidate_ids]
         frozen = store.load_frozen()
         # Inspect every revision before launching work on any of them.
         missing = [
@@ -152,7 +135,13 @@ def run_confirmation(
         )
         if frozen and missing:
             raise ValueError("frozen selection has an incomplete portfolio")
-        args = dict(protocol=protocol, scheduler=scheduler, ledger=ledger, store=store)
+        args = dict(
+            protocol=protocol,
+            scheduler=scheduler,
+            ledger=ledger,
+            store=store,
+            recovered=recovered,
+        )
         for revision in missing:
             _evaluate_matrix(**args, revision=revision, role="selection")
         selection_digest, winner = store.selection_result()
@@ -171,7 +160,8 @@ def run_confirmation(
             )
         if frozen is None:
             frozen = store.freeze(winner, selection_digest)
-        if not final_ready:
+        exposed = store.load_exposed()
+        if not final_ready and exposed is None:
             budget = ledger.snapshot()
             final_pairs = sum(b.role == "final" for b in protocol.datasets) * len(
                 protocol.seeds
@@ -191,7 +181,7 @@ def run_confirmation(
                 raise BudgetExceeded(
                     "insufficient remaining budget for the FINAL matrix"
                 )
-        if store.load_exposed() is None:
+        if exposed is None:
             store.reserve_final(frozen)
         if not final_ready:
             _evaluate_matrix(**args, revision=frozen.revision, role="final")

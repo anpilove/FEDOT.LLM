@@ -316,6 +316,7 @@ def fix_lead(
     procedure_context: dict | None = None,
     validation_procedure=None,
     technical_identity: dict | None = None,
+    execute_snippet=None,
 ) -> PatchCandidate | None:
     # A 80k whole-file prompt made inexpensive models lose the actual lead and
     # verifier result.  The model can pull any omitted helper with read/search.
@@ -539,6 +540,7 @@ def fix_lead(
                     checkout=checkout,
                     max_edits=max_edits,
                     **({"read_source": read_source} if read_source is not None else {}),
+                    **({"execute_snippet": execute_snippet} if execute_snippet else {}),
                     audit_metadata={
                         "lead_file": lead.file_path,
                         "lead_line": lead.line,
@@ -703,6 +705,8 @@ def fix_lead(
             note("fix_status.txt", "apply_error")
             technical("apply_patch", "not_evaluated", "apply_error", stage="patch")
             record_usage()
+            if execute_snippet is not None:
+                raise
             return None
         technical(
             "apply_patch",

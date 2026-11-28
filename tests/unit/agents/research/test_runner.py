@@ -96,6 +96,12 @@ class RecordingStore:
         self.receipts.append(receipt)
         return receipt
 
+    def recover_worker_accounting(self, ledger):
+        return {}
+
+    def checked_train_profile(self):
+        return {profile.dataset_id: profile for profile in self.profiles}
+
     def record_train_profile(self, profile):
         self.profiles.append(profile)
 

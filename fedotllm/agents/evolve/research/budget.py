@@ -17,6 +17,7 @@ import stat
 import tempfile
 import threading
 
+from ..storage.llm_audit import current_query_context, redact_llm_value
 from .protocol import (
     MODEL,
     BudgetAmount,
@@ -25,6 +26,8 @@ from .protocol import (
     Receipt,
     StudyProtocol,
     Ticket,
+    _digest,
+    canonical_digest,
 )
 
 _DIMENSIONS = ("requests", "sides", "usd_micros", "worker_seconds")
@@ -37,6 +40,10 @@ class LedgerError(ValueError):
 
 class BudgetExceeded(LedgerError):
     """The reservation cannot be funded without using protected budget."""
+
+
+class ProviderBudgetExceeded(BudgetExceeded):
+    """A model request cannot fit under the approved provider allocation."""
 
 
 class TicketStateError(LedgerError):
@@ -310,7 +317,10 @@ class BudgetLedger:
                 "reserved",
                 "tickets",
             }
-            if not isinstance(state, dict) or set(state) != fields:
+            if (
+                not isinstance(state, dict)
+                or set(state) - {"study_binding", "provider_sealed"} != fields
+            ):
                 raise LedgerError("invalid ledger schema")
             if type(state["schema_version"]) is not int or state["schema_version"] != 1:
                 raise LedgerError("unsupported ledger schema")
@@ -320,6 +330,12 @@ class BudgetLedger:
                 or state["limits"] != self.protocol.limits.to_dict()
             ):
                 raise LedgerError("ledger protocol conflict")
+            if "study_binding" in state and not isinstance(
+                state["study_binding"], dict
+            ):
+                raise LedgerError("invalid study binding")
+            if "provider_sealed" in state and state["provider_sealed"] is not True:
+                raise LedgerError("invalid provider seal")
             if not isinstance(state["tickets"], dict):
                 raise LedgerError("invalid tickets schema")
             if not isinstance(state["limits"], dict) or set(state["limits"]) != {
@@ -386,7 +402,10 @@ class BudgetLedger:
             "starts",
             "receipt_hash",
         }
-        if not isinstance(record, dict) or set(record) != fields:
+        if (
+            not isinstance(record, dict)
+            or set(record) - {"request_digest", "response_digest"} != fields
+        ):
             raise LedgerError("invalid ticket schema")
         identity = ExperimentIdentity(**record["identity"])
         self._check_identity(identity)
@@ -410,6 +429,14 @@ class BudgetLedger:
             self._check_units(identity, _amount(record["actual"]), upper=False)
         elif record["actual"] is not None:
             raise LedgerError("unfinished ticket has actual cost")
+        if "request_digest" in record:
+            if identity.kind != "llm":
+                raise LedgerError("provider request on non-provider ticket")
+            _digest(record["request_digest"], "request digest")
+        if "response_digest" in record:
+            if "request_digest" not in record or record["starts"] != 1:
+                raise LedgerError("provider response has no physical start")
+            _digest(record["response_digest"], "response digest")
         receipt_hash = record["receipt_hash"]
         if receipt_hash is not None and (
             record["state"] != "complete"
@@ -451,21 +478,36 @@ class BudgetLedger:
         )
         write_json_atomic(self._state_path, state)
 
-    def reserve(self, identity: ExperimentIdentity, upper: BudgetAmount) -> Ticket:
+    def reserve(
+        self, identity: ExperimentIdentity, upper: BudgetAmount, *, request_digest=None
+    ) -> Ticket:
         """Idempotently reserve identity; a duplicate is never a new launch grant."""
         self._check_identity(identity)
         if not isinstance(upper, BudgetAmount):
             raise LedgerError("upper must be BudgetAmount")
         self._check_units(identity, upper, upper=True)
+        if request_digest is not None:
+            _digest(request_digest, "request digest")
+            if identity.kind != "llm":
+                raise LedgerError("only LLM tickets bind provider requests")
         with self._transaction() as state:
             record = state["tickets"].get(identity.hash)
             if record is not None:
                 if record["upper"] != upper.to_dict():
                     raise LedgerError("identity already reserved with different upper")
+                if record.get("request_digest") != request_digest:
+                    raise LedgerError(
+                        "provider request or model configuration differs from reserved step"
+                    )
                 return self._ticket(record)
+            if identity.kind == "llm" and state.get("provider_sealed"):
+                raise TicketStateError("DEV provider is sealed")
             self._reserve_checked(state, identity, upper)
+            record = state["tickets"][identity.hash]
+            if request_digest is not None:
+                record["request_digest"] = request_digest
             self._publish(state)
-            return self._ticket(state["tickets"][identity.hash])
+            return self._ticket(record)
 
     def _reserve_checked(self, state, identity, upper):
         if state["closed"]:
@@ -500,6 +542,8 @@ class BudgetLedger:
             record = self._record_for(state, ticket)
             if record["state"] != "reserved":
                 raise TicketStateError("ticket has already started or completed")
+            if ticket.identity.kind == "llm" and state.get("provider_sealed"):
+                raise TicketStateError("DEV provider is sealed")
             if state["closed"]:
                 raise BudgetExceeded("budget closed after overrun")
             record.update(state="started", starts=1)
@@ -546,6 +590,167 @@ class BudgetLedger:
             record["receipt_hash"] = receipt.hash
             self._publish(state)
 
+    def bind_study(self, binding) -> None:
+        """Bind a new ledger to one controller invocation before spending."""
+        with self._transaction() as state:
+            existing = state.get("study_binding")
+            if existing != binding:
+                if existing is not None or state["tickets"]:
+                    raise LedgerError("ledger workspace or study input binding differs")
+                state["study_binding"] = binding
+                self._publish(state)
+
+    def seal_provider(self) -> None:
+        with self._transaction() as state:
+            if not state.get("provider_sealed"):
+                state["provider_sealed"] = True
+                self._publish(state)
+
+    def _provider_path(self, ticket_id):
+        return self.root / "provider" / f"{ticket_id}.json"
+
+    @staticmethod
+    def _response_usage(response):
+        names = {"usd_micros", "prompt_tokens", "completion_tokens", "cached_tokens"}
+        if (
+            not isinstance(response, dict)
+            or set(response) != {"text", "provider_id", "usage"}
+            or not isinstance(response["text"], str)
+            or response["provider_id"] is not None
+            and not isinstance(response["provider_id"], str)
+        ):
+            raise LedgerError("invalid provider response schema")
+        usage = response["usage"]
+        if (
+            not isinstance(usage, dict)
+            or set(usage) != names | {"cost_present", "cost_source"}
+            or type(usage["cost_present"]) is not bool
+            or usage["cost_source"]
+            not in (None, "usage.cost", "_hidden_params.response_cost")
+            or usage["cost_present"] != (usage["cost_source"] is not None)
+            or not usage["cost_present"]
+            and usage["usd_micros"] is not None
+            or any(
+                usage[k] is not None and (type(usage[k]) is not int or usage[k] < 0)
+                for k in names
+            )
+        ):
+            raise LedgerError("invalid provider usage evidence")
+        return usage
+
+    def _read_response(self, record):
+        path = self._provider_path(record["ticket_id"])
+        if path.parent.is_symlink():
+            raise LedgerError("provider response directory must not be a symlink")
+        if _regular(path, missing=True) is None:
+            if "response_digest" in record:
+                raise LedgerError("settled provider ticket lost its response")
+            return None
+        _directory(path.parent)
+        with path.open(encoding="utf-8") as handle:
+            envelope = json.load(handle, object_pairs_hook=_pairs)
+        response = envelope["response"]
+        usage = self._response_usage(response)
+        evidence = {
+            "ticket": record["ticket_id"],
+            "generation": record["generation"],
+            "request": record["request_digest"],
+            "response": response,
+        }
+        digest = canonical_digest(evidence)
+        if (
+            envelope != evidence | {"digest": digest}
+            or record.get("response_digest", digest) != digest
+        ):
+            raise LedgerError("provider response evidence conflicts with ticket")
+        if record["starts"] != 1:
+            raise LedgerError("provider response lacks a matching physical start")
+        if "response_digest" in record:
+            cost = usage["usd_micros"]
+            actual = (
+                None
+                if cost is None
+                else BudgetAmount(requests=1, usd_micros=cost).to_dict()
+            )
+            if record["actual"] != actual or record["state"] != (
+                "unknown" if actual is None else "complete"
+            ):
+                raise LedgerError("provider response does not match settled accounting")
+        return envelope
+
+    def publish_provider_response(self, ticket, *, request_digest, response):
+        """Accept trusted completion evidence for this exact started request.
+
+        External reconciliation must authenticate the response with the provider
+        before using this entry point. The controller never guesses missing text
+        or cost, and cannot grant another physical start for the same ticket.
+        """
+        self._response_usage(response)
+        with self._transaction() as state:
+            record = self._record_for(state, ticket)
+            if (
+                ticket.identity.kind != "llm"
+                or record["starts"] != 1
+                or record.get("request_digest") != request_digest
+            ):
+                raise LedgerError("response does not match a started provider request")
+            envelope = {
+                "ticket": ticket.ticket_id,
+                "generation": ticket.generation,
+                "request": request_digest,
+                "response": response,
+            }
+            wanted = envelope | {"digest": canonical_digest(envelope)}
+            saved = self._read_response(record)
+            if saved is not None:
+                if saved != wanted:
+                    raise LedgerError("provider response differs from durable evidence")
+                return
+            path = self._provider_path(ticket.ticket_id)
+            _directory(path.parent)
+            write_json_atomic(path, wanted)
+
+    def _reconcile_response(self, record, envelope):
+        response = envelope["response"]
+        cost = response["usage"]["usd_micros"]
+        actual = None if cost is None else BudgetAmount(requests=1, usd_micros=cost)
+        self._complete_checked(record, actual)
+        record["response_digest"] = envelope["digest"]
+
+    def recover_provider(self, ticket):
+        """Reconcile a durable response before replay; distinguish unfinished starts."""
+        with self._transaction() as state:
+            record = self._record_for(state, ticket)
+            envelope = self._read_response(record)
+            if envelope is None:
+                if record["state"] != "reserved":
+                    raise ProviderAttemptUnknown(
+                        "provider started without a trusted response"
+                    )
+                return None
+            if "response_digest" not in record:
+                self._reconcile_response(record, envelope)
+                self._publish(state)
+            return envelope["response"]
+
+    def check_provider_recovery(self):
+        """Block new work when any already started provider step is ambiguous."""
+        with self._transaction() as state:
+            changed = False
+            for record in state["tickets"].values():
+                if record["identity"]["kind"] != "llm":
+                    continue
+                response = self._read_response(record)
+                if response is None and record["state"] != "reserved":
+                    raise ProviderAttemptUnknown(
+                        f"provider attempt {record['ticket_id']} lacks a trusted response"
+                    )
+                if response is not None and "response_digest" not in record:
+                    self._reconcile_response(record, response)
+                    changed = True
+            if changed:
+                self._publish(state)
+
     def snapshot(self) -> dict:
         """Fresh checked state plus remaining totals and unresolved identity hashes."""
         with self._transaction() as state:
@@ -585,10 +790,13 @@ class ProviderBridgeError(ValueError):
 
 def _make_provider_transport_proxy(original):
     def proxy(messages, params):
-        response = original(messages, params)
         capture = _provider_capture.get()
-        if capture is not None:
-            capture.append(response)
+        if capture is None:
+            return original(messages, params)
+        # LiteLLM's process-global cache is useful for ordinary queries, but
+        # its cache entries cannot identify a physical research invocation.
+        response = original(messages, {**params, "caching": False})
+        capture(response)
         return response
 
     return proxy
@@ -710,18 +918,80 @@ class ProviderBudgetBridge:
                 "effective max_tokens exceeds approved cap or is missing"
             )
 
-    def _call(self, client, original, messages):
+    def effective_config(self, client):
         self._validate(client)
+        # API credentials can rotate without changing the treatment. The
+        # transport settings (including the presence of custom headers) bind
+        # the request, but only their digest is persisted.
+        params = dict(client.completion_params)
+        params.pop("api_key", None)
+        metadata = params.get("metadata")
+        if isinstance(metadata, dict):
+            params["metadata"] = {
+                key: value for key, value in metadata.items() if key != "session_id"
+            }
+        params["caching"] = False
+        return canonical_digest(params)
+
+    def _call(self, client, original, messages):
+        model_config = self.effective_config(client)
         identity = self.identity_factory(client)
         if not isinstance(identity, ExperimentIdentity) or identity.kind != "llm":
             raise ProviderBridgeError("identity_factory must return an LLM identity")
-        ticket = self.ledger.reserve(identity, self.upper)
-        ticket = self.ledger.start(ticket)
+        context = current_query_context()
+        request_digest = canonical_digest(
+            {
+                "messages": messages,
+                "effective_config": model_config,
+                "structured_query": {
+                    key: context[key]
+                    for key in ("query_number", "stage", "response_schema")
+                    if key in context
+                },
+            }
+        )
+        try:
+            ticket = self.ledger.reserve(
+                identity, self.upper, request_digest=request_digest
+            )
+            response = self.ledger.recover_provider(ticket)
+            if response is not None:
+                return response["text"]
+            ticket = self.ledger.start(ticket)
+        except BudgetExceeded as exc:
+            raise ProviderBudgetExceeded(str(exc)) from exc
         captured = []
-        token = _provider_capture.set(captured)
+
+        def record(raw):
+            if captured:
+                raise ProviderBridgeError("multiple transport responses for one ticket")
+            content = raw.choices[0].message.content or ""
+            provider_id = getattr(raw, "id", None)
+            response = dict(
+                text=content,
+                provider_id=provider_id if isinstance(provider_id, str) else None,
+                usage=_raw_observation(raw),
+            )
+            secrets = [client.config.api_key, client.completion_params.get("api_key")]
+            if response != redact_llm_value(response, extra_secrets=secrets):
+                raise ProviderBridgeError(
+                    "provider evidence contains a configured secret"
+                )
+            self.ledger.publish_provider_response(
+                ticket, request_digest=request_digest, response=response
+            )
+            captured.append(response)
+
+        token = _provider_capture.set(record)
         try:
             result = original(messages)
+            if not captured:
+                raise ProviderBridgeError(
+                    "provider transport returned no durable response"
+                )
         except BaseException as exc:
+            # If fsync or parsing failed after publication, reconciliation may
+            # find the trusted response on reopen. Never issue a second call here.
             self.ledger.complete(ticket, None)
             with self._observation_lock:
                 self.observations.append(
@@ -734,32 +1004,19 @@ class ProviderBudgetBridge:
                 )
             if isinstance(exc, Exception):
                 raise ProviderAttemptUnknown(
-                    "provider attempt ended without a reliable response"
+                    "provider attempt ended without a reliable caller result"
                 ) from exc
             raise
         finally:
             _provider_capture.reset(token)
-        observation = (
-            _raw_observation(captured[0])
-            if len(captured) == 1
-            else {
-                "cost_present": False,
-                "cost_source": None,
-                "usd_micros": None,
-                "prompt_tokens": None,
-                "completion_tokens": None,
-                "cached_tokens": None,
-            }
-        )
-        actual = observation["usd_micros"]
-        self.ledger.complete(
-            ticket,
-            None if actual is None else BudgetAmount(requests=1, usd_micros=actual),
-        )
-        observation.update(
+        response = self.ledger.recover_provider(ticket)
+        observation = dict(
+            response["usage"],
             identity=identity,
             model=client.completion_params.get("model"),
-            status="complete" if actual is not None else "unknown",
+            status="complete"
+            if response["usage"]["usd_micros"] is not None
+            else "unknown",
             error=None,
         )
         with self._observation_lock:

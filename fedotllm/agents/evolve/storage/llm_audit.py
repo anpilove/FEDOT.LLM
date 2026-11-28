@@ -37,13 +37,16 @@ def _audit_path() -> Path | None:
     return Path(raw) if raw else None
 
 
-def _redact(value: Any) -> Any:
+def redact_llm_value(value: Any, *, extra_secrets=()) -> Any:
     """Remove credentials without truncating prompts or model output."""
 
     if isinstance(value, dict):
-        return {str(key): _redact(item) for key, item in value.items()}
+        return {
+            str(key): redact_llm_value(item, extra_secrets=extra_secrets)
+            for key, item in value.items()
+        }
     if isinstance(value, (list, tuple)):
-        return [_redact(item) for item in value]
+        return [redact_llm_value(item, extra_secrets=extra_secrets) for item in value]
     if not isinstance(value, str):
         return value
     text = value
@@ -56,6 +59,9 @@ def _redact(value: Any) -> Any:
         secret = os.environ.get(name, "")
         if secret:
             text = text.replace(secret, f"<{name}:redacted>")
+    for secret in extra_secrets:
+        if isinstance(secret, str) and secret:
+            text = text.replace(secret, "<configured-key:redacted>")
     return text
 
 
@@ -78,7 +84,9 @@ def _model_name(inference: Any) -> str:
     config = getattr(inference, "config", None)
     provider = getattr(config, "provider", "")
     model = getattr(config, "model_name", "")
-    return "/".join(part for part in (provider, model) if part) or type(inference).__name__
+    return (
+        "/".join(part for part in (provider, model) if part) or type(inference).__name__
+    )
 
 
 def capture_structured_create(
@@ -130,7 +138,7 @@ def capture_structured_create(
                 "model": _model_name(inference),
                 "response_schema": response_model.__name__,
                 "metadata": metadata or {},
-                "messages": _redact(messages),
+                "messages": redact_llm_value(messages),
             }
             if path is not None:
                 append_journal(
@@ -161,7 +169,7 @@ def capture_structured_create(
                             "duration_seconds": time.monotonic() - started,
                             "usage_delta": _usage_delta(before, _usage(inference)),
                             "error_type": type(exc).__name__,
-                            "error": _redact(str(exc)),
+                            "error": redact_llm_value(str(exc)),
                         },
                     )
                 raise
@@ -178,7 +186,7 @@ def capture_structured_create(
                         "status": "ok",
                         "duration_seconds": time.monotonic() - started,
                         "usage_delta": _usage_delta(before, _usage(inference)),
-                        "response": _redact(raw),
+                        "response": redact_llm_value(raw),
                     },
                 )
             return response
@@ -200,7 +208,7 @@ def capture_structured_create(
                     "metadata": metadata or {},
                     "status": "error",
                     "error_type": type(exc).__name__,
-                    "error": _redact(str(exc)),
+                    "error": redact_llm_value(str(exc)),
                 },
             )
         raise
@@ -209,7 +217,9 @@ def capture_structured_create(
             inference.query = original
 
     if path is not None:
-        payload = parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
+        payload = (
+            parsed.model_dump(mode="json") if isinstance(parsed, BaseModel) else parsed
+        )
         append_journal(
             path,
             {
@@ -220,7 +230,7 @@ def capture_structured_create(
                 "response_schema": response_model.__name__,
                 "metadata": metadata or {},
                 "status": "ok",
-                "parsed": _redact(payload),
+                "parsed": redact_llm_value(payload),
             },
         )
     return parsed, "\n---\n".join(raw_chunks) if raw_chunks else None

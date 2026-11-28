@@ -250,6 +250,7 @@ def propose_patch(
     audit_metadata: dict | None = None,
     tool_observer=None,
     read_source=None,
+    execute_snippet=None,
 ) -> PatchCandidate | None:
     if inference is None or not context.strip():
         return None
@@ -313,7 +314,9 @@ def propose_patch(
             return None
         if status == "run" and checkout is not None and (parsed.run_code or "").strip():
             last_run_code = parsed.run_code.strip()
-            run_result = run_fedot_snippet(checkout, parsed.run_code)
+            run_result = (execute_snippet or run_fedot_snippet)(
+                checkout, parsed.run_code
+            )
             if tool_observer is not None:
                 tool_observer(
                     "run_probe",

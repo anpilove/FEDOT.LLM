@@ -3,7 +3,7 @@
 import math
 from fractions import Fraction
 
-from .protocol import AnalysisPolicy, Assessment, STUDY_REVISIONS
+from .protocol import AnalysisPolicy, Assessment
 
 
 def tail_pvalue(n: int, successes: int) -> float:
@@ -196,7 +196,7 @@ def _matrix(protocol, observations, *, reverse=False):
     if role == "calibration":
         if revision != "r0":
             raise ValueError("calibration requires stock control")
-    elif revision not in STUDY_REVISIONS:
+    elif not protocol.accepts_revision(revision):
         raise ValueError("matrix requires an applied revision")
     bindings = {b.dataset_id: b for b in protocol.datasets if b.role == role}
     expected = {(key, seed) for key in bindings for seed in protocol.seeds}
@@ -324,31 +324,36 @@ def calibrate_null(protocol, observations):
     )
 
 
-def select_revision(protocol, observations, *, eligible_revisions=None):
-    by_revision = {key: [] for key in STUDY_REVISIONS}
+def rank_revisions(protocol, observations, *, role, eligible_revisions=None):
+    """Apply the same complete-matrix scoring rule to DEV and selection."""
+    by_revision = {}
     for row in observations:
-        if (
-            not hasattr(row, "stock")
-            or row.stock.identity.role != "selection"
-            or row.stock.identity.revision_id not in by_revision
-        ):
-            return None
-        by_revision[row.stock.identity.revision_id].append(row)
+        if not hasattr(row, "stock"):
+            return ()
+        identity = row.stock.identity
+        if identity.role != role or not protocol.accepts_revision(identity.revision_id):
+            return ()
+        by_revision.setdefault(identity.revision_id, []).append(row)
     scores = []
     for revision, rows in by_revision.items():
-        if not rows:
-            continue
         try:
             deltas, guards = _matrix(protocol, rows)
         except _InvalidMeasurement:
             if protocol.schema_version >= 2:
                 continue
-            return None
+            return ()
         except (OverflowError, ValueError, TypeError):
-            return None
+            return ()
         if guards and (eligible_revisions is None or revision in eligible_revisions):
             scores.append((revision, math.fsum(deltas) / len(deltas)))
-    return min(scores, key=lambda item: (-item[1], item[0]))[0] if scores else None
+    return tuple(key for key, _ in sorted(scores, key=lambda item: (-item[1], item[0])))
+
+
+def select_revision(protocol, observations, *, eligible_revisions=None):
+    ranked = rank_revisions(
+        protocol, observations, role="selection", eligible_revisions=eligible_revisions
+    )
+    return ranked[0] if ranked else None
 
 
 def confirm_revision(protocol, frozen, calibration, observations):

@@ -20,6 +20,21 @@ def forbidden(*args, **kwargs):
     pytest.fail("unexpected model or worker launch")
 
 
+def study_clients():
+    return tuple(
+        llm.AIInference(
+            LLMConfig(
+                provider="openrouter",
+                model_name="z-ai/glm-5.3-flash",
+                api_key="fixture",
+                caching=CachingConfig(enabled=False),
+                completion_params={"max_tokens": 100},
+            )
+        )
+        for _ in range(3)
+    )
+
+
 def test_provided_method_excerpt_has_truthful_access_and_provenance():
     from fedotllm.agents.evolve.research.development_run import normalize_papers
 
@@ -65,25 +80,10 @@ def test_preparation_builds_two_real_revisions_then_seals(
     monkeypatch.setattr(data, "_load_official_fold", load_before_seal)
 
     def clients():
-        # Every stage, including client creation, is under the controller lock.
+        # Config inspection precedes spending and remains under the controller lock.
         with pytest.raises(ControllerBusy), controller_lock(study["control_root"]):
             pass
-        store = EvidenceStore.open_readonly(
-            study["workspace"], study["protocol"], control_root=study["control_root"]
-        )
-        assert len(store.checked_dev_baseline_results()) == 3
-        return tuple(
-            llm.AIInference(
-                LLMConfig(
-                    provider="openrouter",
-                    model_name="z-ai/glm-5.3-flash",
-                    api_key="fixture",
-                    caching=CachingConfig(enabled=False),
-                    completion_params={"max_tokens": 100},
-                )
-            )
-            for _ in range(3)
-        )
+        return study_clients()
 
     scenario = request.node.callspec.params["scripted_provider"]
     autonomous = scenario != "manual"
@@ -91,8 +91,10 @@ def test_preparation_builds_two_real_revisions_then_seals(
         from fedotllm.agents.evolve.research import agents
 
         measure = agents.measure_fedot_tests
+        local_calls = []
 
         def test_output_with_closed_marker(checkout):
+            local_calls.append(checkout.name)
             result = measure(checkout)
             if result.failed_nodes:
                 result.output += "\nCLOSED_RESULT_MUST_STAY_LOCAL=canary"
@@ -118,7 +120,30 @@ def test_preparation_builds_two_real_revisions_then_seals(
     if autonomous:
         study.pop("file_path")
         study.pop("line")
-    seal = prepare_study(**study, client_factory=clients)
+    if scenario == "autonomous-tests":
+        from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+        def interrupt_before_register(self, revision):
+            raise RuntimeError("interrupted after local experiment")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(EvidenceStore, "record_revision", interrupt_before_register)
+            with pytest.raises(
+                RuntimeError, match="interrupted after local experiment"
+            ):
+                prepare_study(**study, client_factory=clients)
+        assert len(scripted_provider) == 5
+        before_resume = list(local_calls)
+        scheduler = SharedPairScheduler(2)
+        try:
+            seal = prepare_study(
+                **(study | {"scheduler": scheduler}), client_factory=clients
+            )
+        finally:
+            scheduler.shutdown()
+        assert not {"r1", "r1-repair"}.intersection(local_calls[len(before_resume) :])
+    else:
+        seal = prepare_study(**study, client_factory=clients)
     assert all(
         "CLOSED_RESULT_MUST_STAY_LOCAL" not in prompt for prompt in scripted_provider
     )
@@ -178,8 +203,18 @@ def test_preparation_builds_two_real_revisions_then_seals(
             == "search"
         )
     assert store.load_exposed() is None
-    with pytest.raises(ValueError, match="workspace"):
-        prepare_study(**study, client_factory=forbidden)
+    from fedotllm.agents.evolve.research.development_run import resume_study
+
+    assert (
+        resume_study(
+            study["protocol"],
+            study["workspace"],
+            study["control_root"],
+            scheduler=study["scheduler"],
+            client_factory=forbidden,
+        )
+        == seal
+    )
     assert ledger.snapshot()["spent"]["requests"] == (8 if autonomous else 5)
 
 
@@ -226,27 +261,107 @@ def test_invalid_source_location_fails_before_spending(study, monkeypatch, locat
     assert not (study["control_root"] / "ledger" / "state.json").exists()
 
 
-def test_interrupted_study_refuses_reuse_of_either_workspace_or_paid_ledger(
+def test_interrupted_study_rejects_other_owner_and_effective_configuration(
     study, monkeypatch
 ):
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
     from fedotllm.agents.evolve.research.development_run import prepare_study
 
-    def interrupted():
+    original = runner.profile_development
+
+    def interrupted(**kwargs):
+        original(**kwargs)
         raise RuntimeError("interrupted after DEV profiling")
 
-    with pytest.raises(RuntimeError, match="interrupted"):
-        prepare_study(**study, client_factory=interrupted)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runner, "profile_development", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            prepare_study(**study, client_factory=study_clients)
     ledger = BudgetLedger(study["control_root"] / "ledger", study["protocol"])
     paid = ledger.snapshot()
     assert paid["spent"]["sides"] == 45
     assert paid["spent"]["requests"] == 0
+
+    def different_clients():
+        clients = study_clients()
+        clients[0].completion_params["temperature"] = 0.4
+        return clients
+
     monkeypatch.setattr(runner, "evaluate_pairs", forbidden)
-    with pytest.raises(ValueError, match="workspace"):
-        prepare_study(**study, client_factory=forbidden)
-    alternate = study["workspace"].with_name("fresh-workspace")
-    with pytest.raises(ValueError, match="ledger"):
-        prepare_study(**(study | {"workspace": alternate}), client_factory=forbidden)
+    scheduler = SharedPairScheduler(2)
+    try:
+        resume = study | {"scheduler": scheduler}
+        alternate = study["workspace"].with_name("fresh-workspace")
+        with pytest.raises(ValueError, match="ledger"):
+            prepare_study(
+                **(resume | {"workspace": alternate}), client_factory=forbidden
+            )
+        with pytest.raises(ValueError, match="binding"):
+            prepare_study(
+                **(resume | {"line": 1, "papers": ["doi:example"]}),
+                client_factory=forbidden,
+            )
+        with pytest.raises(ValueError, match="binding"):
+            prepare_study(**resume, client_factory=different_clients)
+    finally:
+        scheduler.shutdown()
     assert ledger.snapshot() == paid
+
+
+@pytest.mark.parametrize(
+    "study,scripted_provider", [("portfolio", "portfolio")], indirect=True
+)
+def test_portfolio_shares_stock_and_seals_only_ranked_revisions(
+    study, scripted_provider
+):
+    from dataclasses import replace
+    from fedotllm.agents.evolve.research.confirmation_run import run_confirmation
+    from fedotllm.agents.evolve.research.development_run import prepare_study
+
+    protocol = study["protocol"]
+    assert protocol.plan()["comparison_counts"] == {
+        "dev": 4,
+        "selection": 1,
+        "final": 1,
+    }
+    with pytest.raises(ValueError, match="planned portfolio comparisons"):
+        replace(protocol, M=3, policy=replace(protocol.policy, M=3))
+    seal = prepare_study(**study, client_factory=study_clients)
+    store = EvidenceStore.open_readonly(
+        study["workspace"], protocol, control_root=study["control_root"]
+    )
+    ledger = BudgetLedger(study["control_root"] / "ledger", protocol)
+    first, second = (store.load_proposal(slot=i) for i in (1, 2))
+    assert first.proposal_id != second.proposal_id
+    assert store.load_revision("r1").proposal_id == first.proposal_id
+    assert store.load_revision("r2").parent_revision_id == "r1"
+    assert store.load_revision("r3").proposal_id == second.proposal_id
+    assert store.load_revision("r4").parent_revision_id == "r3"
+    assert store.sealed_dev_digest() == seal
+    assert store.selection_revision_ids() == (
+        "r1",
+    )  # Equal measured effect, fixed tie break.
+    assert store.branch_stop(2) == "revision_cap_reached"
+    assert (
+        ledger.snapshot()["spent"]["sides"] == 81
+    )  # 54 calibration, 3 stock DEV, 24 DEV.
+    assert len(scripted_provider) == 10
+    assert (
+        "prior_dev" in scripted_provider[5]
+        and '"revision_id": "r1"' in scripted_provider[5]
+    )
+    assert str(study["workspace"]) not in scripted_provider[5]
+    decision = run_confirmation(
+        protocol,
+        study["workspace"],
+        study["control_root"],
+        scheduler=study["scheduler"],
+    )
+    assert decision.revision_id == "r1"
+    assert len(store.checked_receipts("selection", protocol.hash, "r1")) == 6
+    assert store.checked_receipts("selection", protocol.hash, "r2") == ()
+    assert ledger.snapshot()["spent"]["sides"] == 93
+    assert len(scripted_provider) == 10
 
 
 def test_preparation_cannot_write_ledger_into_immutable_source(study, monkeypatch):
