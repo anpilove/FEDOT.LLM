@@ -2168,3 +2168,41 @@ def test_broad_vetoes_contract_repair_even_when_scope_model_calls_it_mechanism(
     assert rejected["scope_review"]["decision"] == expected_decision
     assert rejected["scope_review"]["is_only_contract_repair"] is repair_flag
     assert result["hypotheses"][0]["source_context"]["related_sites"] == []
+
+
+def test_discovery_passes_retrieved_literature_to_hypothesis(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+    from fedotllm.agents.evolve.discovery import literature
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    monkeypatch.setattr(
+        literature,
+        "search_papers",
+        lambda query: "abstract only https://arxiv.org/abs/2401.12345",
+    )
+    monkeypatch.setattr(
+        literature,
+        "read_paper",
+        lambda query: "READ_METHOD_MARKER https://arxiv.org/html/2401.12345",
+    )
+    client, prompts = _discovery_transport(
+        monkeypatch,
+        [
+            {"action": "paper_search", "query": "pipeline search"},
+            {"action": "paper_read", "query": "https://arxiv.org/abs/2401.12345"},
+            opened,
+            proposal,
+        ],
+    )
+    result = discover_hypotheses(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=8,
+        max_cost_usd=2,
+    )
+    assert result["saved"] == 1
+    assert "READ_METHOD_MARKER" in str(prompts[-1])
+    assert "abstract only" in str(prompts[-1])
+    assert "READ_METHOD_MARKER" in json.dumps(result["hypotheses"][0]["navigation"])

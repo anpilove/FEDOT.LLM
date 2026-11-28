@@ -425,6 +425,29 @@ def run_research_tool(
     and falls back to the symbol; ``callers`` prefers the symbol.
     """
 
+    if action in {"paper_search", "paper_read"}:
+        from fedotllm.agents.evolve.discovery.literature import (
+            search_papers,
+            read_paper,
+        )
+
+        try:
+            output = (search_papers if action == "paper_search" else read_paper)(query)
+        except Exception as exc:
+            output = (
+                f"Literature unavailable ({type(exc).__name__}); source was not read."
+            )
+        from datetime import datetime, timezone
+        from hashlib import sha256
+
+        excerpt = output[:4500]
+        output = (
+            f"Retrieved at {datetime.now(timezone.utc).isoformat()}; "
+            f"excerpt SHA256={sha256(excerpt.encode()).hexdigest()}\n"
+            f"Bounded excerpt; any remaining source text is unread:\n{excerpt}"
+        )
+        _trace({"tool": action, "query": query, "output": output})
+        return query, output
     if action == "search":
         return query, search_runtime(checkout, query)
     if action == "symbol":

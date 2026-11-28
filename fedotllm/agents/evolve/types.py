@@ -25,6 +25,8 @@ class ToolAction(str, Enum):
     SYMBOL = "symbol"
     CALLERS = "callers"
     DOCS = "docs"
+    PAPER_SEARCH = "paper_search"
+    PAPER_READ = "paper_read"
     PICK = "pick"
     PATCH = "patch"
     CANNOT_FIX = "cannot_fix"

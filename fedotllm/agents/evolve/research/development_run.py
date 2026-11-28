@@ -1035,7 +1035,21 @@ def discover_hypotheses(
                                 source_context=context,
                                 prior_hypotheses=model_prior,
                                 scope=scope,
-                                papers=papers,
+                                papers=[
+                                    *papers,
+                                    *[
+                                        {
+                                            "reference": step["query"],
+                                            "excerpt": step["output"],
+                                            "provenance": step["action"],
+                                            "applicability": "unverified external literature; check against source",
+                                        }
+                                        for step in trace
+                                        if step.get("action")
+                                        in {"paper_search", "paper_read"}
+                                        and "output" in step
+                                    ],
+                                ],
                                 initial_plan=initial_plan,
                             )
                             record.update(
