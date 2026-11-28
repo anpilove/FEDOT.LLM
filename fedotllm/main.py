@@ -76,7 +76,6 @@ class FedotAI:
             config=self.config, dataset_path=self.task_path, workspace=self.workspace
         ).create_graph()
         researcher_agent = ResearcherAgent(config=self.config).create_graph()
-
         entry_point = SupervisorAgent(
             config=self.config,
             automl_agent=automl_agent,

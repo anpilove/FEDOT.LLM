@@ -27,6 +27,8 @@ class CachingConfig(BaseModel):
 class LLMConfig(BaseModel):
     provider: str = "openai"
     model_name: str = "gpt-4o"
+    # Comma-separated OpenRouter ids tried after LLMRequestTimeout (hang).
+    fallback_models: str = ""
     base_url: Optional[str] = None
     api_key: Optional[str] = None
     caching: CachingConfig = Field(default_factory=CachingConfig)
@@ -49,9 +51,17 @@ class LangfuseConfig(BaseModel):
     secret_key: Optional[str] = None
 
 
+class EvolveConfig(BaseModel):
+    """Model overrides used by the standalone metric-guided EvolveAgent."""
+
+    reader_model: str = ""
+    fixer_model: str = ""
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embeddings: EmbeddingsConfig = Field(default_factory=EmbeddingsConfig)
     langfuse: LangfuseConfig = Field(default_factory=LangfuseConfig)
     automl: AutoMLConfig = Field(default_factory=AutoMLConfig)
+    evolve: EvolveConfig = Field(default_factory=EvolveConfig)
     session_id: Optional[str] = Field(default=None)

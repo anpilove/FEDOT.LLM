@@ -38,7 +38,10 @@ class SupervisorAgent(Agent):
     def create_graph(self):
         workflow = StateGraph(SupervisorState)
 
-        workflow.add_node("choose_next", partial(router_node, inference=self.inference))
+        workflow.add_node(
+            "choose_next",
+            partial(router_node, inference=self.inference),
+        )
         workflow.add_node("researcher", self.researcher_agent)
         workflow.add_node("automl", self.automl_agent)
 
@@ -46,7 +49,6 @@ class SupervisorAgent(Agent):
             return state
 
         workflow.add_node("finish", finish_execution)
-
         workflow.add_edge(START, "choose_next")
         workflow.add_edge("researcher", "choose_next")
         workflow.add_edge("automl", "finish")
@@ -60,7 +62,8 @@ class ChooseNext(BaseModel):
         description="""The next agent to act or finish.
 finish - the conversation is finished.
 automl - responsible for automl tasks, can building machine learning models, ML pipelines, **build**
-researcher - responsible for QA about the Fedot framework.""",
+researcher - responsible for QA about the Fedot framework.
+""",
     )
 
 
@@ -68,19 +71,19 @@ def router_node(
     state: SupervisorState,
     inference: AIInference,
 ) -> Command:
-    """
-    Router node to choose the next agent based on the current state and inference.
-    """
-
+    """Router node to choose the next agent based on the current state and inference."""
     messages = convert_to_openai_messages(state["messages"])
     messages = [messages] if isinstance(messages, dict) else messages
     messages.append({"role": "user", "content": choose_next_prompt()})
 
     response = inference.query(messages)
     response = response.strip().lower()
-    match = re.search(r"\b(automl|researcher|finish)\b", response)
+    pattern = r"\b(automl|researcher|finish)\b"
+    match = re.search(pattern, response)
     if not match:
         raise ValueError(
-            f"Invalid response from inference: '{response}'. Expected 'automl', 'researcher', or 'finish'."
+            f"Invalid response from inference: '{response}'. "
+            "Expected 'automl', 'researcher', or 'finish'."
         )
-    return Command(goto=match.group(0))
+    choice = match.group(0)
+    return Command(goto=choice)
