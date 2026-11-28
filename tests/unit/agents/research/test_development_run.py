@@ -309,14 +309,24 @@ def test_interrupted_study_rejects_other_owner_and_effective_configuration(
 
 
 @pytest.mark.parametrize(
-    "study,scripted_provider", [("portfolio", "portfolio")], indirect=True
+    "study,scripted_provider",
+    [
+        ("portfolio", case)
+        for case in ("portfolio", "portfolio-empty", "portfolio-unchanged")
+    ],
+    indirect=True,
 )
 def test_portfolio_shares_stock_and_seals_only_ranked_revisions(
-    study, scripted_provider
+    study, scripted_provider, monkeypatch, request
 ):
     from dataclasses import replace
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from fedotllm.agents.evolve.research import agents
     from fedotllm.agents.evolve.research.confirmation_run import run_confirmation
-    from fedotllm.agents.evolve.research.development_run import prepare_study
+    from fedotllm.agents.evolve.research.development_run import (
+        prepare_study,
+        resume_study,
+    )
 
     protocol = study["protocol"]
     assert protocol.plan()["comparison_counts"] == {
@@ -326,42 +336,101 @@ def test_portfolio_shares_stock_and_seals_only_ranked_revisions(
     }
     with pytest.raises(ValueError, match="planned portfolio comparisons"):
         replace(protocol, M=3, policy=replace(protocol.policy, M=3))
-    seal = prepare_study(**study, client_factory=study_clients)
-    store = EvidenceStore.open_readonly(
-        study["workspace"], protocol, control_root=study["control_root"]
-    )
+
+    def open_store():
+        return EvidenceStore.open_readonly(
+            study["workspace"], protocol, control_root=study["control_root"]
+        )
+
+    invalid = request.node.callspec.params["scripted_provider"] != "portfolio"
+    scheduler = study["scheduler"]
+    if invalid:
+        analyze = agents.analyze_dev
+
+        def analyze_causal(**kwargs):
+            # Exercise the causal Verifier on r1 with the small engineering roster.
+            if kwargs["evidence"].active_revision_id == "r1":
+                kwargs["revision"] = open_store().load_revision("r1")
+            return analyze(**kwargs)
+
+        monkeypatch.setattr(agents, "analyze_dev", analyze_causal)
+        capture = agents.capture_structured_create
+
+        def interrupt(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            if kwargs["stage"] == "research_diagnosis":
+                raise RuntimeError("interrupted after paid diagnosis")
+            return result
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(agents, "capture_structured_create", interrupt)
+            with pytest.raises(RuntimeError, match="interrupted after paid diagnosis"):
+                prepare_study(**study, client_factory=study_clients)
+        assert len(scripted_provider) == 3
+        assert open_store().dev_outcome("r1") is None
+        scheduler = SharedPairScheduler(2)
+        request.addfinalizer(scheduler.shutdown)
+        seal = resume_study(
+            protocol,
+            study["workspace"],
+            study["control_root"],
+            scheduler=scheduler,
+            client_factory=study_clients,
+        )
+    else:
+        seal = prepare_study(**study, client_factory=study_clients)
+
+    store = open_store()
     ledger = BudgetLedger(study["control_root"] / "ledger", protocol)
     first, second = (store.load_proposal(slot=i) for i in (1, 2))
     assert first.proposal_id != second.proposal_id
     assert store.load_revision("r1").proposal_id == first.proposal_id
-    assert store.load_revision("r2").parent_revision_id == "r1"
+    if invalid:
+        assert (
+            store.branch_stop(1)
+            == store.dev_outcome("r1")["issue"]
+            == "invalid_diagnosis"
+        )
+        assert store.dev_outcome("r1")["diagnosis"] is None
+        assert store.saved_revision("r2") is None
+    else:
+        assert store.load_revision("r2").parent_revision_id == "r1"
     assert store.load_revision("r3").proposal_id == second.proposal_id
     assert store.load_revision("r4").parent_revision_id == "r3"
     assert store.sealed_dev_digest() == seal
-    assert store.selection_revision_ids() == (
-        "r1",
-    )  # Equal measured effect, fixed tie break.
+    winner, winner_proposal = ("r3", second) if invalid else ("r1", first)
+    assert store.selection_revision_ids() == (winner,)
     assert store.branch_stop(2) == "revision_cap_reached"
+    provider_count = 8 if invalid else 10
+    dev_sides = 75 if invalid else 81
+    assert ledger.snapshot()["spent"]["sides"] == dev_sides
     assert (
-        ledger.snapshot()["spent"]["sides"] == 81
-    )  # 54 calibration, 3 stock DEV, 24 DEV.
-    assert len(scripted_provider) == 10
-    assert (
-        "prior_dev" in scripted_provider[5]
-        and '"revision_id": "r1"' in scripted_provider[5]
+        ledger.snapshot()["spent"]["requests"]
+        == len(scripted_provider)
+        == provider_count
     )
-    assert str(study["workspace"]) not in scripted_provider[5]
+    next_proposal_prompt = scripted_provider[3 if invalid else 5]
+    assert (
+        "prior_dev" in next_proposal_prompt
+        and '"revision_id": "r1"' in next_proposal_prompt
+    )
+    assert str(study["workspace"]) not in next_proposal_prompt
+    report = store.verification_report()
+    assert report["proposal_id"] is None
+    assert report["claim_scope"] is None
+    assert len(report["portfolio"]["proposals"]) == 2
+
     decision = run_confirmation(
-        protocol,
-        study["workspace"],
-        study["control_root"],
-        scheduler=study["scheduler"],
+        protocol, study["workspace"], study["control_root"], scheduler=scheduler
     )
-    assert decision.revision_id == "r1"
-    assert len(store.checked_receipts("selection", protocol.hash, "r1")) == 6
+    assert decision.revision_id == winner
+    assert len(store.checked_receipts("selection", protocol.hash, winner)) == 6
     assert store.checked_receipts("selection", protocol.hash, "r2") == ()
-    assert ledger.snapshot()["spent"]["sides"] == 93
-    assert len(scripted_provider) == 10
+    assert ledger.snapshot()["spent"]["sides"] == dev_sides + 12
+    assert len(scripted_provider) == provider_count
+    report = store.verification_report()
+    assert report["proposal_id"] == winner_proposal.proposal_id
+    assert report["claim_scope"] == winner_proposal.claim_scope
 
 
 def test_preparation_cannot_write_ledger_into_immutable_source(study, monkeypatch):

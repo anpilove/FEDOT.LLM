@@ -180,6 +180,10 @@ def study(tmp_path, protocol_payload, monkeypatch, request):
         tmp_path,
     )
     (source / "fedot" / "__init__.py").write_text("")
+    if portfolio:
+        (source / "fedot" / "module.py").write_text(
+            "value = 0\n\ndef untouched():\n    return value\n"
+        )
     tests = source / "test" / "unit"
     tests.mkdir(parents=True)
     (tests / "test_module.py").write_text(
@@ -249,14 +253,31 @@ def scripted_provider(monkeypatch, request):
             ),
             diagnosis,
         ]
-    if getattr(request, "param", None) == "portfolio":
+    scenario = getattr(request, "param", None)
+    if scenario in {"portfolio", "portfolio-empty", "portfolio-unchanged"}:
+        responses[0]["claim_scope"] = "component"
         responses += [
-            responses[0] | {"hypothesis": "A larger value changes output"},
+            responses[0]
+            | {
+                "hypothesis": "A larger value changes output",
+                "claim_scope": "whole_revision",
+            },
             responses[1] | {"new_code": "value = 3"},
             diagnosis,
             responses[3] | {"new_code": "value = 4"},
             diagnosis,
         ]
+        if scenario != "portfolio":
+            responses[2] = diagnosis | {
+                "causal_check": "whole_revision",
+                "causal_reason": "The modified mechanism explains the change",
+                "mechanism_targets": (
+                    []
+                    if scenario == "portfolio-empty"
+                    else [{"file_path": "fedot/module.py", "line": 4}]
+                ),
+            }
+            del responses[3:5]
     if getattr(request, "param", None) in {"autonomous", "autonomous-tests"}:
         responses[1]["behavior_probe"] = (
             "from fedot.module import value\n"

@@ -404,7 +404,8 @@ class BudgetLedger:
         }
         if (
             not isinstance(record, dict)
-            or set(record) - {"request_digest", "response_digest"} != fields
+            or set(record) - {"request_digest", "response_digest", "provider_bill"}
+            != fields
         ):
             raise LedgerError("invalid ticket schema")
         identity = ExperimentIdentity(**record["identity"])
@@ -437,6 +438,24 @@ class BudgetLedger:
             if "request_digest" not in record or record["starts"] != 1:
                 raise LedgerError("provider response has no physical start")
             _digest(record["response_digest"], "response digest")
+        if "provider_bill" in record:
+            bill = record["provider_bill"]
+            if (
+                not isinstance(bill, dict)
+                or set(bill)
+                != {"request_digest", "response_digest", "provider_id", "usd_micros"}
+                or "response_digest" not in record
+                or bill["request_digest"] != record["request_digest"]
+                or bill["response_digest"] != record["response_digest"]
+                or not isinstance(bill["provider_id"], str)
+                or not bill["provider_id"].strip()
+                or record["state"] != "complete"
+                or record["actual"]
+                != BudgetAmount(requests=1, usd_micros=bill["usd_micros"]).to_dict()
+            ):
+                raise LedgerError(
+                    "late provider bill does not match settled accounting"
+                )
         receipt_hash = record["receipt_hash"]
         if receipt_hash is not None and (
             record["state"] != "complete"
@@ -556,6 +575,10 @@ class BudgetLedger:
             raise LedgerError("actual must be BudgetAmount or unknown None")
         with self._transaction() as state:
             record = self._record_for(state, ticket)
+            if "request_digest" in record and actual is not None:
+                raise LedgerError(
+                    "provider cost requires its durable response or matched bill"
+                )
             self._complete_checked(record, actual)
             self._publish(state)
 
@@ -667,6 +690,13 @@ class BudgetLedger:
             raise LedgerError("provider response lacks a matching physical start")
         if "response_digest" in record:
             cost = usage["usd_micros"]
+            bill = record.get("provider_bill")
+            if bill is not None:
+                if cost is not None or response["provider_id"] != bill["provider_id"]:
+                    raise LedgerError(
+                        "late provider bill conflicts with the original response"
+                    )
+                cost = bill["usd_micros"]
             actual = (
                 None
                 if cost is None
@@ -709,6 +739,52 @@ class BudgetLedger:
             path = self._provider_path(ticket.ticket_id)
             _directory(path.parent)
             write_json_atomic(path, wanted)
+
+    def reconcile_provider_cost(
+        self, ticket, *, request_digest, response_digest, provider_id, usd_micros
+    ):
+        """Settle an externally authenticated bill for an existing unknown-cost response.
+
+        The caller authenticates the bill with the provider. This transition
+        checks the exact request, response and provider ID, then updates the
+        accounting and its bill binding in one atomic ledger publication.
+        """
+        _digest(request_digest, "request digest")
+        _digest(response_digest, "response digest")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise LedgerError("late provider bill requires a provider ID")
+        actual = BudgetAmount(requests=1, usd_micros=usd_micros)
+        bill = {
+            "request_digest": request_digest,
+            "response_digest": response_digest,
+            "provider_id": provider_id,
+            "usd_micros": usd_micros,
+        }
+        with self._transaction() as state:
+            record = self._record_for(state, ticket)
+            if (
+                ticket.identity.kind != "llm"
+                or record.get("request_digest") != request_digest
+            ):
+                raise LedgerError("late provider bill does not match the request")
+            envelope = self._read_response(record)
+            if (
+                envelope is None
+                or envelope["digest"] != response_digest
+                or envelope["response"]["provider_id"] != provider_id
+                or envelope["response"]["usage"]["usd_micros"] is not None
+            ):
+                raise LedgerError(
+                    "late provider bill does not match an unknown-cost response"
+                )
+            saved = record.get("provider_bill")
+            if saved is not None:
+                if saved != bill:
+                    raise LedgerError("late provider bill differs from settled cost")
+                return
+            self._complete_checked(record, actual)
+            record.update(response_digest=response_digest, provider_bill=bill)
+            self._publish(state)
 
     def _reconcile_response(self, record, envelope):
         response = envelope["response"]

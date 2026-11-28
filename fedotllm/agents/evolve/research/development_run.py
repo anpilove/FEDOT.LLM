@@ -24,6 +24,7 @@ from .runtime import runtime_description
 from .protocol import (
     BudgetAmount,
     ExperimentIdentity,
+    InvalidDiagnosis,
     _absolute_path,
     canonical_digest,
     load_protocol,
@@ -346,18 +347,16 @@ def _advance_proposal(
                 evidence=evidence,
                 revision=revision if scientific else None,
             )
-        except (EmptyLLMResponse, ValidationError) as error:
+            store.record_dev_outcome(revision_id, diagnosis=diagnosis)
+        except (EmptyLLMResponse, ValidationError, InvalidDiagnosis):
             if protocol.portfolio is None:
                 raise
             store.record_dev_outcome(revision_id, issue="invalid_diagnosis")
-            raise agents.InvalidHypothesis(
-                "Verifier returned no usable diagnosis"
-            ) from error
+            return "invalid_diagnosis"
         except ProviderBudgetExceeded:
             if protocol.portfolio:
                 store.record_dev_outcome(revision_id, issue="budget_exhausted")
             raise
-        store.record_dev_outcome(revision_id, diagnosis=diagnosis)
         parent = revision
     return "revision_cap_reached"
 

@@ -1565,6 +1565,10 @@ class ResearchProposal(_Record):
         _strings(self, "scope_recommendation")
 
 
+class InvalidDiagnosis(ValueError):
+    """The Verifier response contains unusable diagnosis content."""
+
+
 @dataclass(frozen=True)
 class DevDiagnosis(_Record):
     study_id: str
@@ -1587,10 +1591,17 @@ class DevDiagnosis(_Record):
     )
 
     def __post_init__(self):
-        for name in ("study_id", "proposal_id", "revision_id", "next_check"):
+        for name in ("study_id", "proposal_id", "revision_id"):
             _text(getattr(self, name), name)
         _digest(self.protocol_hash, "protocol_hash")
         _digest(self.evidence_digest, "evidence_digest")
+        try:
+            self._validate_content()
+        except ValueError as error:
+            raise InvalidDiagnosis(str(error)) from error
+
+    def _validate_content(self):
+        _text(self.next_check, "next_check")
         _choice(self.outcome, {"support", "refute", "uncertain"}, "diagnosis outcome")
         _strings(self, "observations")
         _strings(self, "counterevidence")

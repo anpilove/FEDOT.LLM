@@ -445,6 +445,50 @@ def test_reopens_paid_structured_response_without_transport(
         client.create("changed prompt", Answer)
     assert calls == [False]
 
+    if failure == "unknown_cost":
+        from dataclasses import replace
+
+        response_path = next((ledger.root / "provider").glob("*.json"))
+        original_response = response_path.read_bytes()
+        record = next(iter(snapshot["tickets"].values()))
+        binding = {
+            "request_digest": record["request_digest"],
+            "response_digest": record["response_digest"],
+            "provider_id": "gen-original",
+            "usd_micros": 3,
+        }
+        ticket = ledger.reserve(
+            identity_factory(kind="llm", side=None),
+            BudgetAmount(requests=1, usd_micros=100),
+            request_digest=binding["request_digest"],
+        )
+        for invalid in (
+            {"request_digest": "b" * 64},
+            {"response_digest": "c" * 64},
+            {"provider_id": "gen-other"},
+        ):
+            with pytest.raises(budget.LedgerError):
+                ledger.reconcile_provider_cost(ticket, **(binding | invalid))
+        with pytest.raises(budget.LedgerError):
+            ledger.reconcile_provider_cost(replace(ticket, generation=99), **binding)
+        assert ledger.snapshot() == snapshot
+        with pytest.raises(budget.LedgerError):
+            ledger.complete(ticket, BudgetAmount(requests=1, usd_micros=3))
+        ledger.reconcile_provider_cost(ticket, **binding)
+        ledger.reconcile_provider_cost(ticket, **binding)
+        with pytest.raises(budget.LedgerError):
+            ledger.reconcile_provider_cost(ticket, **(binding | {"usd_micros": 4}))
+        ledger, bridge = _bridge(tmp_path, protocol_file, identity_factory, client)
+        ledger.check_provider_recovery()
+        with bridge:
+            assert client.create("hello", Answer).answer == 7
+        assert calls == [False]
+        settled = ledger.snapshot()
+        assert settled["spent"]["requests"] == settled["physical_starts"] == 1
+        assert settled["spent"]["usd_micros"] == 3
+        assert settled["reserved"]["usd_micros"] == 0
+        assert response_path.read_bytes() == original_response
+
 
 def test_provider_seal_blocks_new_physical_requests(
     tmp_path, protocol_file, identity_factory, client, monkeypatch

@@ -31,6 +31,7 @@ from .protocol import (
     ExperimentIdentity,
     FrozenCandidate,
     FrozenRevision,
+    InvalidDiagnosis,
     NativeLineCount,
     PairedObservation,
     Receipt,
@@ -564,7 +565,9 @@ class EvidenceStore:
                     )
 
     def portfolio_progress(self):
-        state = self._db.read()
+        return self._portfolio_progress(self._db.read())
+
+    def _portfolio_progress(self, state):
         return {
             "proposals": {
                 slot: row["proposal_id"] for slot, row in state["proposal"].items()
@@ -1487,6 +1490,7 @@ class EvidenceStore:
     ):
         with self._change() as state:
             rev = self._registered(state, revision_id)
+            self._check_checkout(rev)
             sides = self._checked(state, "dev", revision_id)
             expected = (
                 sum(b.role == "dev" for b in self.protocol.datasets)
@@ -1518,7 +1522,7 @@ class EvidenceStore:
                     target.line not in allowed.get(target.file_path, ())
                     for target in diagnosis.mechanism_targets or ()
                 ):
-                    raise ValueError(
+                    raise InvalidDiagnosis(
                         "diagnosis targets must be registered executable patch lines"
                     )
             rows = [
@@ -1747,6 +1751,25 @@ class EvidenceStore:
             }
 
         exposed = self._exposed(state)
+        frozen = exposed or self._frozen(state)
+        if frozen is not None:
+            proposal, _ = self._proposal_for_revision(
+                state, frozen.revision.revision_id
+            )
+            if proposal.proposal_id != frozen.revision.proposal_id:
+                raise ValueError("frozen revision proposal origin changed")
+            proposal_id, claim_scope = (
+                proposal.proposal_id,
+                proposal.claim_scope or "undetermined",
+            )
+        elif protocol.portfolio is None:
+            proposal = state["proposal"].get("proposal", {})
+            proposal_id, claim_scope = (
+                proposal.get("proposal_id"),
+                proposal.get("claim_scope") or "undetermined",
+            )
+        else:
+            proposal_id = claim_scope = None
         slots = [
             ("calibration", "calibration", "r0"),
             ("dev", "profile_development", "r0"),
@@ -1795,12 +1818,13 @@ class EvidenceStore:
             "study_id": protocol.study_id,
             "mode": protocol.mode,
             "work_kind": protocol.work_kind,
-            **({"portfolio": self.portfolio_progress()} if protocol.portfolio else {}),
-            "proposal_id": next(iter(state["proposal"].values()), {}).get(
-                "proposal_id"
+            **(
+                {"portfolio": self._portfolio_progress(state)}
+                if protocol.portfolio
+                else {}
             ),
-            "claim_scope": next(iter(state["proposal"].values()), {}).get("claim_scope")
-            or "undetermined",
+            "proposal_id": proposal_id,
+            "claim_scope": claim_scope,
             "dev_causal_check": protocol.plan()["dev_causal_check"]
             | {
                 "performed_component_ablation_sides": 0,
@@ -1936,7 +1960,7 @@ class EvidenceStore:
         complete = [
             key
             for key, row in state["journal"].items()
-            if row["coverage"] == "complete"
+            if row["coverage"] == "complete" and "issue" not in row
         ]
         pairs = [
             pair
