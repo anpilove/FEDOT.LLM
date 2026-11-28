@@ -1,0 +1,103 @@
+{
+  "archive_branch": "archive/cursor-research-20261128",
+  "active_branch": "dev",
+  "purpose": "Preserve historical Cursor branch heads; not an integration of their code into dev.",
+  "branches": [
+    {
+      "name": "cursor/column-types-probe-8090",
+      "sha": "ab46dd6245ee6d1fe51b59a289c6989dd2f032d0",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/early-screen-8090",
+      "sha": "c0bb19123dc1a298369ea0048f23aa6e18e091d1",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/eval-split-already-stratified-8090",
+      "sha": "5430360d4da1db30f292ec19c452c06d89a3d2e9",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-agent-fedot-verify-01e8",
+      "sha": "a42d177e875446a611253207accc4b87a7182e19",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-config-hunt-c798",
+      "sha": "61f95368ef01ded34c4b3a9397729f0f2667f81f",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-false-contracts-c798",
+      "sha": "27358c896feb104c7f05c585ab97868396a27850",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-mechanism-hypothesis-c798",
+      "sha": "1c7794ab64b73fc9cd661ce600f0b2a78bd374a2",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-probe-resume-c798",
+      "sha": "72c916bb6bcc399f5d77ad179ae23d6bfe29e4df",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/evolve-reliability-8090",
+      "sha": "8f3bea407751fd04ac3514ad152d467724c193fb",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/finish-abandoned-file-8090",
+      "sha": "9948aa8aa6bd797190a45bb73285bcf3fc349687",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/leave-rejected-file-8090",
+      "sha": "0d682de00804ef48fa903d648523f9d3692845f1",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/multimodal-copy-guard-8090",
+      "sha": "84cca5fb638b9725d3a8c5119b2f9f949d8f4e12",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/predict-reuses-fit-types-8090",
+      "sha": "ee6b7181423839364e4407305b8ca9303c2e8f45",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/reserve-stop-is-no-lead-8090",
+      "sha": "5667a15c6067e98ff9958d3f4aa26e36c0496ca9",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/shared-probe-exception-8090",
+      "sha": "c9abe62717e67cf5787947797a741787485f70e6",
+      "merged_into_dev": false,
+      "attached": false
+    },
+    {
+      "name": "cursor/unexercised-unique-count-8090",
+      "sha": "8631b81f978c6da1f05446a10a2019410eb13a05",
+      "merged_into_dev": false,
+      "attached": false
+    }
+  ]
+}
