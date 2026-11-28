@@ -2980,3 +2980,18 @@ def test_quality_job_cli_loads_registry_for_stock_only(tmp_path, monkeypatch):
     assert _cmd_quality_job(args, parser=object()) == 0
     journal = (args.workspace / "quality_jobs.jsonl").read_text(encoding="utf-8")
     assert '"event": "fedot_quality_stock"' in journal
+
+
+def test_artifact_only_worker_stages_skip_cpu_sampling(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.evaluation import _fedot_quality_worker as worker
+
+    monkeypatch.setattr(
+        worker, "_read_cpu_counters", lambda: pytest.fail("CPU counters were read")
+    )
+    artifact = tmp_path / "stages.json"
+    timings = worker._StageTimings(artifact, cpu_accounting_enabled=False)
+    with timings.measure("fit"):
+        assert artifact.exists()
+    state = json.loads(artifact.read_text())
+    assert state["cpu_accounting"]["source"] == "disabled_by_profile"
+    assert state["stage_timings"]["fit"]["status"] == "end"

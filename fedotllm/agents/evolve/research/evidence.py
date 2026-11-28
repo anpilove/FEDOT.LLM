@@ -31,10 +31,12 @@ from .protocol import (
     ExperimentIdentity,
     FrozenCandidate,
     FrozenRevision,
+    NativeLineCount,
     PairedObservation,
     Receipt,
     ResearchProposal,
     Revision,
+    STUDY_REVISIONS,
     StudyProtocol,
     Ticket,
     TrainProfile,
@@ -42,7 +44,7 @@ from .protocol import (
     _unique_object,
     canonical_digest,
 )
-from .runner import registry_for_case
+from .runner import registry_for_case, revision_trace_targets
 
 
 def project_dev_evidence(evidence: DevEvidence) -> dict:
@@ -51,7 +53,7 @@ def project_dev_evidence(evidence: DevEvidence) -> dict:
         raise ValueError("model projection requires typed DEV evidence")
 
     def side(receipt):
-        return {
+        result = {
             "metric": receipt.metric,
             "metric_valid": receipt.metric_valid,
             "status": receipt.status,
@@ -60,6 +62,11 @@ def project_dev_evidence(evidence: DevEvidence) -> dict:
             "worker_seconds": receipt.worker_seconds,
             "queue_seconds": receipt.queue_seconds,
         }
+        if receipt.native_trace is not None:
+            result["native_lines_observed"] = [
+                row.to_dict() for row in receipt.native_trace if row.hits
+            ]
+        return result
 
     def location(receipt):
         identity = receipt.identity
@@ -147,6 +154,35 @@ def _worker_attestations(observations, status):
     ):
         raise ValueError("missing or invalid tuning attestation")
     return {"metric_valid": metric_valid, "search_ran": search_ran, "was_tuned": tuned}
+
+
+def _native_trace(spec, observations, targets, status):
+    if canonical_digest(
+        {"targets": spec.get("native_trace_targets")}
+    ) != canonical_digest({"targets": targets}):
+        raise ValueError(
+            "worker native trace targets differ from the registered revision"
+        )
+    counts = observations.get("native_trace_counts")
+    if counts is None and (targets is None or status != "ok"):
+        return None
+    if (
+        targets is None
+        or not isinstance(counts, dict)
+        or counts.keys() != targets.keys()
+    ):
+        raise ValueError(
+            "worker native trace file coverage differs from the registered targets"
+        )
+    rows = []
+    for filename, lines in sorted(targets.items()):
+        hits = counts[filename]
+        if not isinstance(hits, dict) or hits.keys() != {str(line) for line in lines}:
+            raise ValueError(
+                "worker native trace line coverage differs from the registered targets"
+            )
+        rows.extend(NativeLineCount(filename, line, hits[str(line)]) for line in lines)
+    return tuple(rows)
 
 
 def _revision(raw):
@@ -497,6 +533,11 @@ class EvidenceStore:
                 queue_seconds=queue_seconds,
                 slot=slot,
             )
+            if self.protocol.schema_version >= 2 and identity.revision_id != "r0":
+                revision = self._registered(state, identity.revision_id)
+                plan["native_trace_targets"] = revision_trace_targets(
+                    revision, identity.side
+                )
             if identity.hash not in state["plans"]:
                 for key, prior in state["plans"].items():
                     if (
@@ -515,6 +556,7 @@ class EvidenceStore:
                     raise ValueError("cannot authorize a previously used invocation")
             _immutable(state["plans"], identity.hash, plan)
             self._active(state, identity)
+        return plan.get("native_trace_targets")
 
     def _terminal_timeout(self, identity, binding, paths, outcome, worker_elapsed):
         """Authenticate the native parent's separate terminal veto, not the worker's metric."""
@@ -768,7 +810,9 @@ class EvidenceStore:
         )
         status = result.get("status")
         flags = result.get("metric_observations")
-        if status not in {"ok", "crash", "timeout"} or not isinstance(flags, dict):
+        if status not in {"ok", "invalid", "crash", "timeout"} or not isinstance(
+            flags, dict
+        ):
             raise ValueError("invalid native worker status")
         duration = result.get("duration_s")
         if (
@@ -789,6 +833,22 @@ class EvidenceStore:
             exposed is None or exposed.revision.revision_id != identity.revision_id
         ):
             raise ValueError("FINAL witness requires matching shared exposure")
+        native_trace = None
+        failure_kind = None
+        terminal = completion.get("parent_timeout")
+        if self.protocol.schema_version >= 2:
+            native_trace = _native_trace(
+                spec, flags, plan.get("native_trace_targets"), status
+            )
+            if completion["status"] != "ok":
+                if terminal is not None:
+                    failure_kind = terminal["timeout_kind"]
+                elif completion["return_code"] < 0:
+                    failure_kind = "worker_signal"
+                elif status == "ok":
+                    failure_kind = "worker_exit"
+                else:
+                    failure_kind = result.get("failure_kind")
         receipt = Receipt(
             identity=identity,
             result_path=result_path,
@@ -802,9 +862,10 @@ class EvidenceStore:
             queue_seconds=plan["queue_seconds"],
             status=status,
             exposure_token=exposed.exposure_token if exposed is not None else None,
+            native_trace=native_trace,
+            failure_kind=failure_kind,
             **attestations,
         )
-        terminal = completion.get("parent_timeout")
         if completion["status"] == "timeout" and (
             "parent_timeout" not in completion
             or (terminal is None and status != "timeout")
@@ -1075,6 +1136,223 @@ class EvidenceStore:
             for r in self._checked(state, role, revision)
         )
 
+    def _verification_matrix(self, state, role, stage, revision_id, revisions):
+        from .analysis import (
+            assess_batch,
+            measurement_issue,
+            paired_effect,
+            primary_native_execution_observed,
+        )
+
+        protocol = self.protocol
+        receipts = self._checked(state, role, revision_id)
+        sides = ("stock",) if stage == "profile_development" else ("stock", "patch")
+        checked = {
+            (r.identity.dataset_id, r.identity.seed, r.identity.side): r
+            for r in receipts
+        }
+        planned = {
+            (origin["dataset_id"], origin["seed"], origin["side"])
+            for plan in state["plans"].values()
+            if (origin := plan["identity"])["stage"] == stage
+            and origin["revision_id"] == revision_id
+        }
+
+        def side_result(receipt, key):
+            if receipt is None:
+                return {"issue": "unverified_attempt" if key in planned else "missing"}
+            return {
+                "identity_hash": receipt.identity.hash,
+                "receipt_hash": receipt.hash,
+                "attempt": receipt.identity.attempt,
+                "status": receipt.status,
+                "failure_kind": receipt.failure_kind,
+                "metric": receipt.metric,
+                "metric_valid": receipt.metric_valid,
+                "search_ran": receipt.search_ran,
+                "was_tuned": receipt.was_tuned,
+                "worker_seconds": receipt.worker_seconds,
+                "queue_seconds": receipt.queue_seconds,
+                "result_path": str(receipt.result_path),
+                "result_sha256": receipt.result_sha256,
+                "worker_log_path": str(receipt.worker_log_path),
+                "worker_log_sha256": receipt.worker_log_sha256,
+                "native_lines_observed": [
+                    count.to_dict()
+                    for count in receipt.native_trace or ()
+                    if count.hits
+                ],
+                "native_target_lines": len(receipt.native_trace or ()),
+                "spec_sha256": state["witnesses"][receipt.identity.hash]["spec_sha256"],
+                "issue": measurement_issue(protocol, receipt),
+                "native_execution": (
+                    "unavailable"
+                    if not receipt.native_trace
+                    else "observed"
+                    if any(row.hits for row in receipt.native_trace)
+                    else "not_observed"
+                ),
+            }
+
+        datasets, families = [], {}
+        for binding in protocol.datasets:
+            if binding.role != role:
+                continue
+            descriptor = binding.descriptor
+            family = families.setdefault(
+                (descriptor.problem, descriptor.metric),
+                dict(
+                    problem=descriptor.problem,
+                    metric=descriptor.metric,
+                    groups=set(),
+                    datasets=0,
+                    valid=0,
+                    invalid=0,
+                    missing=0,
+                    losses_exceeded=0,
+                ),
+            )
+            family["groups"].add(binding.group_id)
+            family["datasets"] += 1
+            cases = []
+            for seed in protocol.seeds:
+                keys = {side: (binding.dataset_id, seed, side) for side in sides}
+                row = {
+                    side: side_result(checked.get(key), key)
+                    for side, key in keys.items()
+                }
+                missing = any(key not in checked for key in keys.values())
+                issue = any(side["issue"] for side in row.values())
+                status = "missing" if missing else "invalid" if issue else "valid"
+                family[status] += 1
+                case = {"seed": seed, "state": status, **row}
+                if len(sides) == 2 and status == "valid":
+                    delta, limit, loss = paired_effect(
+                        protocol,
+                        binding,
+                        row["stock"]["metric"],
+                        row["patch"]["metric"],
+                    )
+                    case.update(
+                        oriented_delta=delta, loss_limit=limit, loss_exceeded=loss
+                    )
+                    family["losses_exceeded"] += int(loss)
+                cases.append(case)
+            datasets.append(
+                {
+                    "dataset_id": binding.dataset_id,
+                    "group_id": binding.group_id,
+                    "source_id": binding.source_id,
+                    "task_id": descriptor.task_id,
+                    "purpose": binding.purpose,
+                    "problem": descriptor.problem,
+                    "metric": descriptor.metric,
+                    "higher_is_better": descriptor.higher_is_better,
+                    "split_digest": binding.split_digest,
+                    "manifest_sha256": binding.manifest_sha256,
+                    "seeds": cases,
+                }
+            )
+        for family in families.values():
+            family["independent_groups"] = len(family.pop("groups"))
+        observations = self._pairs(receipts) if len(sides) == 2 else ()
+        return {
+            "stage": stage,
+            "revision_id": revision_id,
+            "revision": revisions.get(revision_id),
+            "datasets": datasets,
+            "families": list(families.values()),
+            "assessment": assess_batch(protocol, observations).to_dict()
+            if len(sides) == 2
+            else None,
+            "primary_native_execution_observed": primary_native_execution_observed(
+                protocol, observations
+            ),
+            "verified_worker_seconds": sum(
+                receipt.worker_seconds for receipt in receipts
+            ),
+        }
+
+    def verification_report(self):
+        """Reopen evidence for the approved roster. FINAL stays closed until exposure."""
+        from .analysis import calibrate_null, confirm_revision
+
+        state = self._db.read()
+        protocol = self.protocol
+        revisions = {}
+        for key in state["revisions"]:
+            revision = self._registered(state, key)
+            self._check_checkout(revision)
+            revisions[key] = {
+                "revision_hash": revision.hash,
+                "proposal_id": revision.proposal_id,
+                "patch_hash": revision.patch_hash,
+                "checkout_hash": revision.checkout_hash,
+                "patch_edits": [vars(edit) for edit in revision.candidate.edits],
+            }
+
+        exposed = self._exposed(state)
+        slots = [
+            ("calibration", "calibration", "r0"),
+            ("dev", "profile_development", "r0"),
+        ]
+        slots.extend(
+            (role, role, revision)
+            for role in ("dev", "selection")
+            for revision in STUDY_REVISIONS
+        )
+        if exposed is not None:
+            slots.append(("final", "final", exposed.revision.revision_id))
+        matrices = [
+            self._verification_matrix(state, role, stage, revision, revisions)
+            for role, stage, revision in slots
+        ]
+        try:
+            calibration = calibrate_null(
+                protocol, self._pairs(self._checked(state, "calibration", "r0"))
+            )
+        except ValueError:
+            calibration = None
+        decision = None
+        if exposed is not None:
+            final = self._pairs(
+                self._checked(state, "final", exposed.revision.revision_id)
+            )
+            decision = confirm_revision(protocol, exposed, calibration, final).to_dict()
+        selection = None
+        if state["seal"]:
+            digest, winner = self._selection(state)
+            selection = {"digest": digest, "winner": winner}
+        return {
+            "study_id": protocol.study_id,
+            "mode": protocol.mode,
+            "work_kind": protocol.work_kind,
+            "proposal_id": state["proposal"].get("proposal", {}).get("proposal_id"),
+            "protocol_hash": protocol.hash,
+            "source_hash": protocol.source_hash,
+            "environment_hash": protocol.environment_hash,
+            "baseline_registry_hash": protocol.baseline_registry_hash,
+            "profile_hash": protocol.profile.hash,
+            "profile": protocol.profile.to_dict(),
+            "observation_policy": protocol.plan()["observation_policy"],
+            "policy": protocol.policy.to_dict(),
+            "seeds": protocol.seeds,
+            "final_exposed": exposed is not None,
+            "final_expected_datasets": sum(
+                binding.role == "final" for binding in protocol.datasets
+            ),
+            "native_trace_scope": "selected changed Python lines in native worker fit/predict and new threads",
+            "native_trace_limitations": [
+                "unhooked subprocesses",
+                "native frames",
+                "threads created before tracing",
+            ],
+            "calibration": calibration.to_dict() if calibration else None,
+            "selection": selection,
+            "decision": decision,
+            "matrices": matrices,
+        }
+
     def checked_proposal_id(self):
         proposal = self.load_proposal()
         return proposal.proposal_id if proposal else None
@@ -1137,14 +1415,28 @@ class EvidenceStore:
         return self._memory_digest(state)
 
     def _selection(self, state):
-        from .analysis import select_revision
+        from .analysis import (
+            assess_batch,
+            primary_native_execution_observed,
+            select_revision,
+        )
 
         if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
             raise ValueError("selection requires sealed DEV journal")
         rows = {}
         pairs = []
         represented = set()
+        scientific = self.protocol.can_confirm and self.protocol.schema_version >= 2
+        eligible = set() if scientific else None
         for key in sorted(state["revisions"]):
+            if scientific:
+                dev = self._pairs(self._checked(state, "dev", key))
+                if assess_batch(
+                    self.protocol, dev
+                ).signal != "invalid" and primary_native_execution_observed(
+                    self.protocol, dev
+                ):
+                    eligible.add(key)
             receipts = self._checked(state, "selection", key)
             checked_pairs = self._pairs(receipts)
             if checked_pairs:
@@ -1163,14 +1455,18 @@ class EvidenceStore:
         # The selector validates each submitted matrix. A registered revision
         # with no complete pair has no row through which it could be validated.
         winner = (
-            select_revision(self.protocol, pairs)
+            select_revision(self.protocol, pairs, eligible_revisions=eligible)
             if represented == rows.keys()
+            and (not scientific or represented == set(STUDY_REVISIONS))
             else None
         )
         return digest, winner
 
+    def selection_result(self):
+        return self._selection(self._db.read())
+
     def selection_digest(self):
-        digest, _ = self._selection(self._db.read())
+        digest, _ = self.selection_result()
         return digest
 
     def _frozen(self, state):

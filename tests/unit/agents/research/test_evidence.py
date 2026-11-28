@@ -241,6 +241,8 @@ def write_worker_result(
             stack_trace_path=paths["stack_trace_path"],
         )
     )
+    if p.schema_version >= 2:
+        spec["observation_policy"] = "artifact-only-v1"
     result = common | dict(
         task_id=binding.descriptor.task_id,
         seed=seed,
@@ -1721,3 +1723,166 @@ def test_registration_replays_whole_revision_from_source(tmp_path, laboratory, t
         store.record_revision(forged)
     with pytest.raises(ValueError, match="unregistered revision"):
         store.load_revision("r1")
+
+
+@pytest.fixture
+def compact_store(tmp_path, laboratory):
+    from tests.unit.agents.research.test_protocol import compact_profile
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+
+    legacy, source = laboratory
+    raw = compact_profile(legacy.to_dict())
+    raw["mode"] = "engineering"
+    legacy.origin_path.write_text(json.dumps(raw))
+    protocol = load_protocol(legacy.origin_path)
+    return open_store(tmp_path, protocol), source
+
+
+@pytest.mark.parametrize("forged_line", [False, True])
+def test_native_trace_only_accepts_diff_targets_in_bound_receipt(
+    compact_store, forged_line
+):
+    store, source = compact_store
+    binding = next(b for b in store.protocol.datasets if b.role == "dev")
+    revision = register_patch(store, source)
+    identity, paths = write_worker_result(
+        store, revision, binding, 42, "patch", acknowledge=False
+    )
+    spec_path = Path(paths["worker_spec_path"])
+    spec = json.loads(spec_path.read_text())
+    spec["native_trace_targets"] = {"fedot/module.py": [1]}
+    spec_path.write_text(json.dumps(spec))
+    path = Path(paths["worker_result_path"])
+    raw = json.loads(path.read_text())
+    raw["metric_observations"]["native_trace_counts"] = {
+        "fedot/module.py": {"2" if forged_line else "1": 3}
+    }
+    path.write_text(json.dumps(raw))
+    store.acknowledge_side(identity, parent_outcome(identity, paths))
+    if forged_line:
+        with pytest.raises(ValueError, match="native trace"):
+            store.record_side(identity, path)
+    else:
+        receipt = store.record_side(identity, path)
+        assert [
+            (row.file_path, row.line, row.hits) for row in receipt.native_trace
+        ] == [("fedot/module.py", 1, 3)]
+        assert store.checked_receipts("dev", store.protocol.hash, "r1") == (receipt,)
+        raw["metric_observations"]["native_trace_counts"]["fedot/module.py"]["1"] = 4
+        path.write_text(json.dumps(raw))
+        with pytest.raises(ValueError, match="physical completion proof"):
+            store.checked_receipts("dev", store.protocol.hash, "r1")
+
+
+@pytest.mark.parametrize(
+    "failure_kind, expected",
+    [
+        ("fedot_fit_error", "implementation_failure"),
+        ("worker_memory_error", "infrastructure_failure"),
+        ("fedot_budget_timeout", "invalid_measurement"),
+    ],
+)
+def test_report_distinguishes_invalid_measurements_and_keeps_final_closed(
+    compact_store, failure_kind, expected
+):
+    store, source = compact_store
+    p = store.protocol
+    binding = next(b for b in p.datasets if b.role == "dev")
+    revision = register_patch(store, source)
+    for side in ("stock", "patch"):
+        identity, paths = write_worker_result(
+            store, revision, binding, 42, side, acknowledge=False
+        )
+        spec_path = Path(paths["worker_spec_path"])
+        spec = json.loads(spec_path.read_text())
+        spec["native_trace_targets"] = {"fedot/module.py": [1]}
+        spec_path.write_text(json.dumps(spec))
+        result_path = Path(paths["worker_result_path"])
+        raw = json.loads(result_path.read_text())
+        if side == "patch":
+            raw.update(status="crash", score=None, failure_kind=failure_kind)
+            raw["metric_observations"].update(
+                metric_valid=False,
+                search_ran=False,
+                was_tuned=None,
+            )
+            parent = parent_outcome(identity, paths, status="crash", return_code=2)
+        else:
+            raw["metric_observations"]["native_trace_counts"] = {
+                "fedot/module.py": {"1": 2}
+            }
+            parent = parent_outcome(identity, paths)
+        result_path.write_text(json.dumps(raw))
+        store.acknowledge_side(identity, parent)
+        store.record_side(identity, result_path)
+
+    report = store.verification_report()
+    assert report["protocol_hash"] == p.hash and report["source_hash"] == p.source_hash
+    dev = next(
+        row
+        for row in report["matrices"]
+        if row["stage"] == "dev" and row["revision_id"] == "r1"
+    )
+    assert dev["revision"]["patch_hash"] == revision.patch_hash
+    assert dev["assessment"]["signal"] == "invalid"
+    pair = dev["datasets"][0]["seeds"][0]
+    assert pair["state"] == "invalid"
+    assert pair["stock"]["metric"] == 0.7
+    assert pair["patch"]["metric"] is None
+    assert pair["patch"]["issue"] == expected
+    assert pair["patch"]["failure_kind"] == failure_kind
+    assert pair["patch"]["native_execution"] == "unavailable"
+    assert dev["families"][0]["invalid"] == 1
+    final_binding = next(b for b in p.datasets if b.role == "final")
+    assert report["final_exposed"] is False
+    assert final_binding.dataset_id not in json.dumps(report)
+
+
+def test_protocol_v2_worker_launch_observes_artifacts_only(compact_store, monkeypatch):
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from fedotllm.agents.evolve.execution import storage_guard
+
+    store, source = compact_store
+    p = store.protocol
+    install_external_worker(monkeypatch)
+    monkeypatch.setattr(
+        storage_guard, "require_storage", lambda *_: pytest.fail("storage scanned")
+    )
+    for flag in (
+        "EVOLVE_QUALITY_TRACE_FEDOT",
+        "EVOLVE_QUALITY_TRACE_PROCESSES",
+        "EVOLVE_TRACE_PYTHON_LINES",
+        "FEDOT_TRACE_OPERATIONS",
+    ):
+        monkeypatch.setenv(flag, "1")
+    scripted = fedot_quality.run_worker
+    seen = []
+
+    def run_worker(command, **kwargs):
+        spec = json.loads(Path(command[command.index("--spec-json") + 1]).read_text())
+        assert spec["observation_policy"] == "artifact-only-v1"
+        assert "resource_check" not in kwargs
+        assert kwargs["watchdog_timeout"] == 420.0
+        assert "EVOLVE_TRACE_PYTHON_LINES" not in kwargs["env"]
+        assert "FEDOT_TRACE_OPERATIONS" not in kwargs["env"]
+        assert "process_trace_dir" not in spec
+        assert "fedot_trace_dir" not in spec
+        seen.append(spec)
+        return scripted(command, **kwargs)
+
+    monkeypatch.setattr(fedot_quality, "run_worker", run_worker)
+    ledger = BudgetLedger(store.control_root / "ledger", p)
+    scheduler = SharedPairScheduler(1)
+    try:
+        runner.profile_development(
+            protocol=p,
+            source=source,
+            store=store,
+            ledger=ledger,
+            scheduler=scheduler,
+        )
+    finally:
+        scheduler.shutdown()
+    assert len(seen) == 1
+    assert store.checked_dev_baseline_results()[0].metric == 0.85

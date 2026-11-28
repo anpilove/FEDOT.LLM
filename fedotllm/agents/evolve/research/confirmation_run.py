@@ -3,13 +3,14 @@
 from pathlib import Path
 
 from . import runner
-from .analysis import calibrate_null, confirm_revision, select_revision
+from .analysis import calibrate_null, confirm_revision
 from .budget import BudgetExceeded, BudgetLedger, controller_lock
 from .evidence import EvidenceStore
 from .protocol import (
     BudgetAmount,
     ExperimentIdentity,
     ResearchDecision,
+    STUDY_REVISIONS,
     canonical_digest,
     load_protocol,
 )
@@ -96,6 +97,7 @@ def run_confirmation(
         raise ValueError("confirmation requires the original approved protocol")
     if not 1 <= scheduler.max_pairs <= protocol.profile.max_parallel_pairs:
         raise ValueError("scheduler exceeds the approved pair cap")
+    protocol.check_scientific_roster()
     with controller_lock(control_root):
         EvidenceStore.open_readonly(workspace, protocol, control_root=control_root)
         ledger_root = control_root / "ledger"
@@ -113,6 +115,12 @@ def run_confirmation(
         journal = store.dev_journal()
         if not journal or any(row["coverage"] != "complete" for row in journal):
             raise ValueError("confirmation requires complete sealed DEV outcomes")
+        if protocol.can_confirm and {row["revision_id"] for row in journal} != set(
+            STUDY_REVISIONS
+        ):
+            raise ValueError(
+                "sealed DEV portfolio differs from planned selection comparisons"
+            )
         expected_dev = {b.dataset_id for b in protocol.datasets if b.role == "dev"}
         baseline = store.checked_dev_baseline_results()
         if set(store.checked_train_profile()) != expected_dev or {
@@ -138,12 +146,7 @@ def run_confirmation(
         args = dict(protocol=protocol, scheduler=scheduler, ledger=ledger, store=store)
         for revision in missing:
             _evaluate_matrix(**args, revision=revision, role="selection")
-        selection = tuple(
-            pair
-            for revision in revisions
-            for pair in store.load_pairs("selection", revision.revision_id)
-        )
-        winner = select_revision(protocol, selection)
+        selection_digest, winner = store.selection_result()
         if frozen is not None and winner != frozen.revision.revision_id:
             raise ValueError(
                 "frozen revision differs from the authenticated selection winner"
@@ -158,18 +161,23 @@ def run_confirmation(
                 work_kind=protocol.work_kind,
             )
         if frozen is None:
-            frozen = store.freeze(winner, store.selection_digest())
+            frozen = store.freeze(winner, selection_digest)
         if not final_ready:
             budget = ledger.snapshot()
             final_pairs = sum(b.role == "final" for b in protocol.datasets) * len(
                 protocol.seeds
             )
+            required_seconds = (
+                min(scheduler.max_pairs, final_pairs)
+                * protocol.profile.watchdog_seconds
+            )
+            if protocol.can_confirm:
+                plan = protocol.plan(max_parallel_pairs=scheduler.max_pairs)
+                required_seconds = plan["required_worker_budget_seconds"]["final"]
             if (
                 budget["closed"]
                 or budget["remaining"]["sides"] < 2 * final_pairs
-                or budget["remaining"]["worker_seconds"]
-                < min(scheduler.max_pairs, final_pairs)
-                * protocol.profile.watchdog_seconds
+                or budget["remaining"]["worker_seconds"] < required_seconds
             ):
                 raise BudgetExceeded(
                     "insufficient remaining budget for the FINAL matrix"

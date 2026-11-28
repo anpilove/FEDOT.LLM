@@ -852,3 +852,150 @@ def test_proposal_deserializes_exact_opened_site_and_rejects_unknown_fields():
         ResearchProposal(**(args | {"opened_site": site | {"unexpected": 1}}))
     with pytest.raises(ValueError):
         ResearchProposal(**(args | {"opened_site": site | {"source_hash": "c" * 64}}))
+
+
+def compact_profile(payload):
+    payload["schema_version"] = 2
+    payload["mode"] = "research"
+    payload["M"] = 2
+    payload["policy"].pop("M", None)
+    payload["seeds"] = [42]
+    payload["wall_reserve_seconds"] = 1800
+    payload["profile"].update(
+        fedot_search_budget_seconds=150,
+        timeout_seconds=210,
+        watchdog_seconds=420,
+        final_fit_reserve_seconds=40,
+        native_policy="registered",
+        cpu_capacity=32,
+        n_jobs_per_job=3,
+    )
+    return payload
+
+
+def test_compact_scientific_profile_is_explicit_and_hashes_each_resource(
+    protocol_payload, tmp_path
+):
+    legacy = load_protocol(write_payload(protocol_payload, tmp_path))
+    assert legacy.hash == canonical_digest(legacy.to_dict())
+    assert "final_fit_reserve_seconds" not in legacy.profile.to_dict()
+    assert "wall_reserve_seconds" not in legacy.to_dict()
+
+    payload = compact_profile(protocol_payload)
+    compact = load_protocol(write_payload(payload, tmp_path))
+    assert compact.profile.is_research and not compact.profile.is_smoke
+    assert compact.seeds == (42,)
+    assert compact.profile.final_fit_reserve_seconds == 40
+    assert compact.profile.hash != legacy.profile.hash
+    for field, value in [
+        ("n_jobs_per_job", 4),
+        ("watchdog_seconds", 500),
+        ("final_fit_reserve_seconds", 50),
+    ]:
+        modified = payload | {"profile": payload["profile"] | {field: value}}
+        other = load_protocol(write_payload(modified, tmp_path))
+        assert other.hash != compact.hash and other.profile.hash != compact.profile.hash
+    new_seed = load_protocol(write_payload(payload | {"seeds": [43]}, tmp_path))
+    assert new_seed.hash != compact.hash
+    assert new_seed.profile.hash == compact.profile.hash
+
+
+def test_plan_counts_phase_barriers_and_related_datasets_once(
+    protocol_payload, tmp_path
+):
+    payload = compact_profile(protocol_payload)
+    payload["datasets"] = [
+        row
+        for row in payload["datasets"]
+        if row["role"] != "final" or row["dataset_id"].endswith(("-0", "-1"))
+    ]
+    calibration = [row for row in payload["datasets"] if row["role"] == "calibration"]
+    calibration[0]["group_id"] = calibration[1]["group_id"]
+    protocol = load_protocol(write_payload(payload, tmp_path))
+    plan = protocol.plan(max_parallel_pairs=2)
+    assert plan["primary_groups"] == {
+        "calibration": 9,
+        "dev": 2,
+        "selection": 2,
+        "final": 2,
+    }
+    assert plan["minimum_primary_groups"] == 8
+    assert plan["comparison_counts"] == {"dev": 2, "selection": 2, "final": 1}
+    assert plan["physical_sides"] == {
+        "calibration": 20,
+        "dev_profile": 2,
+        "dev": 8,
+        "selection": 8,
+        "final": 4,
+    }
+    assert plan["side_waves"] == {
+        "calibration": 10,
+        "dev_profile": 1,
+        "dev": 4,
+        "selection": 4,
+        "final": 2,
+    }
+    assert plan["worker_wall_seconds"] == 4410
+    assert plan["watchdog_wall_seconds"] == 8820
+    assert plan["wall_reserve_seconds"] == 1800
+    assert plan["planned_wall_seconds"] == 6210
+    assert plan["planned_watchdog_wall_seconds"] == 10620
+    assert plan["target_cpu"] == 6
+    assert plan["required_worker_budget_seconds"] == {"nonfinal": 8400, "final": 1260}
+    assert plan["watchdog_worker_budget_seconds"] == {"nonfinal": 15960, "final": 1680}
+    assert not plan["scientific_feasibility"]["ready"]
+    assert plan["scientific_feasibility"]["insufficient_primary_roles"] == [
+        "dev",
+        "selection",
+        "final",
+    ]
+    payload["datasets"][-1]["group_id"] = calibration[0]["group_id"]
+    with pytest.raises(ValueError, match="group.*roles"):
+        load_protocol(write_payload(payload, tmp_path))
+
+
+def test_compact_profile_can_never_relabel_smoke(protocol_payload, tmp_path):
+    payload = compact_profile(protocol_payload)
+    payload["profile"].update(
+        with_tuning=False,
+        require_search_ran=False,
+        timeout_seconds=180,
+        watchdog_seconds=600,
+        n_jobs_per_job=4,
+        final_fit_reserve_seconds=0,
+    )
+    with pytest.raises(ValueError, match="profile"):
+        load_protocol(write_payload(payload, tmp_path))
+
+
+def test_scientific_plan_reports_unfunded_selection_comparisons(
+    protocol_payload, tmp_path
+):
+    payload = compact_profile(protocol_payload)
+    protocol = load_protocol(write_payload(payload | {"M": 1}, tmp_path))
+    feasibility = protocol.plan()["scientific_feasibility"]
+    assert not feasibility["ready"]
+    assert not feasibility["comparison_count_covered"]
+
+
+def test_cpu_capacity_is_frozen_and_caps_concurrent_assigned_cpus(
+    protocol_payload, tmp_path
+):
+    payload = compact_profile(protocol_payload)
+    payload["profile"].update(n_jobs_per_job=8, max_parallel_pairs=4, cpu_capacity=32)
+    protocol = load_protocol(write_payload(payload, tmp_path))
+    assert protocol.plan()["target_cpu"] == 32
+    assert protocol.profile.cpu_capacity == 32
+    payload["profile"].update(cpu_capacity=31)
+    with pytest.raises(ValueError, match="CPU capacity"):
+        load_protocol(write_payload(payload, tmp_path))
+
+
+def test_conservative_m_requires_more_independent_groups(protocol_payload, tmp_path):
+    payload = compact_profile(protocol_payload)
+    payload["M"] = 4
+    protocol = load_protocol(write_payload(payload, tmp_path))
+    plan = protocol.plan()
+    assert plan["scientific_feasibility"]["comparison_count_covered"]
+    assert plan["minimum_primary_groups"] == 9
+    assert not plan["scientific_feasibility"]["ready"]

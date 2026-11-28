@@ -3,7 +3,7 @@
 import math
 from fractions import Fraction
 
-from .protocol import AnalysisPolicy, Assessment
+from .protocol import AnalysisPolicy, Assessment, STUDY_REVISIONS
 
 
 def tail_pvalue(n: int, successes: int) -> float:
@@ -102,6 +102,71 @@ def _exceeds_loss(delta, limit, stock, patch):
     return exact_loss > _as_fraction(limit)
 
 
+def paired_effect(protocol, binding, stock, patch, *, reverse=False):
+    delta = patch - stock
+    if reverse == binding.descriptor.higher_is_better:
+        delta = -delta
+    limit = protocol.policy.max_pair_loss
+    if binding.purpose == "guard":
+        limit = next(
+            rule.max_loss
+            for rule in protocol.policy.guards
+            if (rule.problem, rule.metric)
+            == (binding.descriptor.problem, binding.descriptor.metric)
+        )
+    return delta, limit, _exceeds_loss(delta, limit, stock, patch)
+
+
+class _InvalidMeasurement(ValueError):
+    """All planned identities were present but a metric was unusable."""
+
+
+def measurement_issue(protocol, receipt):
+    if receipt.status != "ok":
+        if receipt.failure_kind in {
+            "watchdog_timeout",
+            "worker_signal",
+            "worker_exit",
+            "worker_memory_error",
+            "storage_error",
+            "fedot_dependency_missing",
+        }:
+            return "infrastructure_failure"
+        if receipt.identity.side == "patch" and receipt.failure_kind in {
+            "fedot_import_error",
+            "fedot_fit_error",
+            "scoring_error",
+            "fedot_profile_incompatible",
+        }:
+            return "implementation_failure"
+        return "invalid_measurement"
+    if not receipt.metric_valid or not _finite_number(receipt.metric):
+        return "invalid_measurement"
+    if protocol.profile.require_search_ran and not receipt.search_ran:
+        return "search_not_attested"
+    if protocol.profile.with_tuning and not receipt.was_tuned:
+        return "tuning_not_attested"
+    if receipt.metric_name == "roc_auc" and not 0 <= receipt.metric <= 1:
+        return "metric_out_of_range"
+    if receipt.metric_name in {"rmse", "mae"} and receipt.metric < 0:
+        return "metric_out_of_range"
+    return None
+
+
+def primary_native_execution_observed(protocol, observations):
+    primary = {
+        binding.dataset_id
+        for binding in protocol.datasets
+        if binding.purpose == "primary"
+    }
+    return any(
+        row.patch.identity.dataset_id in primary
+        and measurement_issue(protocol, row.patch) is None
+        and any(count.hits for count in row.patch.native_trace or ())
+        for row in observations
+    )
+
+
 def _matrix(protocol, observations, *, reverse=False):
     """Validate one complete role/revision matrix and derive group effects."""
     import hashlib
@@ -116,7 +181,7 @@ def _matrix(protocol, observations, *, reverse=False):
     if role == "calibration":
         if revision != "r0":
             raise ValueError("calibration requires stock control")
-    elif revision not in {"r1", "r2"}:
+    elif revision not in STUDY_REVISIONS:
         raise ValueError("matrix requires an applied revision")
     bindings = {b.dataset_id: b for b in protocol.datasets if b.role == role}
     expected = {(key, seed) for key in bindings for seed in protocol.seeds}
@@ -124,6 +189,7 @@ def _matrix(protocol, observations, *, reverse=False):
     deltas = {}
     guards_cleared = True
     revision_identity = None
+    invalid = set()
     for row in observations:
         identity = row.stock.identity
         binding = bindings.get(identity.dataset_id)
@@ -169,45 +235,29 @@ def _matrix(protocol, observations, *, reverse=False):
                 raise ValueError("invalid stock-control identity")
         elif not identity.proposal_id:
             raise ValueError("applied revision requires proposal")
-        for receipt in (row.stock, row.patch):
-            if (
-                (receipt.problem, receipt.metric_name)
-                != (binding.descriptor.problem, binding.descriptor.metric)
-                or receipt.status != "ok"
-                or receipt.metric_valid is not True
-                or receipt.metric is None
-                or not _finite_number(receipt.metric)
-                or (
-                    protocol.profile.require_search_ran
-                    and receipt.search_ran is not True
-                )
-                or (protocol.profile.with_tuning and receipt.was_tuned is not True)
-            ):
-                raise ValueError("invalid or unattested measurement")
-            if binding.purpose == "primary" and not 0 <= receipt.metric <= 1:
-                raise ValueError("ROC-AUC outside range")
-        delta = row.patch.metric - row.stock.metric
-        if reverse:
-            delta = -delta
-        if not binding.descriptor.higher_is_better:
-            delta = -delta
+        if any(
+            (r.problem, r.metric_name)
+            != (binding.descriptor.problem, binding.descriptor.metric)
+            for r in (row.stock, row.patch)
+        ):
+            raise ValueError("foreign matrix metric")
+        issues = {measurement_issue(protocol, r) for r in (row.stock, row.patch)}
+        issues.discard(None)
+        if issues:
+            invalid.update(issues)
+            continue
+        delta, _, loss = paired_effect(
+            protocol, binding, row.stock.metric, row.patch.metric, reverse=reverse
+        )
         if binding.purpose == "primary":
             deltas.setdefault(binding.group_id, []).append(delta)
-            if _exceeds_loss(
-                delta, protocol.policy.max_pair_loss, row.stock.metric, row.patch.metric
-            ):
-                guards_cleared = False
-        else:
-            guard = next(
-                g
-                for g in protocol.policy.guards
-                if (g.problem, g.metric)
-                == (binding.descriptor.problem, binding.descriptor.metric)
-            )
-            if _exceeds_loss(delta, guard.max_loss, row.stock.metric, row.patch.metric):
-                guards_cleared = False
-    if seen != expected or not deltas:
+        guards_cleared = guards_cleared and not loss
+    if seen != expected:
         raise ValueError("incomplete matrix")
+    if invalid:
+        raise _InvalidMeasurement(", ".join(sorted(invalid)))
+    if not deltas:
+        raise ValueError("matrix has no primary groups")
     return tuple(
         math.fsum(deltas[group]) / len(deltas[group]) for group in sorted(deltas)
     ), guards_cleared
@@ -216,6 +266,10 @@ def _matrix(protocol, observations, *, reverse=False):
 def assess_batch(protocol, observations):
     try:
         deltas, guards = _matrix(protocol, observations)
+    except _InvalidMeasurement as error:
+        if protocol.schema_version >= 2:
+            return Assessment(signal="invalid", reason=str(error))
+        return Assessment(signal="invalid", reason="invalid or incomplete matrix")
     except (OverflowError, ValueError, TypeError):
         return Assessment(signal="invalid", reason="invalid or incomplete matrix")
     return assess_effects(protocol.policy, deltas, guards_cleared=guards)
@@ -252,8 +306,8 @@ def calibrate_null(protocol, observations):
     )
 
 
-def select_revision(protocol, observations):
-    by_revision = {"r1": [], "r2": []}
+def select_revision(protocol, observations, *, eligible_revisions=None):
+    by_revision = {key: [] for key in STUDY_REVISIONS}
     for row in observations:
         if (
             not hasattr(row, "stock")
@@ -268,9 +322,13 @@ def select_revision(protocol, observations):
             continue
         try:
             deltas, guards = _matrix(protocol, rows)
+        except _InvalidMeasurement:
+            if protocol.schema_version >= 2:
+                continue
+            return None
         except (OverflowError, ValueError, TypeError):
             return None
-        if guards:
+        if guards and (eligible_revisions is None or revision in eligible_revisions):
             scores.append((revision, math.fsum(deltas) / len(deltas)))
     return min(scores, key=lambda item: (-item[1], item[0]))[0] if scores else None
 
@@ -351,6 +409,10 @@ def confirm_revision(protocol, frozen, calibration, observations):
                 )
             ):
                 raise ValueError("FINAL evidence does not match frozen exposure")
+    except _InvalidMeasurement as error:
+        if protocol.schema_version >= 2:
+            return decision("not_evaluated", str(error))
+        return decision("not_evaluated", "invalid or incomplete FINAL evidence")
     except (OverflowError, ValueError, TypeError):
         return decision("not_evaluated", "invalid or incomplete FINAL evidence")
     assessment = assess_effects(protocol.policy, deltas, guards_cleared=guards)
@@ -368,7 +430,19 @@ def confirm_revision(protocol, frozen, calibration, observations):
         "inconclusive": "inconclusive",
         "invalid": "not_evaluated",
     }.get(assessment.signal)
+    if protocol.schema_version >= 2 and not guards:
+        return decision("regressed", "a pair exceeded its approved loss limit", proof)
     if assessment.signal == "gain":
+        if (
+            protocol.can_confirm
+            and protocol.schema_version >= 2
+            and not primary_native_execution_observed(protocol, observations)
+        ):
+            return decision(
+                "inconclusive",
+                "native changed-line execution was not observed on FINAL primary datasets",
+                proof,
+            )
         status = "confirmed" if protocol.can_confirm else "inconclusive"
         if status == "confirmed" and protocol.work_kind == "fix":
             status = "confirmed_fix"

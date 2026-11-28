@@ -147,7 +147,7 @@ def scripted_runner(executed, scheduler):
 
         assert scheduler.active_pair_slots >= 1
         assert use_stock_cache is False
-        assert n_jobs == 4
+        assert n_jobs == registry.n_jobs_per_job
         spec = job_spec(dataset, registry=registry, n_jobs=n_jobs) | {
             "research_data_contract": research_data_contract.to_dict(),
             "evaluation_identity": evaluation_identity,
@@ -155,6 +155,8 @@ def scripted_runner(executed, scheduler):
             "registry_identity": registry.identity,
             "worker_invocation_id": worker_paths["worker_invocation_id"],
         }
+        if registry.identity.startswith("research-v2:"):
+            spec["observation_policy"] = "artifact-only-v1"
         import sys
 
         sys.modules["fedot.api.main"].__file__ = str(
@@ -627,3 +629,110 @@ def test_real_quality_side_copies_contract_and_seed_into_physical_spec(
         for s in seen
     )
     assert len({s["worker_invocation_id"] for s in seen}) == 3
+
+
+def test_compact_profile_native_budget_for_both_sides(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import json
+    from fedotllm.agents.evolve.research import runner
+    from fedotllm.agents.evolve.research.budget import BudgetLedger
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from tests.unit.agents.research.test_protocol import compact_profile
+
+    protocol, source = runner_case(protocol_binding, tmp_path)
+    options = compact_profile(protocol.to_dict())
+    options["mode"] = "engineering"
+    protocol.origin_path.write_text(json.dumps(options))
+    protocol = load_protocol(protocol.origin_path)
+    revision = runner.stock_control_revision(protocol, source)
+    store = RecordingStore(tmp_path / "compact")
+    ledger = BudgetLedger(tmp_path / "compact-control", protocol)
+    scheduler = SharedPairScheduler(2)
+    launched = []
+    original = scripted_runner(launched, scheduler)
+
+    def native_stub(dataset, **kwargs):
+        # Physical worker must receive the declared CPU instead of the legacy default.
+        assert kwargs["n_jobs"] == 3
+        return original(dataset, **kwargs)
+
+    monkeypatch.setattr(runner, "run_quality_side", native_stub)
+    try:
+        pairs = runner.evaluate_pairs(
+            protocol=protocol,
+            revision=revision,
+            role="calibration",
+            scheduler=scheduler,
+            ledger=ledger,
+            store=store,
+        )
+    finally:
+        scheduler.shutdown()
+    assert len(pairs) == 10
+    assert {i["side"] for i, _, _, _ in launched} == {"stock", "patch"}
+    for identity, _, spec, _ in launched:
+        assert identity["profile_hash"] == protocol.profile.hash
+        assert identity["fidelity"] == "full"
+        assert tuple(
+            spec[key]
+            for key in (
+                "seed",
+                "n_jobs",
+                "cpu_limit",
+                "fedot_search_budget_seconds",
+                "timeout_seconds",
+                "watchdog_seconds",
+                "final_fit_reserve_seconds",
+            )
+        ) == (42, 3, 3, 150, 210, 420, 40)
+        assert spec["with_tuning"] and spec["require_search_ran"]
+
+
+def test_frozen_upstream_policy_uses_stock_supported_options(
+    protocol_binding, tmp_path, monkeypatch
+):
+    import json
+    from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
+    from fedotllm.agents.evolve.research.runner import registry_for_case
+    from tests.unit.agents.research.test_protocol import compact_profile
+
+    previous, _ = runner_case(protocol_binding, tmp_path)
+    raw = compact_profile(previous.to_dict())
+    raw["profile"].update(native_policy="upstream", final_fit_reserve_seconds=0)
+    previous.origin_path.write_text(json.dumps(raw))
+    protocol = load_protocol(previous.origin_path)
+    binding = protocol.datasets[0]
+    spec = job_spec(
+        binding.descriptor, registry=registry_for_case(protocol, binding, 42)
+    )
+    assert spec["with_tuning"] and spec["require_search_ran"]
+    assert spec["candidate_dispatcher"] == "golem-joblib-v1"
+    assert spec["tuning_evaluation_policy"] == "legacy"
+    assert spec["fedot_timeout_policy"] == "legacy"
+    assert spec["final_fit_reserve_seconds"] == 0
+    assert spec["fedot_cache_policy"] == "disabled-sqlite-v1"
+    raw["profile"]["final_fit_reserve_seconds"] = 20
+    previous.origin_path.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="upstream.*reserve"):
+        load_protocol(previous.origin_path)
+
+
+def test_changed_line_targets_exclude_import_and_definition_sites(tmp_path):
+    from types import SimpleNamespace
+    from fedotllm.agents.evolve.research.runner import revision_trace_targets
+
+    files = {
+        "stock": "import math\ndef original():\n    return 0\n",
+        "patch": "import time\ndef changed():\n    return 1\n",
+    }
+    for side, text in files.items():
+        (tmp_path / side / "fedot").mkdir(parents=True)
+        (tmp_path / side / "fedot" / "module.py").write_text(text)
+    revision = SimpleNamespace(
+        source_checkout=tmp_path / "stock",
+        checkout=tmp_path / "patch",
+        candidate=SimpleNamespace(edits=[SimpleNamespace(file_path="fedot/module.py")]),
+    )
+    for side in files:
+        assert revision_trace_targets(revision, side) == {"fedot/module.py": [3]}

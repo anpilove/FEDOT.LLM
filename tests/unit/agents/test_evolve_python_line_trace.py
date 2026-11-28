@@ -3,7 +3,6 @@ import importlib.util
 import json
 import threading
 import time
-from pathlib import Path
 
 import pytest
 
@@ -108,3 +107,32 @@ def test_line_snapshot_never_imports_fedot_context(monkeypatch):
     assert snapshots[0]["proposal_id"] == "candidate-1"
     assert snapshots[0]["task_id"] == "beer"
     assert snapshots[0]["fold"] == 2
+
+
+def test_native_counter_observes_fast_changed_branch_only(tmp_path):
+    source = tmp_path / "fedot" / "operations.py"
+    source.parent.mkdir()
+    source.write_text(
+        "def evaluate(enabled):\n"
+        "    if enabled:\n"
+        "        return 'changed'\n"
+        "    return 'stock'\n",
+        encoding="utf-8",
+    )
+    namespace = {}
+    exec(compile(source.read_text(), str(source), "exec"), namespace)
+    counter = {"fedot/operations.py": {"3": 0, "4": 0}}
+    import sys
+
+    previous = sys.gettrace()
+    with python_line_trace.count_native_lines(tmp_path, counter):
+        assert namespace["evaluate"](True) == "changed"
+        assert namespace["evaluate"](True) == "changed"
+        assert namespace["evaluate"](False) == "stock"
+        thread = threading.Thread(target=namespace["evaluate"], args=(True,))
+        thread.start()
+        thread.join()
+    assert counter == {"fedot/operations.py": {"3": 3, "4": 1}}
+    assert sys.gettrace() is previous
+    assert namespace["evaluate"](False) == "stock"
+    assert counter["fedot/operations.py"]["4"] == 1

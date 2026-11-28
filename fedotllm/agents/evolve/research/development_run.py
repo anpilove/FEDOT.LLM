@@ -3,17 +3,19 @@
 import json
 from itertools import count
 
+from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
 from fedotllm.agents.evolve.model_contract import build_model_contract
 from fedotllm.agents.evolve.storage.run_budget import EvolveRunBudget
 
 from . import agents, runner
-from .analysis import assess_batch, assess_effects, calibrate_null
+from .analysis import assess_batch, assess_effects, calibrate_null, measurement_issue
 from .budget import BudgetLedger, ProviderBudgetBridge, controller_lock
 from .data import prepare_data_contract
 from .evidence import EvidenceStore, export_dev_evidence
 from .protocol import (
     BudgetAmount,
     ExperimentIdentity,
+    STUDY_REVISIONS,
     _absolute_path,
     canonical_digest,
     load_protocol,
@@ -56,7 +58,8 @@ def _check_plan(protocol, scheduler, *, autonomous=False):
     limits = protocol.limits
     if limits.provider_attempt is None:
         raise ValueError("approved provider_attempt limits required")
-    plan = protocol.plan()
+    plan = protocol.plan(max_parallel_pairs=scheduler.max_pairs)
+    protocol.check_scientific_roster(plan)
     sides = plan["physical_sides"]
     if not all(sides.values()):
         raise ValueError(
@@ -84,21 +87,32 @@ def _check_plan(protocol, scheduler, *, autonomous=False):
         raise ValueError(
             "study side budget cannot cover the required checks and FINAL reserve"
         )
+    provider = plan["provider_budget"]
+    minimum = provider[
+        "minimum_autonomous_requests" if autonomous else "minimum_targeted_requests"
+    ]
+    per_attempt = limits.provider_attempt.max_cost_usd_micros
+    required_cost = minimum * per_attempt if protocol.can_confirm else per_attempt
     if (
-        total.requests - final.requests < 5 + int(autonomous)
-        or total.usd_micros - final.usd_micros
-        < limits.provider_attempt.max_cost_usd_micros
+        provider["allowed_requests"] < minimum
+        or provider["allowed_cost_usd_micros"] < required_cost
     ):
         raise ValueError(
             "provider budget cannot support the proposed two-revision study"
         )
-    # Completed workers release unused reservations. Only concurrent watchdogs
-    # must fit up front; the ledger enforces cumulative actual time at each start.
-    nonfinal_slots = min(
-        scheduler.max_pairs,
-        max(sides["calibration"] // 2, sides["dev_profile"], sides["selection"] // 4),
-    )
-    final_slots = min(scheduler.max_pairs, sides["final"] // 2)
+    if protocol.can_confirm:
+        required = plan["required_worker_budget_seconds"]
+        if (
+            required["nonfinal"] > total.worker_seconds - final.worker_seconds
+            or required["final"] > final.worker_seconds
+        ):
+            raise ValueError(
+                "worker budget cannot cover approved side deadlines and the FINAL reserve"
+            )
+    # The ledger holds the watchdog upper bound for every live worker.
+    slots = plan["simultaneous_sides"]
+    nonfinal_slots = max(count for stage, count in slots.items() if stage != "final")
+    final_slots = slots["final"]
     watchdog = protocol.profile.watchdog_seconds
     if (
         nonfinal_slots * watchdog > total.worker_seconds - final.worker_seconds
@@ -117,16 +131,10 @@ def _require_dev_baseline(protocol, evidence):
         or {p.dataset_id for p in evidence.train_profile} != dev
     ):
         raise ValueError("incomplete DEV baseline or train profiles")
-    for r in evidence.baseline_results:
-        if (
-            r.status != "ok"
-            or not r.metric_valid
-            or r.metric is None
-            or (protocol.profile.require_search_ran and not r.search_ran)
-            or (protocol.profile.with_tuning and not r.was_tuned)
-            or (r.metric_name == "roc_auc" and not 0 <= r.metric <= 1)
-        ):
-            raise ValueError("unverified DEV baseline measurement")
+    for receipt in evidence.baseline_results:
+        issue = measurement_issue(protocol, receipt)
+        if issue is not None:
+            raise ValueError(f"unverified DEV baseline measurement: {issue}")
 
 
 def _build_portfolio(
@@ -232,7 +240,7 @@ def _build_portfolio(
         proposal_id = proposal.proposal_id
         evidence = export_dev_evidence(store, protocol)
         diagnosis = None
-        for revision_id in ("r1", "r2"):
+        for revision_id in STUDY_REVISIONS:
             stage = "build_revision"
             revision = agents.build_revision(
                 source=source,
@@ -249,8 +257,15 @@ def _build_portfolio(
             runner.evaluate_pairs(**run_args, revision=revision, role="dev")
             evidence = export_dev_evidence(store, protocol, revision_id=revision_id)
             if assess_batch(protocol, evidence.observations).signal == "invalid":
-                store.record_dev_outcome(revision_id)
-                raise ValueError("invalid or incomplete DEV matrix")
+                expected = sum(
+                    binding.role == "dev" for binding in protocol.datasets
+                ) * len(protocol.seeds)
+                if (
+                    protocol.schema_version == 1
+                    or len(evidence.observations) != expected
+                ):
+                    store.record_dev_outcome(revision_id)
+                    raise ValueError("invalid or incomplete DEV matrix")
             stage = "analyze_dev"
             diagnosis = agents.analyze_dev(
                 inference=scout, proposal=proposal, evidence=evidence
@@ -313,7 +328,8 @@ def prepare_study(
         store = EvidenceStore(workspace, protocol, control_root=control_root)
         store.check_lineage()
         for binding in protocol.datasets:
-            runner.registry_for_case(protocol, binding, protocol.seeds[0])
+            registry = runner.registry_for_case(protocol, binding, protocol.seeds[0])
+            job_spec(binding.descriptor, registry=registry)
             if binding.role != "final":
                 prepare_data_contract(protocol, binding)
         args = dict(protocol=protocol, scheduler=scheduler, ledger=ledger, store=store)

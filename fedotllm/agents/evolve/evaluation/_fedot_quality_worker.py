@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import json
@@ -18,6 +18,8 @@ import time
 import traceback as tb_mod
 from pathlib import Path
 
+from fedotllm.agents.evolve.evaluation.python_line_trace import count_native_lines
+from fedotllm.agents.evolve.research.protocol import ARTIFACT_ONLY_OBSERVATIONS
 from fedotllm.agents.evolve.storage.journal import write_json_atomic
 from fedotllm.agents.evolve.evaluation.quality_registry import (
     HOLDOUT_METRIC_POLICY,
@@ -223,8 +225,15 @@ def _periodic_stack_dumps(
 class _StageTimings:
     """Publish atomic stage state and independent heartbeats during long fits."""
 
-    def __init__(self, progress_path: Path | None = None, *, identity=None,
-                 log_buffer=None, heartbeat_interval_seconds: float = 30.0):
+    def __init__(
+        self,
+        progress_path: Path | None = None,
+        *,
+        identity=None,
+        log_buffer=None,
+        heartbeat_interval_seconds: float = 30.0,
+        cpu_accounting_enabled: bool = True,
+    ):
         if not math.isfinite(heartbeat_interval_seconds) or heartbeat_interval_seconds <= 0:
             raise ValueError("heartbeat_interval_seconds must be finite and positive")
         self.records: dict[str, dict] = {}
@@ -234,6 +243,7 @@ class _StageTimings:
         self.identity = dict(identity or {})
         self.log_buffer = log_buffer
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
+        self.cpu_accounting_enabled = cpu_accounting_enabled
         self._lock = threading.RLock()
         self._active_stage: str | None = None
         self._active_started_monotonic: float | None = None
@@ -246,6 +256,8 @@ class _StageTimings:
         self.cpu_accounting: dict = {"source": "unavailable", "scope": "unavailable"}
 
     def _sample_cpu_accounting(self) -> dict:
+        if not self.cpu_accounting_enabled:
+            return {"source": "disabled_by_profile", "scope": "disabled"}
         try:
             current = _read_cpu_counters()
         except Exception:
@@ -672,35 +684,58 @@ def main(argv: list[str] | None = None) -> int:
         payload, _ = _evaluate_worker(spec, Path(args.out), preflight=True)
         write_json_atomic(Path(args.out), payload)
         return 0 if payload["ok"] else 2
+    artifact_only = spec.get("observation_policy") == ARTIFACT_ONLY_OBSERVATIONS
     with traced_children(
-        spec.get("process_trace_dir"), attempt_id=str(spec.get("attempt_id", "unknown")),
+        None if artifact_only else spec.get("process_trace_dir"),
+        attempt_id=str(spec.get("attempt_id", "unknown")),
         interval_seconds=float(spec.get("process_trace_interval_seconds", 60)),
     ) as child_diagnostics:
-        with python_line_samples_from_environment(
-            output_dir=spec.get("process_trace_dir"),
-            interval_seconds=os.environ.get(
-                "EVOLVE_TRACE_LINE_INTERVAL_SECONDS",
-                spec.get("process_trace_interval_seconds", 60),
-            ),
-            context={
-                key: spec[key]
-                for key in ("proposal_id", "attempt_id", "source_dataset", "side", "attempt",
-                            "worker_invocation_id")
-                if spec.get(key) is not None
-            },
-        ) as line_diagnostics:
-            with _periodic_stack_dumps(
-                spec.get("stack_trace_path"), interval_seconds=spec.get("stack_dump_interval_seconds"),
-            ) as diagnostics:
-                payload, timings = _evaluate_worker(spec, Path(args.out))
-                payload["metric_observations"]["stack_trace_diagnostics"] = {
-                    **diagnostics, "counter_snapshot_stage": "before_saved_payload",
-                }
-                payload["metric_observations"]["child_trace_diagnostics"] = dict(child_diagnostics)
-                payload["metric_observations"]["python_line_trace_diagnostics"] = dict(line_diagnostics)
-                payload["metric_observations"]["python_line_trace_path"] = line_diagnostics.get("output_path")
-                with timings.measure("saved_payload"):
-                    write_json_atomic(Path(args.out), payload)
+        line_trace = (
+            nullcontext({})
+            if artifact_only
+            else python_line_samples_from_environment(
+                output_dir=spec.get("process_trace_dir"),
+                interval_seconds=os.environ.get(
+                    "EVOLVE_TRACE_LINE_INTERVAL_SECONDS",
+                    spec.get("process_trace_interval_seconds", 60),
+                ),
+                context={
+                    key: spec[key]
+                    for key in (
+                        "proposal_id",
+                        "attempt_id",
+                        "source_dataset",
+                        "side",
+                        "attempt",
+                        "worker_invocation_id",
+                    )
+                    if spec.get(key) is not None
+                },
+            )
+        )
+        with (
+            line_trace as line_diagnostics,
+            _periodic_stack_dumps(
+                None if artifact_only else spec.get("stack_trace_path"),
+                interval_seconds=spec.get("stack_dump_interval_seconds"),
+            ) as diagnostics,
+        ):
+            payload, timings = _evaluate_worker(spec, Path(args.out))
+            payload["metric_observations"]["stack_trace_diagnostics"] = {
+                **diagnostics,
+                "counter_snapshot_stage": "before_saved_payload",
+            }
+            payload["metric_observations"]["child_trace_diagnostics"] = dict(
+                child_diagnostics
+            )
+            payload["metric_observations"]["python_line_trace_diagnostics"] = dict(
+                line_diagnostics
+            )
+            payload["metric_observations"]["python_line_trace_path"] = (
+                line_diagnostics.get("output_path")
+            )
+            with timings.measure("saved_payload"):
+                write_json_atomic(Path(args.out), payload)
     return 0 if payload.get("status") != "crash" else 2
 
 
@@ -751,20 +786,46 @@ def _evaluate_worker_with_logging(
     )
     timings = _StageTimings(
         out_path.with_suffix(".stages.json"),
-        identity={key: spec.get(key) for key in (
-            "proposal_id", "attempt_id", "source_dataset", "side", "attempt",
-            "worker_invocation_id", "tuning_evaluation_policy", "metric_policy",
-            "registry_identity", "evaluation_identity", "preset", "n_jobs", "timeout_seconds",
-            "fedot_search_budget_seconds", "fedot_timeout_policy", "final_fit_reserve_seconds",
-            "timeout_minutes", "seed",
-            "cv_folds", "max_pipeline_fit_time_seconds", "max_pipeline_fit_policy",
-            "max_pipeline_evaluation_time_seconds", "max_pipeline_evaluation_policy",
-            "candidate_dispatcher",
-            "stack_trace_path", "fedot_trace_dir",
-            "process_trace_dir", "process_trace_manifest_path",
-            "composer_options", "worker_log_path",
-        ) if spec.get(key) is not None} | {"task_id": spec.get("source_dataset")},
+        identity={
+            key: spec.get(key)
+            for key in (
+                "proposal_id",
+                "attempt_id",
+                "source_dataset",
+                "side",
+                "attempt",
+                "worker_invocation_id",
+                "tuning_evaluation_policy",
+                "metric_policy",
+                "registry_identity",
+                "evaluation_identity",
+                "preset",
+                "n_jobs",
+                "timeout_seconds",
+                "fedot_search_budget_seconds",
+                "fedot_timeout_policy",
+                "final_fit_reserve_seconds",
+                "timeout_minutes",
+                "seed",
+                "cv_folds",
+                "max_pipeline_fit_time_seconds",
+                "max_pipeline_fit_policy",
+                "max_pipeline_evaluation_time_seconds",
+                "max_pipeline_evaluation_policy",
+                "candidate_dispatcher",
+                "stack_trace_path",
+                "fedot_trace_dir",
+                "process_trace_dir",
+                "process_trace_manifest_path",
+                "composer_options",
+                "worker_log_path",
+            )
+            if spec.get(key) is not None
+        }
+        | {"task_id": spec.get("source_dataset")},
         log_buffer=log_stream,
+        cpu_accounting_enabled=spec.get("observation_policy")
+        != ARTIFACT_ONLY_OBSERVATIONS,
     )
     payload: dict
     fedot_api_path = None
@@ -773,6 +834,7 @@ def _evaluate_worker_with_logging(
     cache_flags: dict = {}
     tuning_policy = spec.get("tuning_evaluation_policy", "legacy")
     tuning_isolation_observations = {"policy": tuning_policy, "enabled": False}
+    native_counts = None
     cv_folds = None
     max_pipeline_fit_time_seconds = None
     max_pipeline_evaluation_time_seconds = None
@@ -815,6 +877,15 @@ def _evaluate_worker_with_logging(
         else:
             with timings.measure("load_fold"):
                 dataset, fold = load_worker_fold(spec)
+        trace_root = None
+        if "native_trace_targets" in spec:
+            trace_root = (
+                Path(sys.modules["fedot.api.main"].__file__).resolve().parents[2]
+            )
+            native_counts = {
+                filename: {str(line): 0 for line in lines}
+                for filename, lines in spec["native_trace_targets"].items()
+            }
         with timings.measure("configure_fit_budget"):
             cv_folds = int(spec.get("cv_folds") or (3 if dataset.problem == "ts_forecasting" else 5))
             if cv_folds <= 0:
@@ -917,10 +988,16 @@ def _evaluate_worker_with_logging(
                     raise
 
                 composer_options["optimizer"] = IsolatedEvoGraphOptimizer
-            timeout_policy_options = (
-                {"max_pipeline_evaluation_time": float(max_pipeline_evaluation_time_seconds) / 60.0}
-                if fedot_timeout_policy == "return_best" else {}
-            )
+            timeout_policy_options = {}
+            if fedot_timeout_policy == "return_best" or final_fit_reserve_seconds:
+                timeout_policy_options.update(
+                    timeout_policy=fedot_timeout_policy,
+                    final_fit_reserve_seconds=final_fit_reserve_seconds,
+                )
+            if fedot_timeout_policy == "return_best":
+                timeout_policy_options["max_pipeline_evaluation_time"] = (
+                    max_pipeline_evaluation_time_seconds / 60.0
+                )
             model = _construct_fedot(
                 Fedot,
                 problem=dataset.problem,
@@ -929,8 +1006,6 @@ def _evaluate_worker_with_logging(
                 n_jobs=int(spec["n_jobs"]),
                 preset=str(spec["preset"]),
                 with_tuning=bool(spec["with_tuning"]),
-                timeout_policy=str(fedot_timeout_policy),
-                final_fit_reserve_seconds=final_fit_reserve_seconds,
                 cv_folds=cv_folds,
                 max_pipeline_fit_time=float(max_pipeline_fit_time_seconds) / 60.0,
                 metric=dataset.metric,
@@ -960,14 +1035,15 @@ def _evaluate_worker_with_logging(
                 )
                 installation = install_tuning_isolation(isolation_spec, out_path)
                 try:
-                    with installation:
+                    with installation, count_native_lines(trace_root, native_counts):
                         model.fit(**fit_arguments)
                 finally:
                     tuning_isolation_observations = {"enabled": True, **installation.diagnostics()}
             else:
-                model.fit(**fit_arguments)
+                with count_native_lines(trace_root, native_counts):
+                    model.fit(**fit_arguments)
             assert_cache_policy(model, cache_flags, cache_attributes, phase="after fit")
-        with timings.measure("predict"):
+        with timings.measure("predict"), count_native_lines(trace_root, native_counts):
             predict_path = _predict_holdout(model, dataset, fold)
         with timings.measure("metrics"):
             score, metrics = _holdout_metrics(model, dataset, fold)
@@ -1086,12 +1162,14 @@ def _evaluate_worker_with_logging(
             "traceback": tb_mod.format_exc(),
             "detail": f"{type(exc).__name__}: {exc}",
             "n_train": 0,
-            "seed": int(spec.get("seed") or 42),
+            "seed": int(spec.get("seed", 42)),
             "metric_observations": {
                 "search_ran": False,
                 "fedot_trace_enabled": bool(spec.get("fedot_trace_dir")),
                 "fedot_trace_dir": spec.get("fedot_trace_dir"),
-                "fedot_trace_interval_seconds": spec.get("fedot_trace_interval_seconds"),
+                "fedot_trace_interval_seconds": spec.get(
+                    "fedot_trace_interval_seconds"
+                ),
                 "fedot_phase": log_stream.fedot_phase or None,
                 "fedot_phase_at": log_stream.fedot_phase_at or None,
                 "fedot_phase_line": log_stream.fedot_phase_line or None,
@@ -1107,10 +1185,15 @@ def _evaluate_worker_with_logging(
                 "metric_outcome": "not_measured",
                 "metric_valid": False,
                 "metric_policy": HOLDOUT_METRIC_POLICY,
-                "fedot_budget_phase": getattr(exc, "phase", None) if is_fedot_budget_timeout else None,
-                "fedot_budget_seconds": getattr(exc, "budget_seconds", None) if is_fedot_budget_timeout else None,
+                "fedot_budget_phase": getattr(exc, "phase", None)
+                if is_fedot_budget_timeout
+                else None,
+                "fedot_budget_seconds": getattr(exc, "budget_seconds", None)
+                if is_fedot_budget_timeout
+                else None,
                 "fedot_budget_elapsed_seconds": getattr(exc, "elapsed_seconds", None)
-                if is_fedot_budget_timeout else None,
+                if is_fedot_budget_timeout
+                else None,
                 "timeout_minutes": spec.get("timeout_minutes"),
                 "max_pipeline_fit_time_seconds": max_pipeline_fit_time_seconds,
                 "max_pipeline_fit_policy": fit_policy,
@@ -1125,6 +1208,8 @@ def _evaluate_worker_with_logging(
     ):
         if key in spec:
             payload[key] = spec[key]
+    if native_counts is not None:
+        payload["metric_observations"]["native_trace_counts"] = native_counts
     payload["duration_s"] = time.monotonic() - worker_started
     payload["cpu_accounting"] = timings._sample_cpu_accounting()
     payload["stage_timings"] = timings.records

@@ -25,6 +25,7 @@ def register(subparsers, *, default_presets):
         "run": "Prepare two revisions and evaluate the eligible winner",
         "confirm": "Select and verify a revision from a sealed DEV study",
         "status": "Read measured side counts, frozen revision and FINAL exposure",
+        "report": "Read verified metrics, coverage and decisions for the approved study",
     }
     for action, description in descriptions.items():
         cmd = actions.add_parser(action, help=description)
@@ -87,12 +88,28 @@ def _execute(args):
         return protocol.plan(), 0
 
     workspace, control_root = args.workspace.absolute(), args.control_root.absolute()
-    if args.research_action == "status":
+    if args.research_action in {"status", "report"}:
         from .evidence import EvidenceStore
 
         store = EvidenceStore.open_readonly(
             workspace, protocol, control_root=control_root
         )
+        if args.research_action == "report":
+            from .budget import BudgetLedger
+
+            report = store.verification_report()
+            ledger_root = control_root / "ledger"
+            if (ledger_root / "state.json").is_file() and (
+                ledger_root / "ledger.lock"
+            ).is_file():
+                state = BudgetLedger(ledger_root, protocol).snapshot()
+                report["accounting"] = {
+                    key: state[key]
+                    for key in ("spent", "reserved", "remaining", "unknown")
+                }
+            else:
+                report["accounting"] = None
+            return report, 0
         frozen = store.load_frozen()
         receipts = {
             role: store.checked_receipts(role, protocol.hash)

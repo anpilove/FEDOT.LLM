@@ -18,6 +18,8 @@ from fedotllm.agents.evolve.evaluation.quality_registry import QualityDataset
 
 ROLES = frozenset({"calibration", "dev", "selection", "final"})
 MODEL = "z-ai/glm-5.3-flash"
+STUDY_REVISIONS = ("r1", "r2")
+ARTIFACT_ONLY_OBSERVATIONS = "artifact-only-v1"
 
 
 def _text(value, name):
@@ -208,6 +210,15 @@ class RunProfile(_Record):
     n_jobs_per_job: int
     max_parallel_pairs: int
     require_search_ran: bool
+    final_fit_reserve_seconds: int | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    native_policy: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    cpu_capacity: int | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         _choice(self.api, {"fedot"}, "profile api")
@@ -222,8 +233,31 @@ class RunProfile(_Record):
             "max_parallel_pairs",
         ):
             _integer(getattr(self, name), name, 1)
-        if self.n_jobs_per_job != 4 or self.max_parallel_pairs > 7:
-            raise ValueError("profile requires 4 CPU per side and at most 7 pairs")
+        if self.cpu_capacity is None:
+            if self.n_jobs_per_job != 4 or self.max_parallel_pairs > 7:
+                raise ValueError(
+                    "legacy profile requires 4 CPU per side and at most 7 pairs"
+                )
+        else:
+            _integer(self.cpu_capacity, "CPU capacity", 1)
+            if (
+                not self.n_jobs_per_job * self.max_parallel_pairs
+                <= self.cpu_capacity
+                <= 32
+            ):
+                raise ValueError(
+                    "declared CPU capacity must cover the assigned CPU and be at most 32"
+                )
+        if self.native_policy is not None:
+            _choice(self.native_policy, {"registered", "upstream"}, "native policy")
+        if self.native_policy == "upstream" and self.final_fit_reserve_seconds != 0:
+            raise ValueError("upstream profile requires zero final fit reserve")
+        if self.final_fit_reserve_seconds is not None:
+            _integer(self.final_fit_reserve_seconds, "final_fit_reserve_seconds")
+            if self.final_fit_reserve_seconds >= self.fedot_search_budget_seconds:
+                raise ValueError(
+                    "profile final fit reserve must be below the search budget"
+                )
         if (
             not self.fedot_search_budget_seconds
             < self.timeout_seconds
@@ -236,9 +270,15 @@ class RunProfile(_Record):
         return (
             self.with_tuning
             and self.require_search_ran
-            and self.fedot_search_budget_seconds == 4500
-            and self.timeout_seconds == 5400
-            and self.watchdog_seconds == 10800
+            and (
+                self.final_fit_reserve_seconds is not None
+                or (
+                    self.n_jobs_per_job == 4
+                    and self.fedot_search_budget_seconds == 4500
+                    and self.timeout_seconds == 5400
+                    and self.watchdog_seconds == 10800
+                )
+            )
         )
 
     @property
@@ -246,6 +286,10 @@ class RunProfile(_Record):
         return (
             not self.with_tuning
             and not self.require_search_ran
+            and self.n_jobs_per_job == 4
+            and self.max_parallel_pairs <= 7
+            and self.final_fit_reserve_seconds in (None, 0)
+            and self.native_policy in (None, "registered")
             and self.fedot_search_budget_seconds == 150
             and self.timeout_seconds == 180
             and self.watchdog_seconds == 600
@@ -361,12 +405,15 @@ class StudyProtocol(_Record):
     M: int
     origin_path: Path | None = dataclass_field(default=None, compare=False)
     work_kind: str | None = dataclass_field(default=None, metadata={"omit_none": True})
+    wall_reserve_seconds: int | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         _integer(self.schema_version, "schema_version", 1)
         if self.work_kind is not None:
             _choice(self.work_kind, {"research", "fix"}, "work_kind")
-        if self.schema_version != 1:
+        if self.schema_version not in (1, 2):
             raise ValueError("unsupported protocol schema_version")
         _choice(self.mode, {"research", "engineering"}, "mode")
         _text(self.study_id, "study_id")
@@ -387,16 +434,46 @@ class StudyProtocol(_Record):
         seeds = _sequence(self.seeds, "seeds")
         for seed in seeds:
             _integer(seed, "seed")
+            if seed >= 2**32:
+                raise ValueError("seed exceeds the native unsigned 32-bit range")
         if not seeds or len(set(seeds)) != len(seeds):
             raise ValueError("seeds must be nonempty and unique")
         if self.mode == "research" and not self.profile.is_research:
-            raise ValueError(
-                "research profile must retain the fixed full budget and tuning"
-            )
+            raise ValueError("research profile must require native search and tuning")
         if not self.profile.is_research and not self.profile.is_smoke:
-            raise ValueError("engineering profile must be full or exact native smoke")
-        if seeds != ((42,) if self.profile.is_smoke else (11, 23, 42)):
-            raise ValueError("profile requires fixed seeds")
+            raise ValueError(
+                "engineering profile must enable search and tuning or use exact native smoke"
+            )
+        if self.schema_version == 1:
+            if any(
+                value is not None
+                for value in (
+                    self.profile.final_fit_reserve_seconds,
+                    self.profile.native_policy,
+                    self.profile.cpu_capacity,
+                    self.wall_reserve_seconds,
+                )
+            ):
+                raise ValueError(
+                    "configurable profile requires protocol schema_version=2"
+                )
+            if seeds != ((42,) if self.profile.is_smoke else (11, 23, 42)):
+                raise ValueError("legacy profile requires fixed seeds")
+        else:
+            if any(
+                value is None
+                for value in (
+                    self.profile.final_fit_reserve_seconds,
+                    self.profile.native_policy,
+                    self.profile.cpu_capacity,
+                )
+            ):
+                raise ValueError(
+                    "v2 profile requires explicit final_fit_reserve_seconds, native_policy and cpu_capacity"
+                )
+            _integer(self.wall_reserve_seconds, "wall_reserve_seconds")
+        if self.profile.is_smoke and seeds != (42,):
+            raise ValueError("smoke profile requires the exact seed")
         datasets = _sequence(self.datasets, "datasets")
         if not datasets or any(
             not isinstance(item, DatasetBinding) for item in datasets
@@ -439,10 +516,13 @@ class StudyProtocol(_Record):
                     binding.descriptor.ts_dataset,
                 )
             for name, value in identifiers.items():
-                if value in seen[name]:
-                    raise ValueError(
-                        f"{name} reused across roles/groups; one representative required"
-                    )
+                previous_role = seen[name].get(value)
+                if previous_role is not None and not (
+                    self.schema_version == 2
+                    and name == "group"
+                    and previous_role == binding.role
+                ):
+                    raise ValueError(f"{name} reused across roles/groups")
                 seen[name][value] = binding.role
             if binding.purpose == "guard" and not any(
                 (guard.problem, guard.metric)
@@ -483,25 +563,134 @@ class StudyProtocol(_Record):
                 self, "origin_path", _absolute_path(self.origin_path, "protocol path")
             )
 
-    def plan(self):
-        """Physical launch counts and budgets for a complete two-revision study."""
-        counts = Counter(binding.role for binding in self.datasets)
-        seeds = len(self.seeds)
-        sides = {
-            "calibration": 2 * seeds * counts["calibration"],
-            "dev_profile": seeds * counts["dev"],
-            "dev": 4 * seeds * counts["dev"],
-            "selection": 4 * seeds * counts["selection"],
-            "final": 2 * seeds * counts["final"],
+    def _scientific_roster(self):
+        # A unanimous sign test is the strongest possible evidence at a given n.
+        roles = ("calibration", "dev", "selection", "final")
+        groups = {
+            role: len(
+                {
+                    binding.group_id
+                    for binding in self.datasets
+                    if binding.role == role and binding.purpose == "primary"
+                }
+            )
+            for role in roles
         }
+        # For a unanimous sign test p = 1 / 2**n and alpha = 1 / (80 * M).
+        minimum = (80 * self.M - 1).bit_length()
+        return groups, minimum
+
+    def plan(self, *, max_parallel_pairs=None):
+        """Bound native work by physical sides, serial phases and pair slots."""
+        parallel = (
+            self.profile.max_parallel_pairs
+            if max_parallel_pairs is None
+            else max_parallel_pairs
+        )
+        _integer(parallel, "max_parallel_pairs", 1)
+        if parallel > self.profile.max_parallel_pairs:
+            raise ValueError("scheduler exceeds the approved pair cap")
+        counts = Counter(binding.role for binding in self.datasets)
+        matrices = len(STUDY_REVISIONS)
+        # Cases are held by one slot across both sides. Each revision runs as a
+        # separate group and cannot share an unused slot with a later revision.
+        phases = {
+            "calibration": ("calibration", 1, 2),
+            "dev_profile": ("dev", 1, 1),
+            "dev": ("dev", matrices, 2),
+            "selection": ("selection", matrices, 2),
+            "final": ("final", 1, 2),
+        }
+        cases = {
+            stage: len(self.seeds) * counts[role]
+            for stage, (role, _, _) in phases.items()
+        }
+        sides = {
+            stage: cases[stage] * runs * sides_per_case
+            for stage, (_, runs, sides_per_case) in phases.items()
+        }
+        waves = {
+            stage: ((cases[stage] + parallel - 1) // parallel) * runs * sides_per_case
+            for stage, (_, runs, sides_per_case) in phases.items()
+        }
+        slots = {stage: min(parallel, count) for stage, count in cases.items()}
         total = sum(sides.values())
+        worker_wall = sum(waves.values()) * self.profile.timeout_seconds
+        watchdog_wall = sum(waves.values()) * self.profile.watchdog_seconds
+        reserve = self.wall_reserve_seconds or 0
+        partition_sides = {"nonfinal": total - sides["final"], "final": sides["final"]}
+        partition_slots = {
+            "nonfinal": max(
+                count for stage, count in slots.items() if stage != "final"
+            ),
+            "final": slots["final"],
+        }
+        watchdog_margin = self.profile.watchdog_seconds - self.profile.timeout_seconds
+        worker_budget = {
+            partition: count * self.profile.timeout_seconds
+            + partition_slots[partition] * watchdog_margin
+            for partition, count in partition_sides.items()
+        }
+        attempt = self.limits.provider_attempt
+        provider_request_budget = (
+            self.limits.total.requests - self.limits.reserved_final.requests
+        )
+        provider_usd_micros_budget = (
+            self.limits.total.usd_micros - self.limits.reserved_final.usd_micros
+        )
+        groups, minimum = self._scientific_roster()
+        insufficient = [role for role, count in groups.items() if count < minimum]
+        comparison_count_covered = self.M >= matrices
+        equivalence_possible = self.policy.tol < self.policy.equivalence_margin
         return {
             "study_id": self.study_id,
             "mode": self.mode,
             "work_kind": self.work_kind,
             "protocol_hash": self.hash,
+            "profile": self.profile.to_dict(),
+            "profile_hash": self.profile.hash,
+            "observation_policy": ARTIFACT_ONLY_OBSERVATIONS
+            if self.schema_version >= 2
+            else "legacy",
+            "seeds": self.seeds,
+            "comparison_counts": {"dev": matrices, "selection": matrices, "final": 1},
+            "family_comparison_cap": self.M,
+            "primary_groups": groups,
+            "minimum_primary_groups": minimum,
+            "scientific_feasibility": {
+                "ready": (
+                    self.can_confirm
+                    and self.schema_version >= 2
+                    and not insufficient
+                    and comparison_count_covered
+                    and equivalence_possible
+                ),
+                "insufficient_primary_roles": insufficient,
+                "comparison_count_covered": comparison_count_covered,
+                "calibration_equivalence_possible": equivalence_possible,
+            },
             "physical_sides": sides,
+            "side_waves": waves,
+            "simultaneous_sides": slots,
             "side_count": total,
+            "target_cpu": parallel * self.profile.n_jobs_per_job,
+            "required_worker_budget_seconds": worker_budget,
+            "watchdog_worker_budget_seconds": {
+                partition: count * self.profile.watchdog_seconds
+                for partition, count in partition_sides.items()
+            },
+            "provider_budget": {
+                "minimum_targeted_requests": 1 + 2 * matrices,
+                "minimum_autonomous_requests": 2 + 2 * matrices,
+                "allowed_requests": provider_request_budget,
+                "allowed_cost_usd_micros": provider_usd_micros_budget,
+                "per_attempt": attempt.to_dict() if attempt else None,
+            },
+            "worker_wall_seconds": worker_wall,
+            "watchdog_wall_seconds": watchdog_wall,
+            "wall_reserve_seconds": reserve,
+            "planned_wall_seconds": worker_wall + reserve,
+            "planned_watchdog_wall_seconds": watchdog_wall + reserve,
             "side_timeout_hours": total * self.profile.timeout_seconds / 3600,
             "side_timeout_cpu_hours": total
             * self.profile.timeout_seconds
@@ -514,6 +703,27 @@ class StudyProtocol(_Record):
             "reserved_final": self.limits.reserved_final.to_dict(),
             "configured_limits": self.limits.total.to_dict(),
         }
+
+    def check_scientific_roster(self, plan=None):
+        if self.can_confirm:
+            feasibility = (self.plan() if plan is None else plan)[
+                "scientific_feasibility"
+            ]
+            if self.schema_version < 2:
+                raise ValueError("scientific launches require an explicit v2 profile")
+            if not feasibility["comparison_count_covered"]:
+                raise ValueError(
+                    "approved M does not cover planned selection comparisons"
+                )
+            if feasibility["insufficient_primary_roles"]:
+                raise ValueError(
+                    "insufficient independent primary groups: "
+                    + ", ".join(feasibility["insufficient_primary_roles"])
+                )
+            if not feasibility["calibration_equivalence_possible"]:
+                raise ValueError(
+                    "approved policy cannot establish calibration equivalence"
+                )
 
     @property
     def can_confirm(self) -> bool:
@@ -932,6 +1142,18 @@ class Ticket(_Record):
 
 
 @dataclass(frozen=True)
+class NativeLineCount(_Record):
+    file_path: str
+    line: int
+    hits: int
+
+    def __post_init__(self):
+        _text(self.file_path, "native trace file")
+        _integer(self.line, "native trace line", 1)
+        _integer(self.hits, "native trace hits")
+
+
+@dataclass(frozen=True)
 class Receipt(_Record):
     identity: ExperimentIdentity
     result_path: Path
@@ -948,6 +1170,12 @@ class Receipt(_Record):
     metric_name: str
     status: str = "ok"
     exposure_token: str | None = None
+    native_trace: tuple[NativeLineCount, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    failure_kind: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         if (
@@ -976,6 +1204,9 @@ class Receipt(_Record):
         _integer(self.worker_seconds, "worker_seconds")
         _number(self.queue_seconds, "queue_seconds")
         _text(self.status, "receipt status")
+        _optional_text(self.failure_kind, "receipt failure_kind")
+        if self.native_trace is not None:
+            _typed_tuple(self, "native_trace", NativeLineCount)
 
 
 @dataclass(frozen=True)

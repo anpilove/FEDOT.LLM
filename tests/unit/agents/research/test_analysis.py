@@ -745,3 +745,83 @@ def test_selection_uses_lexical_tie_for_permuted_group_effects(matrix_factory):
         )
         == "r1"
     )
+
+
+def rebind_compact_matrix(protocol, rows):
+    return tuple(
+        replace(
+            row,
+            **{
+                name: replace(
+                    side,
+                    identity=replace(
+                        side.identity,
+                        protocol_hash=protocol.hash,
+                        profile_hash=protocol.profile.hash,
+                    ),
+                )
+                for name, side in (("stock", row.stock), ("patch", row.patch))
+            },
+        )
+        for row in rows
+        if row.stock.identity.seed == 42
+    )
+
+
+def test_unusable_selection_matrix_does_not_mask_measured_candidate(
+    matrix_factory, tmp_path
+):
+    import json
+    from fedotllm.agents.evolve.research.analysis import select_revision
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+    from tests.unit.agents.research.test_protocol import compact_profile
+
+    base, make = matrix_factory
+    raw = compact_profile(base.to_dict())
+    path = tmp_path / "compact-selection.json"
+    path.write_text(json.dumps(raw))
+    protocol = load_protocol(path)
+    good = rebind_compact_matrix(protocol, make("selection", "r1", 0.04))
+    bad = rebind_compact_matrix(protocol, make("selection", "r2", 0.06))
+    failed = replace(
+        bad[0],
+        patch=replace(bad[0].patch, status="crash", metric=None, metric_valid=False),
+    )
+    assert select_revision(protocol, good + (failed,) + bad[1:]) == "r1"
+    assert select_revision(protocol, good + (failed,)) is None
+
+
+def test_compact_final_gain_requires_observed_changed_line(
+    confirmation_factory, tmp_path
+):
+    import json
+    from fedotllm.agents.evolve.research.analysis import confirm_revision
+    from fedotllm.agents.evolve.research.protocol import NativeLineCount, load_protocol
+    from tests.unit.agents.research.test_protocol import compact_profile
+
+    legacy, frozen, calibration, rows = confirmation_factory()
+    path = tmp_path / "compact-confirm.json"
+    path.write_text(json.dumps(compact_profile(legacy.to_dict())))
+    protocol = load_protocol(path)
+    frozen = replace(
+        frozen, revision=replace(frozen.revision, protocol_hash=protocol.hash)
+    )
+    calibration = replace(
+        calibration,
+        protocol_hash=protocol.hash,
+        profile_hash=protocol.profile.hash,
+        policy_hash=protocol.policy.hash,
+    )
+    from fedotllm.agents.evolve.research.analysis import assess_effects
+
+    equivalent = assess_effects(protocol.policy, (0.0,) * 10, guards_cleared=True)
+    calibration = replace(calibration, forward=equivalent, reverse=equivalent)
+    rows = rebind_compact_matrix(protocol, rows)
+    assert (
+        confirm_revision(protocol, frozen, calibration, rows).status == "inconclusive"
+    )
+    patch = replace(rows[0].patch, native_trace=(NativeLineCount("fedot/x.py", 5, 1),))
+    observed = (replace(rows[0], patch=patch), *rows[1:])
+    assert (
+        confirm_revision(protocol, frozen, calibration, observed).status == "confirmed"
+    )

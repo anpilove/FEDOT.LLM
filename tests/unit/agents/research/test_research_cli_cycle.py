@@ -103,3 +103,32 @@ def test_cli_study_selects_and_confirms_or_rejects_portfolio(
     assert json.loads(capsys.readouterr().out) == decision
     assert ledger.snapshot() == paid
     assert len(measured) == sum(expected.values()) and len(scripted_provider) == 5
+
+
+def test_public_report_preserves_missing_checks_before_any_paid_attempt(study, capsys):
+    protocol = study["protocol"]
+    EvidenceStore(study["workspace"], protocol, control_root=study["control_root"])
+    rc = main(
+        [
+            "research",
+            "report",
+            "--protocol",
+            str(protocol.origin_path),
+            "--workspace",
+            str(study["workspace"]),
+            "--control-root",
+            str(study["control_root"]),
+        ]
+    )
+    response = capsys.readouterr()
+    assert rc == 0, response.err
+    report = json.loads(response.out)
+    calibration = next(m for m in report["matrices"] if m["stage"] == "calibration")
+    assert all(
+        cell["state"] == "missing"
+        for dataset in calibration["datasets"]
+        for cell in dataset["seeds"]
+    )
+    assert report["decision"] is None
+    assert report["final_exposed"] is False
+    assert not (study["control_root"] / "ledger").exists()

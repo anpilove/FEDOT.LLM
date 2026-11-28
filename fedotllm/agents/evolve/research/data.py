@@ -18,6 +18,7 @@ from pathlib import Path
 from fedotllm.agents.evolve.evaluation.quality_registry import QualityDataset
 from fedotllm.agents.evolve.evaluation.smoke_data import SMOKE_IDENTITY, load_smoke_fold
 from fedotllm.agents.evolve.research.protocol import (
+    ARTIFACT_ONLY_OBSERVATIONS,
     AssetReference,
     DataContract,
     DatasetBinding,
@@ -332,6 +333,19 @@ def data_contract_from_spec(
                 raise ValueError(
                     "worker profile cannot authenticate baseline registry"
                 ) from exc
+            if protocol.schema_version >= 2:
+                expected_spec["observation_policy"] = ARTIFACT_ONLY_OBSERVATIONS
+                if any(
+                    key in spec
+                    for key in (
+                        "fedot_trace_dir",
+                        "process_trace_dir",
+                        "stack_dump_interval_seconds",
+                    )
+                ):
+                    raise ValueError(
+                        "research worker observation policy allows artifacts only"
+                    )
             if not set(expected_spec).issubset(spec) or _digest(
                 {key: spec[key] for key in expected_spec}
             ) != _digest(expected_spec):

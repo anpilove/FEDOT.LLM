@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import time
 from dataclasses import asdict, replace
+from difflib import SequenceMatcher
 
 from fedotllm.agents.evolve.evaluation.fedot_quality import (
     create_worker_artifact_plan,
@@ -34,7 +36,7 @@ def registry_for_case(protocol, binding, seed):
         or seed not in protocol.seeds
     ):
         raise ValueError("case is not in protocol")
-    smoke = protocol.profile.fedot_search_budget_seconds == 150
+    smoke = protocol.profile.is_smoke
     baseline = smoke_registry() if smoke else load_quality_registry()
     if _digest(asdict(baseline)) != protocol.baseline_registry_hash:
         raise ValueError("baseline registry hash mismatch")
@@ -47,20 +49,36 @@ def registry_for_case(protocol, binding, seed):
     elif binding.descriptor.source == SMOKE_IDENTITY:
         raise ValueError("research profile rejects smoke source")
     profile = protocol.profile
+    # Upstream uses its own scheduler and tuner with the same external deadlines.
+    # The default isolated registry requires a separate, compatible FEDOT source.
+    native_options = {}
+    if profile.native_policy == "upstream":
+        native_options = dict(
+            candidate_dispatcher="golem-joblib-v1",
+            tuning_evaluation_policy="legacy",
+            fedot_timeout_policy="legacy",
+            max_pipeline_evaluation_policy="per-candidate-evaluation-v1",
+        )
     return replace(
         baseline,
-        identity=f"research-v1:{protocol.hash}:{binding.dataset_id}:{seed}",
+        identity=f"research-v{protocol.schema_version}:{protocol.hash}:{binding.dataset_id}:{seed}",
         api=profile.api,
         preset=profile.preset,
         with_tuning=profile.with_tuning,
         timeout_seconds=profile.timeout_seconds,
         fedot_search_budget_seconds=profile.fedot_search_budget_seconds,
         watchdog_seconds=profile.watchdog_seconds,
+        final_fit_reserve_seconds=(
+            baseline.final_fit_reserve_seconds
+            if profile.final_fit_reserve_seconds is None
+            else profile.final_fit_reserve_seconds
+        ),
         seed=seed,
         require_search_ran=profile.require_search_ran,
         n_jobs_per_job=profile.n_jobs_per_job,
         cpu_quota=profile.n_jobs_per_job * profile.max_parallel_pairs,
         datasets=(binding.descriptor,),
+        **native_options,
     )
 
 
@@ -116,13 +134,60 @@ def _identity(protocol, revision, binding, seed, side, stage):
         else revision.checkout_hash,
         environment_hash=protocol.environment_hash,
         profile_hash=protocol.profile.hash,
-        fidelity="smoke"
-        if protocol.profile.fedot_search_budget_seconds == 150
-        else "full",
+        fidelity="smoke" if protocol.profile.is_smoke else "full",
         side=side,
         stage=stage,
         attempt=1,
     )
+
+
+def revision_trace_targets(revision, side):
+    """Freeze changed statement lines from the registered runtime source bytes."""
+    targets = {}
+    declarations = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    for filename in sorted({edit.file_path for edit in revision.candidate.edits}):
+        if not filename.endswith(".py"):
+            continue
+        before = (revision.source_checkout / filename).read_text(encoding="utf-8")
+        after = (revision.checkout / filename).read_text(encoding="utf-8")
+        text = before if side == "stock" else after
+        source_lines = text.splitlines()
+        excluded = set()
+        for node in ast.walk(ast.parse(text, filename=filename)):
+            if isinstance(node, declarations):
+                first = min(
+                    [node.lineno, *(item.lineno for item in node.decorator_list)]
+                )
+                excluded.update(range(first, max(node.lineno + 1, node.body[0].lineno)))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                excluded.update(range(node.lineno, node.end_lineno + 1))
+        change = SequenceMatcher(
+            a=before.splitlines(), b=after.splitlines(), autojunk=False
+        )
+        lines = []
+        for (
+            tag,
+            first_before,
+            end_before,
+            first_after,
+            end_after,
+        ) in change.get_opcodes():
+            if tag == "equal":
+                continue
+            start, end = (
+                (first_before, end_before)
+                if side == "stock"
+                else (first_after, end_after)
+            )
+            lines.extend(
+                number + 1
+                for number in range(start, end)
+                if number + 1 not in excluded
+                and source_lines[number].strip()
+                and not source_lines[number].lstrip().startswith("#")
+            )
+        targets[filename] = lines
+    return targets
 
 
 def _run_side(
@@ -153,17 +218,18 @@ def _run_side(
         identity.attempt,
         artifact_root=store.workspace / "attempts",
     )
-    store.plan_side(
+    trace_targets = store.plan_side(
         identity, worker_paths=paths, ticket=ticket, queue_seconds=queue_seconds
     )
     ledger.start(ticket)
     # The native timeout starts here, after scheduler slot acquisition.
+    trace = {} if trace_targets is None else {"native_trace_targets": trace_targets}
     outcome = run_quality_side(
         binding.descriptor,
         checkout=checkout,
         side=side,
         registry=registry,
-        n_jobs=4,
+        n_jobs=protocol.profile.n_jobs_per_job,
         use_stock_cache=False,
         research_data_contract=contract,
         evaluation_identity=identity.to_dict(),
@@ -171,6 +237,7 @@ def _run_side(
         worker_paths=paths,
         proposal_id=revision.proposal_id,
         attempt=identity.attempt,
+        **trace,
     )
     store.acknowledge_side(identity, outcome)
     receipt = store.record_side(identity, paths["worker_result_path"])
@@ -193,6 +260,7 @@ def _cases(protocol, role):
 
 
 def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
+    protocol.check_scientific_roster()
     store.check_lineage()
     if role == "final":
         exposed = store.load_exposed()
@@ -265,6 +333,7 @@ def evaluate_pairs(*, protocol, revision, role, scheduler, ledger, store):
 
 
 def profile_development(*, protocol, source, scheduler, ledger, store):
+    protocol.check_scientific_roster()
     store.check_lineage()
     revision = stock_control_revision(protocol, source)
     if scheduler.max_pairs > protocol.profile.max_parallel_pairs:

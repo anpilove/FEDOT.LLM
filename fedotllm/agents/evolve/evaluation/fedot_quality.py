@@ -722,6 +722,7 @@ def run_quality_side(
     on_worker_spawned: Callable[[int], None] | None = None,
     on_waiting: Callable[[str, float], None] | None = None,
     research_data_contract=None,
+    native_trace_targets: dict[str, list[int]] | None = None,
 ) -> ScoreResult:
     _check_cancellation(cancellation_event)
     registry = registry or load_quality_registry()
@@ -732,9 +733,13 @@ def run_quality_side(
     if isinstance(dataset, str):
         dataset = get_dataset(dataset, registry)
     checked_contract = None
+    artifact_only = False
     if research_data_contract is not None:
         from fedotllm.agents.evolve.research.data import data_contract_from_spec
-        from fedotllm.agents.evolve.research.protocol import load_protocol
+        from fedotllm.agents.evolve.research.protocol import (
+            ARTIFACT_ONLY_OBSERVATIONS,
+            load_protocol,
+        )
         from fedotllm.agents.evolve.research.runner import registry_for_case
 
         if use_stock_cache:
@@ -749,18 +754,27 @@ def run_quality_side(
             "evaluation_identity": evaluation_identity,
         }, physical_worker=False)
         protocol = load_protocol(checked_contract.protocol_path)
+        artifact_only = protocol.schema_version >= 2
         binding = next(
             b for b in protocol.datasets if b.dataset_id == checked_contract.binding_id
         )
         if (
             dataset != checked_contract.descriptor
-            or registry != registry_for_case(protocol, binding, evaluation_identity["seed"])
-            or n_jobs != 4
+            or registry
+            != registry_for_case(protocol, binding, evaluation_identity["seed"])
+            or type(n_jobs) is not int
+            or n_jobs != protocol.profile.n_jobs_per_job
         ):
             raise ValueError("research worker registry or dataset differs from approved case")
     spec = job_spec(dataset, n_jobs=n_jobs, registry=registry)
     if checked_contract is not None:
         spec["research_data_contract"] = checked_contract.to_dict()
+    if artifact_only:
+        spec["observation_policy"] = ARTIFACT_ONLY_OBSERVATIONS
+    if native_trace_targets is not None:
+        if checked_contract is None:
+            raise ValueError("native trace requires a research data contract")
+        spec["native_trace_targets"] = native_trace_targets
     spec["side"] = side
     if evaluation_identity is not None:
         spec["evaluation_identity"] = dict(evaluation_identity)
@@ -854,7 +868,9 @@ def run_quality_side(
     tmp.parent.mkdir(parents=True, exist_ok=True)
     tmp.mkdir()  # A physical invocation is never allowed to reuse a directory.
     from fedotllm.agents.evolve.execution.storage_guard import require_storage
-    require_storage(tmp)
+
+    if not artifact_only:
+        require_storage(tmp)
     spec_path = Path(paths["worker_spec_path"])
     out_path = Path(paths["worker_result_path"])
     log_path = Path(paths["worker_log_path"])
@@ -868,7 +884,7 @@ def run_quality_side(
         "stack_trace_path": paths["stack_trace_path"],
     })
     fedot_trace_interval = None
-    if os.environ.get("EVOLVE_QUALITY_TRACE_FEDOT") == "1":
+    if not artifact_only and os.environ.get("EVOLVE_QUALITY_TRACE_FEDOT") == "1":
         fedot_trace_interval = float(
             os.environ.get("EVOLVE_QUALITY_TRACE_FEDOT_INTERVAL_SECONDS", "15")
         )
@@ -878,7 +894,7 @@ def run_quality_side(
             "fedot_trace_dir": paths["fedot_trace_dir"],
             "fedot_trace_interval_seconds": fedot_trace_interval,
         })
-    if os.environ.get("EVOLVE_QUALITY_TRACE_PROCESSES") == "1":
+    if not artifact_only and os.environ.get("EVOLVE_QUALITY_TRACE_PROCESSES") == "1":
         interval = float(os.environ.get("EVOLVE_QUALITY_TRACE_INTERVAL_SECONDS", "15"))
         if not math.isfinite(interval) or interval < 0.05:
             raise ValueError("diagnostic stack interval must be finite and at least 0.05 seconds")
@@ -920,6 +936,7 @@ def run_quality_side(
             "FEDOT_TRACE_RIPSER_MAX_EVENTS",
         )
         if os.environ.get(key)
+        and not (artifact_only and key.startswith(("EVOLVE_TRACE_", "FEDOT_TRACE_")))
     }
     if fedot_trace_interval is not None:
         extra.update({
@@ -959,7 +976,8 @@ def run_quality_side(
             raise
     _check_cancellation(cancellation_event)
     options = {"cancellation_event": cancellation_event} if cancellation_event is not None else {}
-    options["resource_check"] = check_storage
+    if not artifact_only:
+        options["resource_check"] = check_storage
     if on_worker_spawned is not None:
         options["on_spawned"] = on_worker_spawned
     worker_timeout = max(0.0, side_deadline - time.monotonic())

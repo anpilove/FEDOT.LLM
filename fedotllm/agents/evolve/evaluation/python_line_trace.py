@@ -216,3 +216,51 @@ def python_line_samples_from_environment(*, output_dir=None, interval_seconds=No
     return python_line_samples(
         source_root, output_dir, interval_seconds=interval_seconds, context=context
     )
+
+
+@contextmanager
+def count_native_lines(source_root, counts):
+    """Count exact line events in selected files during a native worker call.
+
+    This scope covers the calling thread and newly started Python threads.
+    Processes without the hook and native frames are outside the observation.
+    """
+    if not counts:
+        yield
+        return
+    by_filename = {str(Path(source_root) / path): hits for path, hits in counts.items()}
+    known = {}
+    active = True
+    lock = threading.Lock()
+
+    def trace_call(frame, event, _arg):
+        if not active or event != "call":
+            return None
+        code = frame.f_code
+        if code not in known:
+            known[code] = by_filename.get(code.co_filename)
+        hits = known[code]
+        if hits is None:
+            return None
+
+        def trace_line(current, event, _arg):
+            if active and event == "line":
+                line = str(current.f_lineno)
+                if line in hits:
+                    with lock:
+                        hits[line] += 1
+            return trace_line
+
+        return trace_line
+
+    previous = sys.gettrace()
+    previous_thread = threading.gettrace()
+    sys.settrace(trace_call)
+    threading.settrace(trace_call)
+    try:
+        yield
+    finally:
+        with lock:
+            active = False
+        sys.settrace(previous)
+        threading.settrace(previous_thread)

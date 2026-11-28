@@ -259,3 +259,29 @@ def test_preparation_cannot_write_ledger_into_immutable_source(study, monkeypatc
     with pytest.raises(ValueError, match="separate"):
         prepare_study(**(study | {"source": source}), client_factory=forbidden)
     assert not (source / "state.json").exists()
+
+
+@pytest.mark.parametrize(
+    "candidate_count, error",
+    [
+        (1, "planned selection comparisons"),
+        (2, "insufficient independent primary groups"),
+    ],
+)
+def test_science_preflight_requires_prospective_groups_and_m(
+    protocol_payload, tmp_path, candidate_count, error
+):
+    from types import SimpleNamespace
+    from fedotllm.agents.evolve.research.development_run import _check_plan
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+    from tests.unit.agents.research.test_protocol import compact_profile, write_payload
+
+    compact_profile(protocol_payload)
+    protocol_payload["M"] = candidate_count
+    protocol_payload["limits"]["provider_attempt"] = {
+        "max_output_tokens": 100,
+        "max_cost_usd_micros": 100,
+    }
+    protocol = load_protocol(write_payload(protocol_payload, tmp_path))
+    with pytest.raises(ValueError, match=error):
+        _check_plan(protocol, SimpleNamespace(max_pairs=2))
