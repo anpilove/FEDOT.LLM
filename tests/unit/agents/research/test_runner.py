@@ -753,3 +753,42 @@ def test_changed_line_targets_exclude_import_and_definition_sites(tmp_path):
     )
     for side in files:
         assert revision_trace_targets(revision, side) == {"fedot/module.py": [14]}
+
+
+def test_pure_insertion_traces_both_sides(tmp_path):
+    from types import SimpleNamespace
+
+    from fedotllm.agents.evolve.evaluation.python_line_trace import count_native_lines
+    from fedotllm.agents.evolve.research.runner import revision_trace_targets
+
+    filename = "fedot/module.py"
+    stock = (
+        "import sys\ndef evaluate():\n    return sys._getframe().f_trace is not None\n"
+    )
+    edits = [SimpleNamespace(file_path=filename)]
+    revision = SimpleNamespace(
+        source_checkout=tmp_path / "stock",
+        checkout=tmp_path / "patch",
+        candidate=SimpleNamespace(edits=edits),
+    )
+    patched = stock.replace("    return", "    marker = 1\n    return")
+    cases = {
+        "stock": (revision.source_checkout, stock, []),
+        "patch": (revision.checkout, patched, [3]),
+    }
+    for root, source, _ in cases.values():
+        path = root / filename
+        path.parent.mkdir(parents=True)
+        path.write_text(source, encoding="utf-8")
+    for side, (root, source, lines) in cases.items():
+        targets = revision_trace_targets(revision, side)
+        assert targets == {filename: lines}
+        counts = {
+            name: dict.fromkeys(map(str, targets), 0)
+            for name, targets in targets.items()
+        }
+        namespace = {}
+        exec(compile(source, str(root / filename), "exec"), namespace)
+        with count_native_lines(root, counts):
+            assert namespace["evaluate"](), side
+        assert counts == {filename: dict.fromkeys(map(str, lines), 1)}

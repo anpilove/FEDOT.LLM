@@ -258,13 +258,13 @@ def count_native_lines(source_root, counts):
     """
     by_filename = {}
     for name, hits in (counts or {}).items():
-        if hits:
-            path = Path(source_root) / name
-            filename = str(path)
-            body_codes = set(
-                _function_body_codes(path.read_text(encoding="utf-8"), filename)
-            )
-            by_filename[filename] = (body_codes, hits)
+        # Keep the same files traced for both sides of insertions and deletions.
+        path = Path(source_root) / name
+        filename = str(path)
+        body_codes = set(
+            _function_body_codes(path.read_text(encoding="utf-8"), filename)
+        )
+        by_filename[filename] = (body_codes, hits)
     if not by_filename:
         yield
         return
