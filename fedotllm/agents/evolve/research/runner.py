@@ -12,6 +12,7 @@ from fedotllm.agents.evolve.evaluation.fedot_quality import (
     create_worker_artifact_plan,
     run_quality_side,
 )
+from fedotllm.agents.evolve.evaluation.python_line_trace import executable_body_lines
 from fedotllm.agents.evolve.evaluation.quality_registry import load_quality_registry
 from fedotllm.agents.evolve.evaluation.smoke_data import SMOKE_IDENTITY, smoke_registry
 from fedotllm.agents.evolve.execution.checkout import source_fingerprint
@@ -151,7 +152,7 @@ def revision_trace_targets(revision, side):
         before = (revision.source_checkout / filename).read_text(encoding="utf-8")
         after = (revision.checkout / filename).read_text(encoding="utf-8")
         text = before if side == "stock" else after
-        source_lines = text.splitlines()
+        executable = executable_body_lines(text, filename)
         excluded = set()
         for node in ast.walk(ast.parse(text, filename=filename)):
             if isinstance(node, declarations):
@@ -182,9 +183,7 @@ def revision_trace_targets(revision, side):
             lines.extend(
                 number + 1
                 for number in range(start, end)
-                if number + 1 not in excluded
-                and source_lines[number].strip()
-                and not source_lines[number].lstrip().startswith("#")
+                if number + 1 in executable and number + 1 not in excluded
             )
         targets[filename] = lines
     return targets

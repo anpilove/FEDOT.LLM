@@ -655,6 +655,10 @@ class StudyProtocol(_Record):
             "seeds": self.seeds,
             "comparison_counts": {"dev": matrices, "selection": matrices, "final": 1},
             "family_comparison_cap": self.M,
+            "dev_causal_check": {
+                "funded_component_ablation_sides": 0,
+                "component_or_undetermined": "ineligible_for_final",
+            },
             "primary_groups": groups,
             "minimum_primary_groups": minimum,
             "scientific_feasibility": {
@@ -1142,15 +1146,46 @@ class Ticket(_Record):
 
 
 @dataclass(frozen=True)
-class NativeLineCount(_Record):
+class NativeLineTarget(_Record):
     file_path: str
     line: int
+
+    def __post_init__(self):
+        _text(self.file_path, "native target file")
+        path = Path(self.file_path)
+        if (
+            path.is_absolute()
+            or len(path.parts) < 2
+            or path.parts[0] != "fedot"
+            or path.suffix != ".py"
+            or any(part in {"", ".", ".."} for part in self.file_path.split("/"))
+        ):
+            raise ValueError("native target requires a relative FEDOT Python file")
+        _integer(self.line, "native target line", 1)
+
+
+@dataclass(frozen=True)
+class NativeLineCount(NativeLineTarget):
     hits: int
 
     def __post_init__(self):
-        _text(self.file_path, "native trace file")
-        _integer(self.line, "native trace line", 1)
+        super().__post_init__()
         _integer(self.hits, "native trace hits")
+
+
+def _mechanism_targets(record):
+    values = record.mechanism_targets
+    if values is None:
+        return
+    targets = tuple(
+        _construct(NativeLineTarget, value) if type(value) is dict else value
+        for value in _sequence(values, "mechanism_targets")
+    )
+    if any(type(value) is not NativeLineTarget for value in targets):
+        raise ValueError("mechanism_targets must contain native line targets")
+    if len(set(targets)) != len(targets):
+        raise ValueError("mechanism_targets must be unique")
+    object.__setattr__(record, "mechanism_targets", targets)
 
 
 @dataclass(frozen=True)
@@ -1174,6 +1209,9 @@ class Receipt(_Record):
         default=None, metadata={"omit_none": True}
     )
     failure_kind: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    result_origin: str | None = dataclass_field(
         default=None, metadata={"omit_none": True}
     )
 
@@ -1205,6 +1243,10 @@ class Receipt(_Record):
         _number(self.queue_seconds, "queue_seconds")
         _text(self.status, "receipt status")
         _optional_text(self.failure_kind, "receipt failure_kind")
+        if self.result_origin is not None:
+            _choice(self.result_origin, {"native_parent"}, "result_origin")
+            if self.metric is not None or self.metric_valid or self.status == "ok":
+                raise ValueError("parent-only terminal evidence cannot attest a metric")
         if self.native_trace is not None:
             _typed_tuple(self, "native_trace", NativeLineCount)
 
@@ -1404,7 +1446,17 @@ class ResearchProposal(_Record):
         default=None, metadata={"omit_none": True}
     )
 
+    claim_scope: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+
     def __post_init__(self):
+        if self.claim_scope is not None:
+            _choice(
+                self.claim_scope,
+                {"whole_revision", "component", "undetermined"},
+                "claim_scope",
+            )
         if type(self.opened_site) is dict:
             try:
                 object.__setattr__(
@@ -1453,6 +1505,15 @@ class DevDiagnosis(_Record):
     observations: tuple[str, ...]
     counterevidence: tuple[str, ...]
     next_check: str
+    causal_check: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    causal_reason: str | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    mechanism_targets: tuple[NativeLineTarget, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         for name in ("study_id", "proposal_id", "revision_id", "next_check"):
@@ -1462,6 +1523,21 @@ class DevDiagnosis(_Record):
         _choice(self.outcome, {"support", "refute", "uncertain"}, "diagnosis outcome")
         _strings(self, "observations")
         _strings(self, "counterevidence")
+        if any(
+            value is not None
+            for value in (self.causal_check, self.causal_reason, self.mechanism_targets)
+        ):
+            _choice(
+                self.causal_check,
+                {"whole_revision", "ablation_required", "undetermined"},
+                "causal_check",
+            )
+            _text(self.causal_reason, "causal_reason")
+            _mechanism_targets(self)
+            if self.causal_check == "whole_revision" and not self.mechanism_targets:
+                raise ValueError(
+                    "whole-revision check requires declared mechanism targets"
+                )
 
 
 @dataclass(frozen=True)
@@ -1533,6 +1609,9 @@ class FrozenRevision(_Record):
     dev_journal_digest: str
     selection_digest: str
     exposure_token: str
+    mechanism_targets: tuple[NativeLineTarget, ...] | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self):
         if not isinstance(self.revision, Revision) or self.revision.kind != "patch":
@@ -1540,3 +1619,4 @@ class FrozenRevision(_Record):
         _digest(self.dev_journal_digest, "dev_journal_digest")
         _digest(self.selection_digest, "selection_digest")
         _text(self.exposure_token, "exposure_token")
+        _mechanism_targets(self)

@@ -130,6 +130,15 @@ def run_confirmation(
                 "prepared DEV profiles and baseline receipts are incomplete"
             )
 
+        if protocol.can_confirm and not store.eligible_dev_mechanisms():
+            return ResearchDecision(
+                "not_evaluated",
+                protocol.mode,
+                protocol.study_id,
+                protocol.hash,
+                reason="no eligible DEV mechanism under the approved causal scope",
+                work_kind=protocol.work_kind,
+            )
         revisions = [store.load_revision(row["revision_id"]) for row in journal]
         frozen = store.load_frozen()
         # Inspect every revision before launching work on any of them.

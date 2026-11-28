@@ -1091,6 +1091,13 @@ def run_quality_side(
             "log_tail": log_text[-8000:],
             "stage_observations": stage_observations,
         }
+        if checked_contract is not None:
+            observed_result = out_path.is_file()
+            timeout_observations["worker_result_observed"] = observed_result
+            timeout_manifest["worker_result_observed"] = observed_result
+        if proc.reaped_returncode is not None:
+            timeout_observations["worker_reaped_return_code"] = proc.reaped_returncode
+            timeout_manifest["worker_reaped_return_code"] = proc.reaped_returncode
         # The parent owns this terminal record: the worker may have been
         # killed before it could publish its normal result JSON.
         try:
@@ -1119,6 +1126,30 @@ def run_quality_side(
     if worker_signal is not None:
         physical_observations["worker_signal"] = worker_signal
     if not out_path.is_file():
+        failed_observations = {}
+        if checked_contract is not None and type(proc.returncode) is int:
+            manifest_path = out_path.with_suffix(".exit.json")
+            error = "worker_signal" if worker_signal is not None else "worker_exit"
+            write_json_atomic(
+                manifest_path,
+                {
+                    "schema_version": 1,
+                    "event": "quality_worker_parent_exit",
+                    "status": "invalid",
+                    "failure_kind": error,
+                    "evaluation_identity": spec["evaluation_identity"],
+                    "worker_invocation_id": paths["worker_invocation_id"],
+                    "worker_return_code": proc.returncode,
+                    "worker_elapsed_seconds": elapsed_seconds,
+                    "worker_result_path": str(out_path),
+                    "metric_valid": False,
+                },
+            )
+            failed_observations = {
+                "parent_exit_manifest_path": str(manifest_path),
+                "worker_elapsed_seconds": elapsed_seconds,
+                "metric_valid": False,
+            }
         return ScoreResult(
             task_id=dataset.task_id,
             status="invalid",
@@ -1136,10 +1167,13 @@ def run_quality_side(
                 "worker_log_path": str(log_path),
                 "worker_result_path": str(out_path),
                 "stack_trace_path": paths["stack_trace_path"],
-                "failure_kind": "worker_signal" if worker_signal is not None else "worker_exit",
+                "failure_kind": "worker_signal"
+                if worker_signal is not None
+                else "worker_exit",
                 "elapsed_seconds": elapsed_seconds,
                 "worker_return_code": proc.returncode,
                 **_stage_status_observations(out_path.with_suffix(".stages.json")),
+                **failed_observations,
             },
         )
     try:

@@ -38,6 +38,18 @@ class DevDiagnosisResponse(BaseModel):
     next_check: str = Field(min_length=1)
 
 
+class MechanismTargetResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_path: str = Field(min_length=1)
+    line: int = Field(ge=1, strict=True)
+
+
+class CausalDiagnosisResponse(DevDiagnosisResponse):
+    causal_check: Literal["whole_revision", "ablation_required", "undetermined"]
+    causal_reason: str = Field(min_length=1)
+    mechanism_targets: list[MechanismTargetResponse]
+
+
 def _client(inference, stage):
     if inference is None or not hasattr(inference, "config"):
         raise ValueError("configured inference required")
@@ -63,26 +75,62 @@ def _origin(proposal, evidence):
 
 
 def analyze_dev(
-    *, inference, proposal: ResearchProposal, evidence: DevEvidence
+    *,
+    inference,
+    proposal: ResearchProposal,
+    evidence: DevEvidence,
+    revision=None,
 ) -> DevDiagnosis:
     _origin(proposal, evidence)
     if evidence.active_revision_id not in {"r1", "r2"}:
         raise ValueError("diagnosis requires active DEV revision")
-    client = _client(inference, "scout")
-    prompt = (
+    context = {
+        "proposal": proposal.to_dict(),
+        "dev_evidence": project_dev_evidence(evidence),
+    }
+    instruction = (
         "Diagnose the proposed intervention from DEV evidence only. "
         "Return support, refute, or uncertain; give counterevidence and next check.\n"
-        + json.dumps(
-            {
-                "proposal": proposal.to_dict(),
-                "dev_evidence": project_dev_evidence(evidence),
-            },
-            sort_keys=True,
+    )
+    response_type = DevDiagnosisResponse
+    if revision is not None:
+        from .runner import revision_trace_targets
+
+        if (revision.revision_id, revision.proposal_id, revision.protocol_hash) != (
+            evidence.active_revision_id,
+            evidence.proposal_id,
+            evidence.protocol_hash,
+        ):
+            raise ValueError("Verifier requires the active DEV revision")
+        context["patch_edits"] = [asdict(edit) for edit in revision.candidate.edits]
+        context["executable_patch_targets"] = revision_trace_targets(revision, "patch")
+        instruction += (
+            "Assess attribution independently of the observed metrics. Use whole_revision "
+            "only for the stated effect of the complete coherent revision if the executable "
+            "mechanism is consistent with the patch. List every essential mechanism "
+            "site with its file_path and line from executable_patch_targets and explain "
+            "why those lines distinguish the mechanism. Use ablation_required when the "
+            "claim attributes gain to an individual change or several contributors cannot "
+            "be distinguished. Use undetermined when the mechanism or evidence is unclear. "
+            "Component-disabled comparisons have zero funded sides in this protocol.\n"
         )
-    )
+        response_type = CausalDiagnosisResponse
+    client = _client(inference, "verifier" if revision is not None else "scout")
     response, _ = capture_structured_create(
-        client, prompt, DevDiagnosisResponse, stage="research_diagnosis"
+        client,
+        instruction + json.dumps(context, sort_keys=True),
+        response_type,
+        stage="research_diagnosis",
     )
+    causal = {}
+    if revision is not None:
+        causal = dict(
+            causal_check=response.causal_check,
+            causal_reason=response.causal_reason,
+            mechanism_targets=tuple(
+                site.model_dump() for site in response.mechanism_targets
+            ),
+        )
     return DevDiagnosis(
         evidence.study_id,
         evidence.proposal_id,
@@ -93,6 +141,7 @@ def analyze_dev(
         tuple(response.observations),
         tuple(response.counterevidence),
         response.next_check,
+        **causal,
     )
 
 
@@ -170,6 +219,7 @@ class ResearchProposalResponse(BaseModel):
     falsification: str = Field(min_length=1)
     scope_recommendation: list[str] = Field(min_length=1)
     revision_intents: list[str] = Field(min_length=2, max_length=2)
+    claim_scope: Literal["whole_revision", "component", "undetermined"] | None = None
 
 
 class NavigationStep(BaseModel):
@@ -231,7 +281,12 @@ def discover_site(
 
 
 def propose_research(
-    *, inference, source_context: str, evidence: DevEvidence, discovery=None
+    *,
+    inference,
+    source_context: str,
+    evidence: DevEvidence,
+    discovery=None,
+    scientific=False,
 ) -> ResearchProposal:
     if not isinstance(evidence, DevEvidence):
         raise ValueError("typed DEV evidence required")
@@ -279,10 +334,18 @@ def propose_research(
             sort_keys=True,
         )
     )
+    if scientific:
+        prompt += (
+            "\nPreregister claim_scope as whole_revision when the claimed improvement "
+            "belongs to the complete intervention, component when it requires a "
+            "component-disabled comparison, or undetermined when attribution is unclear."
+        )
     response, _ = capture_structured_create(
         client, prompt, ResearchProposalResponse, stage="research_proposal"
     )
-    data = response.model_dump()
+    data = response.model_dump(exclude_none=True)
+    if scientific:
+        data.setdefault("claim_scope", "undetermined")
     for name in (
         "observation",
         "hypothesis",
@@ -700,4 +763,12 @@ def render_dev_feedback(evidence: DevEvidence, diagnosis: DevDiagnosis | None) -
             "counterevidence": diagnosis.counterevidence,
             "next_check": diagnosis.next_check,
         }
+        if diagnosis.causal_check is not None:
+            data["diagnosis"].update(
+                causal_check=diagnosis.causal_check,
+                causal_reason=diagnosis.causal_reason,
+                mechanism_targets=[
+                    site.to_dict() for site in diagnosis.mechanism_targets or ()
+                ],
+            )
     return json.dumps(data, sort_keys=True)

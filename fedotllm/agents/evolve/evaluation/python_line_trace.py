@@ -10,12 +10,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from dis import findlinestarts
+from inspect import CO_OPTIMIZED
 import json
 import os
 from pathlib import Path
 import sys
 import threading
 import time
+from types import CodeType
 from typing import Iterator
 
 
@@ -218,6 +221,20 @@ def python_line_samples_from_environment(*, output_dir=None, interval_seconds=No
     )
 
 
+def executable_body_lines(source: str, filename: str) -> set[int]:
+    """Return Python function-body line locations, excluding declaration lines."""
+    codes = [compile(source, filename, "exec", dont_inherit=True)]
+    lines = set()
+    while codes:
+        code = codes.pop()
+        codes.extend(item for item in code.co_consts if isinstance(item, CodeType))
+        if code.co_flags & CO_OPTIMIZED:
+            lines.update(
+                line for _, line in findlinestarts(code) if line > code.co_firstlineno
+            )
+    return lines
+
+
 @contextmanager
 def count_native_lines(source_root, counts):
     """Count exact line events in selected files during a native worker call.
@@ -237,6 +254,8 @@ def count_native_lines(source_root, counts):
         if not active or event != "call":
             return None
         code = frame.f_code
+        if not code.co_flags & CO_OPTIMIZED:
+            return None
         if code not in known:
             known[code] = by_filename.get(code.co_filename)
         hits = known[code]

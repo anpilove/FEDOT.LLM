@@ -230,11 +230,13 @@ def _build_portfolio(
         )
         (workspace / "scout.json").write_text(json.dumps(provenance, indent=2))
         stage = "proposal"
+        scientific = protocol.can_confirm and protocol.schema_version >= 2
         proposal = agents.propose_research(
             inference=scout,
             source_context=source_context,
             evidence=before,
             discovery=provenance,
+            scientific=scientific,
         )
         store.record_proposal(proposal)
         proposal_id = proposal.proposal_id
@@ -268,7 +270,10 @@ def _build_portfolio(
                     raise ValueError("invalid or incomplete DEV matrix")
             stage = "analyze_dev"
             diagnosis = agents.analyze_dev(
-                inference=scout, proposal=proposal, evidence=evidence
+                inference=verifier if scientific else scout,
+                proposal=proposal,
+                evidence=evidence,
+                revision=revision if scientific else None,
             )
             store.record_dev_outcome(revision_id, diagnosis=diagnosis)
     return store.seal_dev_memory()

@@ -796,7 +796,11 @@ def test_compact_final_gain_requires_observed_changed_line(
 ):
     import json
     from fedotllm.agents.evolve.research.analysis import confirm_revision
-    from fedotllm.agents.evolve.research.protocol import NativeLineCount, load_protocol
+    from fedotllm.agents.evolve.research.protocol import (
+        NativeLineCount,
+        NativeLineTarget,
+        load_protocol,
+    )
     from tests.unit.agents.research.test_protocol import compact_profile
 
     legacy, frozen, calibration, rows = confirmation_factory()
@@ -823,5 +827,58 @@ def test_compact_final_gain_requires_observed_changed_line(
     patch = replace(rows[0].patch, native_trace=(NativeLineCount("fedot/x.py", 5, 1),))
     observed = (replace(rows[0], patch=patch), *rows[1:])
     assert (
+        confirm_revision(protocol, frozen, calibration, observed).status
+        == "inconclusive"
+    )
+
+    frozen = replace(
+        frozen,
+        mechanism_targets=(
+            NativeLineTarget("fedot/x.py", 5),
+            NativeLineTarget("fedot/x.py", 6),
+        ),
+    )
+    assert (
+        confirm_revision(protocol, frozen, calibration, observed).status
+        == "inconclusive"
+    )
+    patch = replace(
+        patch, native_trace=(*patch.native_trace, NativeLineCount("fedot/x.py", 6, 1))
+    )
+    observed = (replace(rows[0], patch=patch), *rows[1:])
+    assert (
         confirm_revision(protocol, frozen, calibration, observed).status == "confirmed"
     )
+
+
+@pytest.mark.parametrize(
+    "role, revision_id, stock_fails, expected",
+    [
+        ("calibration", "r0", False, "invalid_measurement"),
+        ("selection", "r1", True, "invalid_measurement"),
+        ("selection", "r1", False, "implementation_failure"),
+    ],
+)
+def test_patch_fit_failure_requires_a_healthy_stock_and_a_real_patch(
+    matrix_factory, tmp_path, role, revision_id, stock_fails, expected
+):
+    import json
+    from fedotllm.agents.evolve.research.analysis import assess_batch
+    from fedotllm.agents.evolve.research.protocol import load_protocol
+    from tests.unit.agents.research.test_protocol import compact_profile
+
+    base, make = matrix_factory
+    path = tmp_path / "compact.json"
+    path.write_text(json.dumps(compact_profile(base.to_dict())))
+    protocol = load_protocol(path)
+    rows = rebind_compact_matrix(protocol, make(role, revision_id))
+    first, *rest = rows
+    flags = dict(
+        status="crash", metric=None, metric_valid=False, failure_kind="fedot_fit_error"
+    )
+    first = replace(
+        first,
+        stock=replace(first.stock, **flags) if stock_fails else first.stock,
+        patch=replace(first.patch, **flags),
+    )
+    assert assess_batch(protocol, (first, *rest)).reason == expected

@@ -35,6 +35,7 @@ class WorkerOutcome:
     timed_out: bool = False
     cancelled: bool = False
     timeout_kind: str | None = None
+    reaped_returncode: int | None = None
 
 
 _CLEANUP_TIMEOUT = 2.0
@@ -366,6 +367,9 @@ def run_worker(
                         original.add_note(f"Guardian {guardian.pid} cleanup failed: {cleanup_error}")
         if outcome is None:
             raise RuntimeError("worker ended without producing an outcome")
+        if outcome.timed_out:
+            # A kill request is not evidence that the owned child has exited.
+            outcome = dataclasses.replace(outcome, reaped_returncode=proc.poll())
         return outcome
 
     try:
@@ -377,8 +381,7 @@ def run_worker(
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - _LOG_TAIL_BYTES))
             text = handle.read(_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
-        return WorkerOutcome(outcome.returncode, text, "", timed_out=outcome.timed_out,
-                             cancelled=outcome.cancelled, timeout_kind=outcome.timeout_kind)
+        return dataclasses.replace(outcome, stdout=text, stderr="")
     finally:
         for monitor in resource_monitors:
             monitor.cancel()

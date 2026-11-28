@@ -136,3 +136,23 @@ def test_native_counter_observes_fast_changed_branch_only(tmp_path):
     assert sys.gettrace() is previous
     assert namespace["evaluate"](False) == "stock"
     assert counter["fedot/operations.py"]["4"] == 1
+
+
+def test_lazy_module_execution_cannot_attest_to_an_unrun_method(tmp_path):
+    source = "fedot/lazy.py"
+    module = compile(
+        "config = 2\n"
+        "class Composed:\n"
+        "    default = 3\n"
+        "    def mechanism(self):\n"
+        "        return self.default + config\n",
+        str(tmp_path / source),
+        "exec",
+    )
+    counts = {source: {"1": 0, "3": 0, "5": 0}}
+    namespace = {}
+    with python_line_trace.count_native_lines(tmp_path, counts):
+        exec(module, namespace)
+        assert counts == {source: {"1": 0, "3": 0, "5": 0}}
+        assert namespace["Composed"]().mechanism() == 5
+    assert counts == {source: {"1": 0, "3": 0, "5": 1}}

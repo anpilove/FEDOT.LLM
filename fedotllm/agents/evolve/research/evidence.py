@@ -131,6 +131,11 @@ def _artifact(path):
     return path.read_bytes()
 
 
+def _optional_worker_result(path):
+    path = _absolute_path(path, "worker result")
+    return _artifact(path) if path.exists() else None
+
+
 def _digest_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -558,10 +563,17 @@ class EvidenceStore:
             self._active(state, identity)
         return plan.get("native_trace_targets")
 
-    def _terminal_timeout(self, identity, binding, paths, outcome, worker_elapsed):
+    def _terminal_timeout(
+        self, identity, binding, paths, outcome, worker_elapsed, *, has_worker_result
+    ):
         """Authenticate the native parent's separate terminal veto, not the worker's metric."""
         obs = outcome.metric_observations
         kind = obs.get("timeout_kind")
+        reaped = obs.get("worker_reaped_return_code")
+        if (obs.get("worker_return_code") is None or reaped is not None) and type(
+            reaped
+        ) is not int:
+            raise ValueError("unproven native termination after the worker deadline")
         if (
             outcome.status != "timeout"
             or obs.get("failure_kind") != "timeout"
@@ -574,6 +586,13 @@ class EvidenceStore:
             != {"metric_valid": False, "search_ran": False, "was_tuned": None}
         ):
             raise ValueError("missing or inconsistent native terminal timeout evidence")
+        observed = obs.get("worker_result_observed")
+        if observed is not has_worker_result and not (
+            observed is None and has_worker_result
+        ):
+            raise ValueError(
+                "worker result presence differs from the native parent observation"
+            )
         side_elapsed = obs.get("side_elapsed_seconds")
         if (
             type(side_elapsed) not in (int, float)
@@ -626,6 +645,10 @@ class EvidenceStore:
                 )
             },
         }
+        if reaped is not None:
+            expected["worker_reaped_return_code"] = reaped
+        if observed is not None:
+            expected["worker_result_observed"] = observed
         if (
             not isinstance(manifest, dict)
             or not set(expected) <= manifest.keys()
@@ -639,6 +662,43 @@ class EvidenceStore:
             "manifest_path": paths["timeout_manifest_path"],
             "manifest_sha256": _digest_bytes(manifest_bytes),
             "timeout_kind": kind,
+            **({"worker_reaped_return_code": reaped} if reaped is not None else {}),
+        }
+
+    def _terminal_exit(self, identity, paths, outcome, elapsed, code):
+        obs = outcome.metric_observations
+        manifest_path = Path(paths["worker_result_path"]).with_suffix(".exit.json")
+        error = "worker_signal" if type(code) is int and code < 0 else "worker_exit"
+        absent_metric = {"metric_valid": False, "search_ran": False, "was_tuned": None}
+        if (
+            type(code) is not int
+            or outcome.status != "invalid"
+            or obs.get("parent_exit_manifest_path") != str(manifest_path)
+            or obs.get("failure_kind") != error
+            or _worker_attestations(obs, outcome.status) != absent_metric
+        ):
+            raise ValueError("unproven native termination without a worker result")
+        expected = {
+            "schema_version": 1,
+            "event": "quality_worker_parent_exit",
+            "status": "invalid",
+            "failure_kind": error,
+            "evaluation_identity": identity.to_dict(),
+            "worker_invocation_id": paths["worker_invocation_id"],
+            "worker_return_code": code,
+            "worker_elapsed_seconds": elapsed,
+            "worker_result_path": paths["worker_result_path"],
+            "metric_valid": False,
+        }
+        blob = _artifact(manifest_path)
+        if canonical_digest(_json(blob)) != canonical_digest(expected):
+            raise ValueError(
+                "terminal exit manifest conflicts with planned native invocation"
+            )
+        return {
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": _digest_bytes(blob),
+            "failure_kind": error,
         }
 
     def acknowledge_side(
@@ -676,13 +736,13 @@ class EvidenceStore:
             code = obs.get("worker_return_code")
             elapsed = obs.get("worker_elapsed_seconds", obs.get("elapsed_seconds"))
             if (
-                type(code) is not int
+                (code is not None and type(code) is not int)
                 or type(elapsed) not in (int, float)
                 or not math.isfinite(elapsed)
                 or elapsed < 0
             ):
                 raise ValueError(
-                    "completion requires a measured process duration and return code"
+                    "completion requires a measured process duration and a valid return code"
                 )
             if outcome.status not in {"ok", "invalid", "crash", "timeout"}:
                 raise ValueError("invalid parent completion status")
@@ -695,13 +755,10 @@ class EvidenceStore:
                 raise ValueError(
                     "successful completion requires a clean exit and valid native metric"
                 )
-            result_bytes = _artifact(paths["worker_result_path"])
-            raw = _json(result_bytes)
+            result_bytes = _optional_worker_result(paths["worker_result_path"])
+            raw = _json(result_bytes) if result_bytes is not None else {}
             if not isinstance(raw, dict):
                 raise ValueError("invalid native worker result")
-            attestations = _worker_attestations(
-                raw.get("metric_observations"), raw.get("status")
-            )
             terminal = None
             if (
                 "timeout_manifest_path" in obs
@@ -710,10 +767,44 @@ class EvidenceStore:
                 or (outcome.status == "timeout" and raw.get("status") != "timeout")
             ):
                 terminal = self._terminal_timeout(
-                    identity, binding, paths, outcome, elapsed
+                    identity,
+                    binding,
+                    paths,
+                    outcome,
+                    elapsed,
+                    has_worker_result=result_bytes is not None,
                 )
-            elif _worker_attestations(obs, outcome.status) != attestations:
-                raise ValueError("native parent and worker attestations differ")
+            if code is None and terminal is None:
+                raise ValueError("unproven native termination without a return code")
+            exited = None
+            absent_metric = {
+                "metric_valid": False,
+                "search_ran": False,
+                "was_tuned": None,
+            }
+            if result_bytes is None:
+                if terminal is None:
+                    if outcome.status == "ok":
+                        raise ValueError(
+                            "successful native completion requires a worker result"
+                        )
+                    exited = self._terminal_exit(
+                        identity, paths, outcome, elapsed, code
+                    )
+                attestations = absent_metric
+            else:
+                if "parent_exit_manifest_path" in obs:
+                    raise ValueError(
+                        "worker result appeared after the native parent exit"
+                    )
+                attestations = _worker_attestations(
+                    raw.get("metric_observations"), raw.get("status")
+                )
+                if (
+                    terminal is None
+                    and _worker_attestations(obs, outcome.status) != attestations
+                ):
+                    raise ValueError("native parent and worker attestations differ")
             completion = {
                 "identity_hash": identity.hash,
                 "ticket_generation": plan["ticket"]["generation"],
@@ -727,7 +818,11 @@ class EvidenceStore:
                     "worker_spec_path": _digest_bytes(
                         _artifact(paths["worker_spec_path"])
                     ),
-                    "worker_result_path": _digest_bytes(result_bytes),
+                    "worker_result_path": (
+                        _digest_bytes(result_bytes)
+                        if result_bytes is not None
+                        else None
+                    ),
                     "worker_log_path": _digest_bytes(
                         _artifact(paths["worker_log_path"])
                     ),
@@ -737,6 +832,8 @@ class EvidenceStore:
                 # None distinguishes a checked worker budget timeout from old
                 # timeout records that never established the origin of the veto.
                 completion["parent_timeout"] = terminal
+            if exited is not None:
+                completion["parent_exit"] = exited
             _immutable(state.setdefault("completions", {}), identity.hash, completion)
 
     def _physical(self, state, identity, result_path, exposed):
@@ -750,12 +847,14 @@ class EvidenceStore:
         ):
             raise ValueError("worker result origin differs from plan")
         spec_bytes = _artifact(paths["worker_spec_path"])
-        result_bytes = _artifact(result_path)
+        result_bytes = _optional_worker_result(result_path)
         log_bytes = _artifact(paths["worker_log_path"])
         completion = state.get("completions", {}).get(identity.hash)
         hashes = {
             "worker_spec_path": _digest_bytes(spec_bytes),
-            "worker_result_path": _digest_bytes(result_bytes),
+            "worker_result_path": (
+                _digest_bytes(result_bytes) if result_bytes is not None else None
+            ),
             "worker_log_path": _digest_bytes(log_bytes),
         }
         if (
@@ -766,7 +865,7 @@ class EvidenceStore:
             or completion["artifact_sha256"] != hashes
         ):
             raise ValueError("missing or conflicting physical completion proof")
-        spec, result = _json(spec_bytes), _json(result_bytes)
+        spec = _json(spec_bytes)
         contract = data_contract_from_spec(spec, physical_worker=True)
         if (
             contract.protocol_hash != self.protocol.hash
@@ -805,6 +904,67 @@ class EvidenceStore:
                 "stack_trace_path": paths["stack_trace_path"],
             },
         )
+        if identity.role == "final" and (
+            exposed is None or exposed.revision.revision_id != identity.revision_id
+        ):
+            raise ValueError("FINAL witness requires matching shared exposure")
+        witness = {
+            "completion": completion,
+            "spec_path": paths["worker_spec_path"],
+            "spec_sha256": hashes["worker_spec_path"],
+        }
+        receipt_origin = dict(
+            identity=identity,
+            worker_log_path=paths["worker_log_path"],
+            worker_log_sha256=hashes["worker_log_path"],
+            worker_seconds=math.ceil(completion["worker_elapsed_seconds"]),
+            queue_seconds=plan["queue_seconds"],
+            problem=b.descriptor.problem,
+            metric_name=b.descriptor.metric,
+            exposure_token=exposed.exposure_token if exposed is not None else None,
+        )
+        terminal = completion.get("parent_timeout")
+        if terminal is not None:
+            if (
+                completion["status"] != "timeout"
+                or terminal["manifest_path"] != paths["timeout_manifest_path"]
+                or _digest_bytes(_artifact(paths["timeout_manifest_path"]))
+                != terminal["manifest_sha256"]
+            ):
+                raise ValueError("terminal timeout manifest proof changed")
+        if result_bytes is None:
+            parent = terminal or completion.get("parent_exit")
+            if (
+                parent is None
+                or completion["metric"] is not None
+                or completion["status"] not in {"timeout", "invalid"}
+            ):
+                raise ValueError("missing authenticated parent-only terminal evidence")
+            if terminal is None and (
+                parent["manifest_path"]
+                != str(Path(result_path).with_suffix(".exit.json"))
+                or type(completion["return_code"]) is not int
+                or _digest_bytes(_artifact(parent["manifest_path"]))
+                != parent["manifest_sha256"]
+            ):
+                raise ValueError("terminal exit manifest proof changed")
+            receipt = Receipt(
+                **receipt_origin,
+                result_path=parent["manifest_path"],
+                result_sha256=parent["manifest_sha256"],
+                result_origin="native_parent",
+                metric=None,
+                metric_valid=False,
+                search_ran=False,
+                was_tuned=None,
+                status=completion["status"],
+                failure_kind=terminal["timeout_kind"]
+                if terminal
+                else parent["failure_kind"],
+            )
+            return receipt, witness | {"receipt": receipt.to_dict()}
+
+        result = _json(result_bytes)
         require(
             result, common | {"seed": identity.seed, "task_id": b.descriptor.task_id}
         )
@@ -829,13 +989,8 @@ class EvidenceStore:
         attestations = _worker_attestations(flags, status)
         if completion.get("worker_attestations") != attestations:
             raise ValueError("missing or conflicting native parent attestations")
-        if identity.role == "final" and (
-            exposed is None or exposed.revision.revision_id != identity.revision_id
-        ):
-            raise ValueError("FINAL witness requires matching shared exposure")
         native_trace = None
         failure_kind = None
-        terminal = completion.get("parent_timeout")
         if self.protocol.schema_version >= 2:
             native_trace = _native_trace(
                 spec, flags, plan.get("native_trace_targets"), status
@@ -850,18 +1005,11 @@ class EvidenceStore:
                 else:
                     failure_kind = result.get("failure_kind")
         receipt = Receipt(
-            identity=identity,
+            **receipt_origin,
             result_path=result_path,
             result_sha256=hashes["worker_result_path"],
-            worker_log_path=paths["worker_log_path"],
-            worker_log_sha256=hashes["worker_log_path"],
             metric=result["score"],
-            problem=b.descriptor.problem,
-            metric_name=b.descriptor.metric,
-            worker_seconds=math.ceil(completion["worker_elapsed_seconds"]),
-            queue_seconds=plan["queue_seconds"],
             status=status,
-            exposure_token=exposed.exposure_token if exposed is not None else None,
             native_trace=native_trace,
             failure_kind=failure_kind,
             **attestations,
@@ -872,13 +1020,6 @@ class EvidenceStore:
         ):
             raise ValueError("missing checked native timeout origin")
         if terminal is not None:
-            if (
-                completion["status"] != "timeout"
-                or terminal["manifest_path"] != paths["timeout_manifest_path"]
-                or _digest_bytes(_artifact(paths["timeout_manifest_path"]))
-                != terminal["manifest_sha256"]
-            ):
-                raise ValueError("terminal timeout manifest proof changed")
             # The process deadline is authoritative even if the child wrote a
             # valid metric before hanging during shutdown.
             receipt = replace(
@@ -903,12 +1044,7 @@ class EvidenceStore:
             receipt = replace(
                 receipt, status=completion["status"], metric_valid=False, metric=None
             )
-        return receipt, {
-            "completion": completion,
-            "receipt": receipt.to_dict(),
-            "spec_path": paths["worker_spec_path"],
-            "spec_sha256": hashes["worker_spec_path"],
-        }
+        return receipt, witness | {"receipt": receipt.to_dict()}
 
     def record_side(self, identity, result_path):
         with self._change() as state:
@@ -926,7 +1062,10 @@ class EvidenceStore:
         if witness is None:
             raise ValueError("no recorded physical evidence for identity")
         receipt, current = self._physical(
-            state, identity, witness["receipt"]["result_path"], exposed
+            state,
+            identity,
+            state["plans"][identity.hash]["paths"]["worker_result_path"],
+            exposed,
         )
         if current != witness:
             raise ValueError("previously recorded physical evidence changed")
@@ -1079,6 +1218,18 @@ class EvidenceStore:
                 prior = dict(state, journal={k: state["journal"][k] for k in prior_ids})
                 if diagnosis.evidence_digest != self._export(prior, revision_id).hash:
                     raise ValueError("diagnosis evidence digest mismatch")
+                allowed = (
+                    revision_trace_targets(rev, "patch")
+                    if diagnosis.mechanism_targets
+                    else {}
+                )
+                if any(
+                    target.line not in allowed.get(target.file_path, ())
+                    for target in diagnosis.mechanism_targets or ()
+                ):
+                    raise ValueError(
+                        "diagnosis targets must be registered executable patch lines"
+                    )
             rows = [
                 {
                     "dataset_id": r.identity.dataset_id,
@@ -1158,7 +1309,7 @@ class EvidenceStore:
             and origin["revision_id"] == revision_id
         }
 
-        def side_result(receipt, key):
+        def side_result(receipt, key, stock):
             if receipt is None:
                 return {"issue": "unverified_attempt" if key in planned else "missing"}
             return {
@@ -1172,8 +1323,12 @@ class EvidenceStore:
                 "search_ran": receipt.search_ran,
                 "was_tuned": receipt.was_tuned,
                 "worker_seconds": receipt.worker_seconds,
+                "worker_elapsed_seconds": state["witnesses"][receipt.identity.hash][
+                    "completion"
+                ]["worker_elapsed_seconds"],
                 "queue_seconds": receipt.queue_seconds,
                 "result_path": str(receipt.result_path),
+                "result_origin": receipt.result_origin or "worker",
                 "result_sha256": receipt.result_sha256,
                 "worker_log_path": str(receipt.worker_log_path),
                 "worker_log_sha256": receipt.worker_log_sha256,
@@ -1184,7 +1339,7 @@ class EvidenceStore:
                 ],
                 "native_target_lines": len(receipt.native_trace or ()),
                 "spec_sha256": state["witnesses"][receipt.identity.hash]["spec_sha256"],
-                "issue": measurement_issue(protocol, receipt),
+                "issue": measurement_issue(protocol, receipt, matched_stock=stock),
                 "native_execution": (
                     "unavailable"
                     if not receipt.native_trace
@@ -1217,8 +1372,9 @@ class EvidenceStore:
             cases = []
             for seed in protocol.seeds:
                 keys = {side: (binding.dataset_id, seed, side) for side in sides}
+                stock = checked.get(keys["stock"])
                 row = {
-                    side: side_result(checked.get(key), key)
+                    side: side_result(checked.get(key), key, stock)
                     for side, key in keys.items()
                 }
                 missing = any(key not in checked for key in keys.values())
@@ -1328,6 +1484,17 @@ class EvidenceStore:
             "mode": protocol.mode,
             "work_kind": protocol.work_kind,
             "proposal_id": state["proposal"].get("proposal", {}).get("proposal_id"),
+            "claim_scope": state["proposal"].get("proposal", {}).get("claim_scope")
+            or "undetermined",
+            "dev_causal_check": protocol.plan()["dev_causal_check"]
+            | {
+                "performed_component_ablation_sides": 0,
+            },
+            "dev_causal_assessments": {
+                key: self._diagnosed_evidence(state, key)[1].to_dict()
+                for key, row in state["journal"].items()
+                if row["diagnosis"] is not None
+            },
             "protocol_hash": protocol.hash,
             "source_hash": protocol.source_hash,
             "environment_hash": protocol.environment_hash,
@@ -1338,6 +1505,11 @@ class EvidenceStore:
             "policy": protocol.policy.to_dict(),
             "seeds": protocol.seeds,
             "final_exposed": exposed is not None,
+            "frozen_mechanism_targets": [
+                target.to_dict() for target in (exposed.mechanism_targets or ())
+            ]
+            if exposed
+            else [],
             "final_expected_datasets": sum(
                 binding.role == "final" for binding in protocol.datasets
             ),
@@ -1369,6 +1541,10 @@ class EvidenceStore:
     def _memory_digest(self, state):
         for revision_id in state["journal"]:
             self._checked(state, "dev", revision_id)
+        if self.protocol.schema_version >= 2:
+            return canonical_digest(
+                {"proposal": state["proposal"], "journal": state["journal"]}
+            )
         return canonical_digest(state["journal"])
 
     def dev_memory_digest(self):
@@ -1414,12 +1590,38 @@ class EvidenceStore:
                 self._diagnosed_evidence(state, revision_id)
         return self._memory_digest(state)
 
+    def _eligible_dev_mechanisms(self, state):
+        from .analysis import assess_batch, primary_native_execution_observed
+
+        proposal = state["proposal"].get("proposal", {})
+        if proposal.get("claim_scope") != "whole_revision":
+            return {}
+        eligible = {}
+        for key, row in state["journal"].items():
+            if row["diagnosis"] is None:
+                continue
+            evidence, diagnosis = self._diagnosed_evidence(state, key)
+            targets = diagnosis.mechanism_targets
+            if (
+                diagnosis.causal_check == "whole_revision"
+                and targets
+                and assess_batch(self.protocol, evidence.observations).signal
+                != "invalid"
+                and primary_native_execution_observed(
+                    self.protocol, evidence.observations, targets=targets
+                )
+            ):
+                eligible[key] = targets
+        return eligible
+
+    def eligible_dev_mechanisms(self):
+        state = self._db.read()
+        if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
+            raise ValueError("causal eligibility requires sealed DEV evidence")
+        return self._eligible_dev_mechanisms(state)
+
     def _selection(self, state):
-        from .analysis import (
-            assess_batch,
-            primary_native_execution_observed,
-            select_revision,
-        )
+        from .analysis import select_revision
 
         if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
             raise ValueError("selection requires sealed DEV journal")
@@ -1427,16 +1629,8 @@ class EvidenceStore:
         pairs = []
         represented = set()
         scientific = self.protocol.can_confirm and self.protocol.schema_version >= 2
-        eligible = set() if scientific else None
+        eligible = self._eligible_dev_mechanisms(state) if scientific else None
         for key in sorted(state["revisions"]):
-            if scientific:
-                dev = self._pairs(self._checked(state, "dev", key))
-                if assess_batch(
-                    self.protocol, dev
-                ).signal != "invalid" and primary_native_execution_observed(
-                    self.protocol, dev
-                ):
-                    eligible.add(key)
             receipts = self._checked(state, "selection", key)
             checked_pairs = self._pairs(receipts)
             if checked_pairs:
@@ -1488,6 +1682,11 @@ class EvidenceStore:
             raw["dev_journal_digest"],
             raw["selection_digest"],
             raw["exposure_token"],
+            mechanism_targets=(
+                self._eligible_dev_mechanisms(state).get(revision.revision_id)
+                if self.protocol.schema_version >= 2 and self.protocol.can_confirm
+                else None
+            ),
         )
 
     def freeze(self, revision_id, selection_digest):

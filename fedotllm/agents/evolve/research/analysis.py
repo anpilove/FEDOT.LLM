@@ -121,7 +121,7 @@ class _InvalidMeasurement(ValueError):
     """All planned identities were present but a metric was unusable."""
 
 
-def measurement_issue(protocol, receipt):
+def measurement_issue(protocol, receipt, *, matched_stock=None):
     if receipt.status != "ok":
         if receipt.failure_kind in {
             "watchdog_timeout",
@@ -132,12 +132,19 @@ def measurement_issue(protocol, receipt):
             "fedot_dependency_missing",
         }:
             return "infrastructure_failure"
-        if receipt.identity.side == "patch" and receipt.failure_kind in {
-            "fedot_import_error",
-            "fedot_fit_error",
-            "scoring_error",
-            "fedot_profile_incompatible",
-        }:
+        if (
+            receipt.identity.side == "patch"
+            and receipt.identity.revision_id != "r0"
+            and matched_stock is not None
+            and measurement_issue(protocol, matched_stock) is None
+            and receipt.failure_kind
+            in {
+                "fedot_import_error",
+                "fedot_fit_error",
+                "scoring_error",
+                "fedot_profile_incompatible",
+            }
+        ):
             return "implementation_failure"
         return "invalid_measurement"
     if not receipt.metric_valid or not _finite_number(receipt.metric):
@@ -153,17 +160,25 @@ def measurement_issue(protocol, receipt):
     return None
 
 
-def primary_native_execution_observed(protocol, observations):
+def primary_native_execution_observed(protocol, observations, *, targets=None):
     primary = {
         binding.dataset_id
         for binding in protocol.datasets
         if binding.purpose == "primary"
     }
-    return any(
-        row.patch.identity.dataset_id in primary
-        and measurement_issue(protocol, row.patch) is None
-        and any(count.hits for count in row.patch.native_trace or ())
+    hits = {
+        (line.file_path, line.line)
         for row in observations
+        if row.patch.identity.dataset_id in primary
+        and measurement_issue(protocol, row.patch) is None
+        for line in row.patch.native_trace or ()
+        if line.hits
+    }
+    if targets is None:
+        return bool(hits)
+    return (
+        bool(targets)
+        and {(target.file_path, target.line) for target in targets} <= hits
     )
 
 
@@ -241,7 +256,10 @@ def _matrix(protocol, observations, *, reverse=False):
             for r in (row.stock, row.patch)
         ):
             raise ValueError("foreign matrix metric")
-        issues = {measurement_issue(protocol, r) for r in (row.stock, row.patch)}
+        issues = {
+            measurement_issue(protocol, row.stock),
+            measurement_issue(protocol, row.patch, matched_stock=row.stock),
+        }
         issues.discard(None)
         if issues:
             invalid.update(issues)
@@ -436,11 +454,13 @@ def confirm_revision(protocol, frozen, calibration, observations):
         if (
             protocol.can_confirm
             and protocol.schema_version >= 2
-            and not primary_native_execution_observed(protocol, observations)
+            and not primary_native_execution_observed(
+                protocol, observations, targets=frozen.mechanism_targets or ()
+            )
         ):
             return decision(
                 "inconclusive",
-                "native changed-line execution was not observed on FINAL primary datasets",
+                "declared mechanism targets were not all observed on FINAL primary datasets",
                 proof,
             )
         status = "confirmed" if protocol.can_confirm else "inconclusive"

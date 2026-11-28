@@ -999,3 +999,13 @@ def test_conservative_m_requires_more_independent_groups(protocol_payload, tmp_p
     assert plan["scientific_feasibility"]["comparison_count_covered"]
     assert plan["minimum_primary_groups"] == 9
     assert not plan["scientific_feasibility"]["ready"]
+
+
+def test_scientific_plan_preregisters_unfunded_component_checks(
+    protocol_payload, tmp_path
+):
+    protocol = load_protocol(write_payload(compact_profile(protocol_payload), tmp_path))
+    assert protocol.plan()["dev_causal_check"] == {
+        "funded_component_ablation_sides": 0,
+        "component_or_undetermined": "ineligible_for_final",
+    }

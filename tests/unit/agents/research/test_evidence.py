@@ -382,7 +382,7 @@ def test_native_failed_measurement_is_preserved(tmp_path, laboratory):
     ) == ("timeout", False, False, None, None)
 
 
-def register_patch(store, source, revision_id="r1"):
+def register_patch(store, source, revision_id="r1", *, claim_scope=None):
     import shutil
     from fedotllm.agents.evolve.types import PatchEdit
     from fedotllm.agents.evolve.execution.checkout import source_fingerprint
@@ -417,12 +417,14 @@ def register_patch(store, source, revision_id="r1"):
                 (source / "fedot/module.py").read_text(),
                 p.source_hash,
             ),
+            **({"claim_scope": claim_scope} if claim_scope else {}),
         )
     )
     checkout = store.workspace / revision_id
     shutil.copytree(source, checkout)
     new = f"value = {int(revision_id[1:])}"
-    (checkout / "fedot/module.py").write_text(new + "\n")
+    target = checkout / "fedot/module.py"
+    target.write_text(target.read_text().replace("value = 0", new, 1))
     candidate = FrozenCandidate(
         revision_id, edits=(PatchEdit("fedot/module.py", "value = 0", new),)
     )
@@ -1728,10 +1730,15 @@ def test_registration_replays_whole_revision_from_source(tmp_path, laboratory, t
 @pytest.fixture
 def compact_store(tmp_path, laboratory):
     from tests.unit.agents.research.test_protocol import compact_profile
+    from fedotllm.agents.evolve.execution.checkout import source_fingerprint
     from fedotllm.agents.evolve.research.protocol import load_protocol
 
     legacy, source = laboratory
+    (source / "fedot/module.py").write_text(
+        "def compute():\n    value = 0\n    return value\n"
+    )
     raw = compact_profile(legacy.to_dict())
+    raw["source_hash"] = source_fingerprint(source)
     raw["mode"] = "engineering"
     legacy.origin_path.write_text(json.dumps(raw))
     protocol = load_protocol(legacy.origin_path)
@@ -1750,12 +1757,12 @@ def test_native_trace_only_accepts_diff_targets_in_bound_receipt(
     )
     spec_path = Path(paths["worker_spec_path"])
     spec = json.loads(spec_path.read_text())
-    spec["native_trace_targets"] = {"fedot/module.py": [1]}
+    spec["native_trace_targets"] = {"fedot/module.py": [2]}
     spec_path.write_text(json.dumps(spec))
     path = Path(paths["worker_result_path"])
     raw = json.loads(path.read_text())
     raw["metric_observations"]["native_trace_counts"] = {
-        "fedot/module.py": {"2" if forged_line else "1": 3}
+        "fedot/module.py": {"1" if forged_line else "2": 3}
     }
     path.write_text(json.dumps(raw))
     store.acknowledge_side(identity, parent_outcome(identity, paths))
@@ -1766,9 +1773,9 @@ def test_native_trace_only_accepts_diff_targets_in_bound_receipt(
         receipt = store.record_side(identity, path)
         assert [
             (row.file_path, row.line, row.hits) for row in receipt.native_trace
-        ] == [("fedot/module.py", 1, 3)]
+        ] == [("fedot/module.py", 2, 3)]
         assert store.checked_receipts("dev", store.protocol.hash, "r1") == (receipt,)
-        raw["metric_observations"]["native_trace_counts"]["fedot/module.py"]["1"] = 4
+        raw["metric_observations"]["native_trace_counts"]["fedot/module.py"]["2"] = 4
         path.write_text(json.dumps(raw))
         with pytest.raises(ValueError, match="physical completion proof"):
             store.checked_receipts("dev", store.protocol.hash, "r1")
@@ -1795,7 +1802,7 @@ def test_report_distinguishes_invalid_measurements_and_keeps_final_closed(
         )
         spec_path = Path(paths["worker_spec_path"])
         spec = json.loads(spec_path.read_text())
-        spec["native_trace_targets"] = {"fedot/module.py": [1]}
+        spec["native_trace_targets"] = {"fedot/module.py": [2]}
         spec_path.write_text(json.dumps(spec))
         result_path = Path(paths["worker_result_path"])
         raw = json.loads(result_path.read_text())
@@ -1809,7 +1816,7 @@ def test_report_distinguishes_invalid_measurements_and_keeps_final_closed(
             parent = parent_outcome(identity, paths, status="crash", return_code=2)
         else:
             raw["metric_observations"]["native_trace_counts"] = {
-                "fedot/module.py": {"1": 2}
+                "fedot/module.py": {"2": 2}
             }
             parent = parent_outcome(identity, paths)
         result_path.write_text(json.dumps(raw))
@@ -1886,3 +1893,198 @@ def test_protocol_v2_worker_launch_observes_artifacts_only(compact_store, monkey
         scheduler.shutdown()
     assert len(seen) == 1
     assert store.checked_dev_baseline_results()[0].metric == 0.85
+
+
+def test_parent_deadline_without_returncode_or_worker_result_reconciles(
+    compact_store, monkeypatch
+):
+    import sys
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+
+    store, source = compact_store
+    p = store.protocol
+    real_worker = fedot_quality.run_worker
+
+    def deadline_worker(*_, **kwargs):
+        # Exercise the real parent watchdog and its no-returncode contract.
+        return real_worker(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            **(kwargs | {"timeout": 0.3, "watchdog_timeout": 2.0}),
+        )
+
+    monkeypatch.setattr(fedot_quality, "run_worker", deadline_worker)
+    ledger = BudgetLedger(store.control_root / "ledger", p)
+    scheduler = SharedPairScheduler(1)
+    try:
+        runner.profile_development(
+            protocol=p,
+            source=source,
+            store=store,
+            ledger=ledger,
+            scheduler=scheduler,
+        )
+    finally:
+        scheduler.shutdown()
+    (receipt,) = store.checked_dev_baseline_results()
+    assert (
+        receipt.status == "timeout"
+        and receipt.metric is None
+        and not receipt.metric_valid
+    )
+    assert receipt.result_origin == "native_parent"
+    witness = store.checked_artifacts(receipt.identity)
+    assert witness["completion"]["return_code"] is None
+    assert witness["completion"]["parent_timeout"]["worker_reaped_return_code"] < 0
+    assert receipt.result_path == Path(
+        witness["completion"]["parent_timeout"]["manifest_path"]
+    )
+    assert not receipt.result_path.with_suffix("").with_suffix(".json").exists()
+    ledger_state = ledger.snapshot()
+    assert ledger_state["spent"]["sides"] == 1
+    assert ledger_state["spent"]["worker_seconds"] == receipt.worker_seconds
+    assert witness["completion"]["worker_elapsed_seconds"] >= 0.3
+
+
+@pytest.mark.parametrize("returncode", [9, None])
+def test_only_a_proven_parent_exit_without_result_can_reconcile(
+    compact_store, monkeypatch, returncode
+):
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from fedotllm.agents.evolve.execution.process import WorkerOutcome
+
+    store, source = compact_store
+    p = store.protocol
+
+    def finished(*_, log_path, **kwargs):
+        Path(log_path).write_text("worker has no result")
+        return WorkerOutcome(returncode, "", "")
+
+    monkeypatch.setattr(fedot_quality, "run_worker", finished)
+    ledger = BudgetLedger(store.control_root / "ledger", p)
+    scheduler = SharedPairScheduler(1)
+    args = dict(
+        protocol=p, source=source, store=store, ledger=ledger, scheduler=scheduler
+    )
+    try:
+        if returncode is None:
+            with pytest.raises(ValueError, match="unproven native termination"):
+                runner.profile_development(**args)
+        else:
+            runner.profile_development(**args)
+    finally:
+        scheduler.shutdown()
+    amounts = ledger.snapshot()
+    if returncode is None:
+        assert amounts["reserved"]["sides"] == 1
+        assert store.checked_dev_baseline_results() == ()
+    else:
+        (receipt,) = store.checked_dev_baseline_results()
+        assert (receipt.result_origin, receipt.metric, receipt.failure_kind) == (
+            "native_parent",
+            None,
+            "worker_exit",
+        )
+        assert amounts["spent"]["sides"] == 1
+
+
+@pytest.mark.parametrize(
+    "scope, causal, eligible",
+    [
+        (None, "whole_revision", False),
+        ("component", "whole_revision", False),
+        ("whole_revision", "ablation_required", False),
+        ("whole_revision", "undetermined", False),
+        ("whole_revision", "whole_revision", True),
+    ],
+)
+def test_verifier_causal_gate_uses_prespecified_claim_and_checked_dev_targets(
+    compact_store, scope, causal, eligible
+):
+    from fedotllm.agents.evolve.research.protocol import DevDiagnosis
+
+    store, source = compact_store
+    p = store.protocol
+    revision = register_patch(store, source, claim_scope=scope)
+    binding = next(b for b in p.datasets if b.role == "dev")
+    for side in ("stock", "patch"):
+        identity, paths = write_worker_result(
+            store, revision, binding, 42, side, acknowledge=False
+        )
+        spec_path = Path(paths["worker_spec_path"])
+        spec = json.loads(spec_path.read_text())
+        spec["native_trace_targets"] = {"fedot/module.py": [2]}
+        spec_path.write_text(json.dumps(spec))
+        path = Path(paths["worker_result_path"])
+        result = json.loads(path.read_text())
+        result["metric_observations"]["native_trace_counts"] = {
+            "fedot/module.py": {"2": 3}
+        }
+        path.write_text(json.dumps(result))
+        store.acknowledge_side(identity, parent_outcome(identity, paths))
+        store.record_side(identity, path)
+    checked = evidence.export_dev_evidence(store, p, revision_id="r1")
+    diagnosis = DevDiagnosis(
+        p.study_id,
+        revision.proposal_id,
+        p.hash,
+        "r1",
+        checked.hash,
+        "support",
+        (),
+        (),
+        "Check the frozen implementation on independent datasets",
+        causal_check=causal,
+        causal_reason="Scoped verifier rationale",
+        mechanism_targets=({"file_path": "fedot/module.py", "line": 2},),
+    )
+    if eligible:
+        with pytest.raises(ValueError, match="registered executable"):
+            store.record_dev_outcome(
+                "r1",
+                diagnosis=replace(
+                    diagnosis,
+                    mechanism_targets=({"file_path": "fedot/module.py", "line": 1},),
+                ),
+            )
+    store.record_dev_outcome("r1", diagnosis=diagnosis)
+    store.seal_dev_memory()
+    assert bool(store.eligible_dev_mechanisms()) is eligible
+    if scope is None:
+        with store._change() as state:
+            state["proposal"]["proposal"]["claim_scope"] = "whole_revision"
+        with pytest.raises(ValueError, match="admitted diagnosis evidence has changed"):
+            store.eligible_dev_mechanisms()
+
+
+def test_timeout_without_a_reaped_child_remains_unknown(compact_store, monkeypatch):
+    from fedotllm.agents.evolve.evaluation import fedot_quality
+    from fedotllm.agents.evolve.evaluation.pair_scheduler import SharedPairScheduler
+    from fedotllm.agents.evolve.execution.process import WorkerOutcome
+
+    store, source = compact_store
+    p = store.protocol
+
+    def unverified_termination(*_, log_path, **kwargs):
+        Path(log_path).write_text("cleanup was requested without a confirmed exit")
+        return WorkerOutcome(None, "", "", timed_out=True, timeout_kind="task_timeout")
+
+    monkeypatch.setattr(fedot_quality, "run_worker", unverified_termination)
+    ledger = BudgetLedger(store.control_root / "ledger", p)
+    scheduler = SharedPairScheduler(1)
+    try:
+        with pytest.raises(ValueError, match="unproven native termination"):
+            runner.profile_development(
+                protocol=p,
+                source=source,
+                store=store,
+                ledger=ledger,
+                scheduler=scheduler,
+            )
+    finally:
+        scheduler.shutdown()
+    amounts = ledger.snapshot()
+    assert amounts["reserved"]["sides"] == 1
+    assert amounts["spent"]["sides"] == 0
+    assert store.checked_dev_baseline_results() == ()
