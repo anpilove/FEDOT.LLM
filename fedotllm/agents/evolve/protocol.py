@@ -19,7 +19,7 @@ from pathlib import Path
 from fedotllm.agents.evolve.execution.checkout import source_commit
 
 SCORE_PROTOCOL_SCHEMA = "score-v1"
-ACCEPTANCE_PROTOCOL_SCHEMA = "acceptance-v2:full-dev-protect+2of3-dev+shadow+single-final+signal-not-keep+resume-evidence+shared-signal-full-scope"
+ACCEPTANCE_PROTOCOL_SCHEMA = "acceptance-v3:research-controlled-portfolio"
 
 
 class _StripDocstrings(ast.NodeTransformer):
@@ -124,103 +124,30 @@ def score_protocol_fingerprint() -> str:
 
 
 def acceptance_protocol_fingerprint() -> str:
-    """Identity required before an exact historical patch may be skipped."""
+    """Identity of the code that admits evidence and decides the research outcome."""
 
     root = Path(__file__).resolve().parent
-    parts: list[tuple[str, str]] = [("score", score_protocol_fingerprint())]
-    for name in (
-        "evaluation/compare.py",
-        "evaluation/test_contracts.py",
-        "execution/patch.py",
-        "evaluation/affected_eval.py",
-        "evaluation/uncertainty.py",
-        "execution/run_code.py",
-        "execution/_snippet_worker.py",
-        "controller/ablation.py",
-        "controller/probes.py",
-        "controller/metric_study.py",
-        "controller/transfer.py",
-        "controller/campaign.py",
-        "controller/quality_executor.py",
-        "controller/quality_queue.py",
-        "storage/hypothesis.py",
-        "agents/verifier.py",
-        "discovery/targets.py",
-        "discovery/research_tools.py",
-    ):
-        parts.append((name, semantic_python_fingerprint(root / name)))
-    parts.extend(
-        (
-            name,
-            semantic_python_fingerprint(root / file_name, names=functions),
+    parts = [
+        (name, semantic_python_fingerprint(root / name))
+        for name in (
+            "research/protocol.py",
+            "research/budget.py",
+            "research/evidence.py",
+            "research/runner.py",
+            "research/development_run.py",
+            "research/confirmation_run.py",
+            "research/analysis.py",
+            "research/data.py",
+            "research/agents.py",
+            "execution/patch.py",
+            "execution/snippet_policy.py",
+            "evaluation/judge.py",
+            "controller/probes.py",
         )
-        for name, file_name, functions in (
-            (
-                "judge-tests",
-                "evaluation/judge.py",
-                (
-                    "normalize_test_result",
-                    "measure_fedot_tests",
-                    "_baseline_test_fingerprint",
-                    "measure_baseline_fedot_tests",
-                    "tests_regressed",
-                    "confirm_candidate_tests",
-                    "verdict",
-                ),
-            ),
-            (
-                "pytest-runner",
-                "discovery/signals.py",
-                (
-                    "failed_pytest_nodes",
-                    "pytest_failure_excerpt",
-                    "pytest_result",
-                    "pytest_snapshot",
-                ),
-            ),
-            (
-                "probe-deduplication",
-                "storage/replay.py",
-                (
-                    "_matching_patch_findings",
-                    "_probe_only_rejection",
-                    "_cheap_screen_not_quality_verdict",
-                    "tried_patch_hashes_from_findings",
-                    "rejected_probe_hashes_from_findings",
-                ),
-            ),
-            (
-                "resume-verification",
-                "storage/replay.py",
-                ("load_resume_branch",),
-            ),
-            (
-                "controller-feedback",
-                "controller/feedback.py",
-                ("_blocking_lift_crash_ids",),
-            ),
-            (
-                "controller-confirmation",
-                "controller/confirmation.py",
-                ("confirm_dev", "quick_quality_screen"),
-            ),
-            (
-                "quality-queue",
-                "controller/quality_queue.py",
-                (
-                    "enqueue_quality_job",
-                    "queue_priority",
-                    "cheap_screen_not_quality_verdict",
-                ),
-            ),
-            (
-                "controller-final",
-                "controller/finalization.py",
-                ("record_final",),
-            ),
-        )
+    ]
+    return _digest_parts(
+        ACCEPTANCE_PROTOCOL_SCHEMA, [("score", score_protocol_fingerprint()), *parts]
     )
-    return _digest_parts(ACCEPTANCE_PROTOCOL_SCHEMA, parts)
 
 
 MANIFEST_PATH = Path(__file__).resolve().parent / "benchmark_manifest.json"

@@ -613,7 +613,7 @@ def benchmark_configuration(source: Path, workspace: Path) -> dict:
         applied = apply_patch(experiment, rf_leaf2_case())
         patched_hash = source_fingerprint(experiment) if applied else stock_hash
         if applied:
-            from fedotllm.agents.evolve.controller.campaign import (
+            from fedotllm.agents.evolve.controller.probes import (
                 compare_behavior_probe,
             )
 
@@ -1145,63 +1145,6 @@ def run_component(
             case_ids=case_ids,
             committee_size=committee_size,
         )
-    if component == "hidden-controls":
-        if inference is None:
-            return {
-                "ok": False,
-                "component": component,
-                "status": "requires_llm",
-                "reason": "Pass --allow-llm; paid LLM is never invoked implicitly.",
-            }
-        from fedotllm.agents.evolve.benchmark.hidden_controls import (
-            run_hidden_control_benchmark,
-        )
-
-        return run_hidden_control_benchmark(
-            source,
-            workspace,
-            inference=inference,
-            architecture=architecture,
-            committee_size=committee_size,
-        )
-    if component == "hidden-controls-fresh":
-        if inference is None:
-            return {
-                "ok": False,
-                "component": component,
-                "status": "requires_llm",
-                "reason": "Pass --allow-llm; paid LLM is never invoked implicitly.",
-            }
-        from fedotllm.agents.evolve.benchmark.hidden_controls import (
-            run_fresh_hidden_control_benchmark,
-        )
-
-        return run_fresh_hidden_control_benchmark(
-            source,
-            workspace,
-            inference=inference,
-            architecture=architecture,
-            committee_size=committee_size,
-        )
-    if component == "hidden-controls-fresh2":
-        if inference is None:
-            return {
-                "ok": False,
-                "component": component,
-                "status": "requires_llm",
-                "reason": "Pass --allow-llm; paid LLM is never invoked implicitly.",
-            }
-        from fedotllm.agents.evolve.benchmark.hidden_controls import (
-            run_fresh_v2_hidden_control_benchmark,
-        )
-
-        return run_fresh_v2_hidden_control_benchmark(
-            source,
-            workspace,
-            inference=inference,
-            architecture=architecture,
-            committee_size=committee_size,
-        )
     if component == "judge":
         payload = benchmark_judge(source, workspace)
         artifact = workspace / "judge_result.json"
@@ -1266,27 +1209,7 @@ def run_component(
             verifier_inference=verifier_client,
             fixer_inference=fixer_client,
         )
-    if component == "e2e" and inference is not None:
-        from dataclasses import asdict
-
-        from fedotllm.agents.evolve.controller.campaign import run_once
-
-        decision = run_once(
-            checkout=source,
-            inference=inference,
-            scout_inference=scout_inference,
-            verifier_inference=verifier_inference or scout_inference,
-            fixer_inference=fixer_inference,
-            workspace=workspace,
-        )
-        keeps = int(bool(decision.dev_keep))
-        return {
-            "ok": keeps >= 1,
-            "component": "e2e",
-            "end_to_end_dev_keeps": keeps,
-            "decision": asdict(decision),
-        }
-    if component in {"fixer", "e2e"}:
+    if component == "fixer":
         return {
             "ok": False,
             "component": component,

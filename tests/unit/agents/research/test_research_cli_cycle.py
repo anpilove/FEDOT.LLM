@@ -8,6 +8,7 @@ import pytest
 
 from fedotllm.agents.evolve.__main__ import main
 from fedotllm.agents.evolve.evaluation import fedot_quality
+from fedotllm.agents.evolve.research import agents
 from fedotllm.agents.evolve.research.budget import BudgetLedger
 from fedotllm.agents.evolve.research.evidence import EvidenceStore
 
@@ -53,21 +54,50 @@ def test_cli_study_selects_and_confirms_or_rejects_portfolio(
         str(workspace),
         "--control-root",
         str(control_root),
-        "--apply",
     ]
-    exit_code = main(
-        [
-            "research",
-            "run",
-            *shared,
-            "--fedot",
-            str(study["source"]),
-            "--file",
-            study["file_path"],
-            "--line",
-            str(study["line"]),
-        ]
-    )
+    start = [
+        "run",
+        *shared,
+        "--apply",
+        "--max-parallel-pairs",
+        "1",
+        "--fedot",
+        str(study["source"]),
+        "--file",
+        study["file_path"],
+        "--line",
+        str(study["line"]),
+    ]
+    if not reject_both:
+        capture = agents.capture_structured_create
+
+        def interrupt(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            if kwargs["stage"] == "research_diagnosis":
+                raise RuntimeError("interrupted after paid diagnosis")
+            return result
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(agents, "capture_structured_create", interrupt)
+            assert main(start) == 4
+        assert "interrupted after paid diagnosis" in capsys.readouterr().err
+        assert len(scripted_provider) == 3
+        assert Counter(stage for stage, _ in measured) == {
+            "calibration": 42,
+            "profile_development": 3,
+            "dev": 6,
+        }
+        assert main(["status", *shared]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert status["phase"] == "development"
+        assert status["profile"]["max_parallel_pairs"] == 1
+        assert status["final_exposed"] is False
+        assert status["accounting"]["spent"]["requests"] == 3
+        assert len(status["portfolio"]["proposals"]) == 1
+        assert main(["resume", *shared, "--apply"]) == 0
+        exit_code = 0
+    else:
+        exit_code = main(start)
     output = capsys.readouterr()
     assert exit_code == (4 if reject_both else 0), output.err
     decision = json.loads(output.out)
@@ -99,7 +129,22 @@ def test_cli_study_selects_and_confirms_or_rejects_portfolio(
     assert [row["coverage"] for row in store.dev_journal()] == ["complete", "complete"]
     assert store.load_revision("r1").patch_hash != store.load_revision("r2").patch_hash
 
-    assert main(["research", "confirm", *shared]) == exit_code
+    assert main(["status", *shared]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["phase"] == "completed"
+    assert status["final_exposed"] is (not reject_both)
+    assert status["frozen_revision"] == decision["revision_id"]
+    assert status["proposal_id"] == (
+        None if reject_both else store.load_revision("r1").proposal_id
+    )
+
+    def unexpected_client(_presets):
+        pytest.fail("sealed DEV opened an inference client")
+
+    monkeypatch.setattr(
+        "fedotllm.agents.evolve.__main__._stage_inferences", unexpected_client
+    )
+    assert main(["resume", *shared, "--apply"]) == exit_code
     assert json.loads(capsys.readouterr().out) == decision
     assert ledger.snapshot() == paid
     assert len(measured) == sum(expected.values()) and len(scripted_provider) == 5

@@ -493,6 +493,10 @@ def test_portfolio_shares_stock_and_seals_only_ranked_revisions(
     assert ledger.snapshot()["spent"]["sides"] == dev_sides + 12
     assert len(scripted_provider) == provider_count
     report = store.verification_report()
+    status = store.study_progress()
+    assert status["proposal_id"] == winner_proposal.proposal_id
+    assert status["claim_scope"] == winner_proposal.claim_scope
+    assert status["portfolio"]["selection_revision_ids"] == (winner,)
     assert report["proposal_id"] == winner_proposal.proposal_id
     assert report["claim_scope"] == winner_proposal.claim_scope
 

@@ -17,26 +17,6 @@ def _recover_accounting(store, ledger):
     return store.recover_worker_accounting(ledger)
 
 
-def _matrix_ready(protocol, store, role, revision_id):
-    """Check authenticated coverage; the runner resumes only safe missing sides."""
-    receipts = store.checked_receipts(role, protocol.hash, revision_id)
-    if not receipts:
-        return False
-    actual = {
-        (r.identity.dataset_id, r.identity.seed, r.identity.side) for r in receipts
-    }
-    expected = {
-        (b.dataset_id, seed, side)
-        for b in protocol.datasets
-        if b.role == role
-        for seed in protocol.seeds
-        for side in ("stock", "patch")
-    }
-    if actual - expected or len(actual) != len(receipts):
-        raise ValueError(f"foreign or duplicate {role} side for {revision_id}")
-    return actual == expected
-
-
 def _evaluate_matrix(*, scheduler, **kwargs):
     try:
         return runner.evaluate_pairs(scheduler=scheduler, **kwargs)
@@ -56,6 +36,8 @@ def run_confirmation(
     The caller owns the scheduler. The prepared ledger lives at control_root/ledger.
     This entry point never invokes a model or regenerates a candidate.
     """
+    if protocol.stop_after_dev:
+        raise ValueError("DEV-only protocol forbids selection and FINAL exposure")
     workspace, control_root = Path(workspace), Path(control_root)
     if protocol.origin_path is None or load_protocol(protocol.origin_path) != protocol:
         raise ValueError("confirmation requires the original approved protocol")
@@ -112,17 +94,14 @@ def run_confirmation(
                 "prepared DEV profiles and baseline receipts are incomplete"
             )
 
-        if not candidate_ids or (
-            protocol.can_confirm
-            and not (store.eligible_dev_mechanisms().keys() & set(candidate_ids))
-        ):
+        issue = store.dev_ineligibility(candidate_ids)
+        if issue is not None:
             return ResearchDecision(
                 "not_evaluated",
                 protocol.mode,
                 protocol.study_id,
                 protocol.hash,
-                reason=terminal_issue
-                or "no eligible DEV mechanism under the approved causal scope",
+                reason=issue,
                 work_kind=protocol.work_kind,
             )
         revisions = [store.load_revision(revision_id) for revision_id in candidate_ids]
@@ -131,10 +110,10 @@ def run_confirmation(
         missing = [
             revision
             for revision in revisions
-            if not _matrix_ready(protocol, store, "selection", revision.revision_id)
+            if not store.matrix_ready("selection", revision.revision_id)
         ]
-        final_ready = frozen is not None and _matrix_ready(
-            protocol, store, "final", frozen.revision.revision_id
+        final_ready = frozen is not None and store.matrix_ready(
+            "final", frozen.revision.revision_id
         )
         if frozen and missing:
             raise ValueError("frozen selection has an incomplete portfolio")

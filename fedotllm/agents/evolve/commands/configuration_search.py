@@ -809,7 +809,7 @@ def search_configuration_variants(
         normalize_test_result,
         verdict,
     )
-    from fedotllm.agents.evolve.controller.campaign import compare_behavior_probe
+    from fedotllm.agents.evolve.controller.probes import compare_behavior_probe
     from fedotllm.agents.evolve.execution.patch import apply_patch
 
     if not parameter_surfaces(operation_hints, stock):

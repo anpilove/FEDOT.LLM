@@ -3,6 +3,7 @@
 from itertools import count
 from pathlib import Path
 
+from fedotllm.agents.evolve.controller.release import controller_version
 from fedotllm.agents.evolve.evaluation.quality_registry import job_spec
 from fedotllm.agents.evolve.model_contract import build_model_contract
 from fedotllm.agents.evolve.agents.failures import AgentModelFailure
@@ -28,6 +29,7 @@ from .protocol import (
     _absolute_path,
     canonical_digest,
     load_protocol,
+    require_resume_origin,
 )
 
 
@@ -204,6 +206,21 @@ def _scout_proposal(protocol, source, location, papers, store, scout, set_scope,
     before = export_dev_evidence(store, protocol)
     file_path, line, related_files = location
     trace = []
+    preliminary = protocol.preliminary_for_slot(slot)
+    if preliminary is not None:
+        agents.PreliminaryHypothesisResponse.model_validate(preliminary["hypothesis"])
+        opened = preliminary["source_context"]["opened_site"]
+        if file_path is not None and (file_path, line) != (
+            opened["file_path"],
+            opened["line"],
+        ):
+            raise ValueError(
+                "manual location differs from selected preliminary hypothesis"
+            )
+        file_path, line = opened["file_path"], opened["line"]
+        related_files = [
+            site["file_path"] for site in preliminary["source_context"]["related_sites"]
+        ]
     limits = protocol.limits
     study_context = dict(
         profile=protocol.profile.to_dict(),
@@ -238,7 +255,11 @@ def _scout_proposal(protocol, source, location, papers, store, scout, set_scope,
         source, file_path, line=line, related_files=related_files
     )
     provenance = dict(
-        mode="search" if trace else "reproduction",
+        mode="preliminary"
+        if preliminary is not None
+        else "search"
+        if trace
+        else "reproduction",
         work_kind=protocol.work_kind,
         study_context=study_context,
         file_path=file_path,
@@ -247,6 +268,14 @@ def _scout_proposal(protocol, source, location, papers, store, scout, set_scope,
         papers=papers,
         evidence_digest=before.hash,
     )
+    if preliminary is not None:
+        if json_context := preliminary.get("source_context"):
+            import json
+
+            if json.loads(source_context) != json_context:
+                raise ValueError("selected preliminary source context changed")
+        provenance["preliminary_hypothesis"] = preliminary["hypothesis"]
+        provenance["preliminary_asset_sha256"] = protocol.preliminary_hypotheses.sha256
     provenance_name = f"scout-{slot}.json" if protocol.portfolio else "scout.json"
     write_json_atomic(store.workspace / provenance_name, provenance)
     set_scope("proposal", slot)
@@ -435,6 +464,8 @@ def prepare_study(
     related_files=(),
     scheduler,
     client_factory,
+    client_preset=None,
+    controller_hash=None,
 ) -> str:
     """Start or resume the same DEV study under its original immutable inputs."""
     if protocol.origin_path is None or load_protocol(protocol.origin_path) != protocol:
@@ -453,6 +484,8 @@ def prepare_study(
         raise ValueError(
             "immutable source, workspace and control files must be separate"
         )
+    if controller_hash is None:
+        controller_hash = controller_version()
     with controller_lock(control_root):
         _check_plan(protocol, scheduler, autonomous=file_path is None)
         control = runner.stock_control_revision(protocol, source)
@@ -488,6 +521,8 @@ def prepare_study(
             "related_files": list(related_files),
             "papers": papers,
             "max_parallel_pairs": scheduler.max_pairs,
+            "client_preset": client_preset,
+            "controller_sha256": controller_hash,
         }
         ledger_root = control_root / "ledger"
         workspace_exists = workspace.exists()
@@ -595,7 +630,13 @@ def prepare_study(
 
 
 def resume_study(
-    protocol, workspace, control_root, *, scheduler, client_factory
+    protocol,
+    workspace,
+    control_root,
+    *,
+    scheduler,
+    client_factory,
+    controller_hash=None,
 ) -> str:
     """Reopen DEV with its persisted reproduction inputs, including any literature."""
     workspace = _absolute_path(workspace, "workspace")
@@ -603,10 +644,12 @@ def resume_study(
     ledger_root = control_root / "ledger"
     if not (ledger_root / "state.json").is_file():
         raise ValueError("no bound development ledger to resume")
-    with controller_lock(control_root):
-        inputs = BudgetLedger(ledger_root, protocol).snapshot().get("study_binding")
-        if not inputs or inputs["workspace"] != str(workspace):
-            raise ValueError("ledger has no matching workspace binding")
+    inputs = BudgetLedger.read_snapshot(ledger_root, protocol).get("study_binding")
+    if not inputs or inputs["workspace"] != str(workspace):
+        raise ValueError("ledger has no matching workspace binding")
+    if controller_hash is None:
+        controller_hash = controller_version()
+    require_resume_origin(inputs, controller_hash)
     papers = [
         row["reference"]
         if row["access"] == "unread"
@@ -627,4 +670,487 @@ def resume_study(
         papers=papers,
         scheduler=scheduler,
         client_factory=client_factory,
+        client_preset=inputs["client_preset"],
+        controller_hash=controller_hash,
     )
+
+
+def discover_hypotheses(
+    *,
+    source,
+    workspace,
+    inference,
+    count=5,
+    max_queries=35,
+    max_cost_usd=5,
+    memory_root=None,
+    resume=False,
+    scope="quality",
+    papers=(),
+    max_output_tokens=8000,
+    max_attempt_cost_usd=0.25,
+):
+    """Discover before datasets; resume the same durable provider work and budget."""
+    import json
+    import math
+    import os
+    from decimal import Decimal, ROUND_CEILING
+    from contextlib import ExitStack
+    from ..execution.checkout import source_fingerprint
+    from ..storage.hypothesis import HypothesisMemory
+    from .protocol import DiscoveryProtocol, BudgetLimits, ProviderAttemptLimits
+
+    if (
+        type(count) is not int
+        or not 1 <= count <= 20
+        or scope not in {"quality", "broad"}
+    ):
+        raise ValueError("bounded hypothesis count and discovery scope required")
+    if scope == "broad" and memory_root is None:
+        # Match the public CLI: broad discovery always shares novelty history.
+        memory_root = Path(workspace).absolute().parent / "hypothesis-memory"
+    calls_per_idea = (4 if scope == "broad" else 2) + (
+        1 if memory_root is not None else 0
+    )
+    minimum_queries = calls_per_idea * count
+    if type(max_queries) is not int or max_queries < minimum_queries:
+        raise ValueError(
+            "budget must fund navigation, proposal and required memory review"
+        )
+    for value in (max_cost_usd, max_attempt_cost_usd):
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("positive finite provider cost limits required")
+    if type(max_output_tokens) is not int or max_output_tokens <= 0:
+        raise ValueError("positive provider output token limit required")
+    source = _absolute_path(Path(source).absolute(), "source")
+    workspace = _absolute_path(Path(workspace).absolute(), "workspace")
+    if (
+        not (source / "fedot").is_dir()
+        or workspace.is_relative_to(source)
+        or source.is_relative_to(workspace)
+    ):
+        raise ValueError("discovery workspace must be separate from FEDOT source")
+    if memory_root is not None:
+        memory_root = _absolute_path(Path(memory_root).absolute(), "memory_root")
+        if any(
+            a.is_relative_to(b) or b.is_relative_to(a)
+            for a, b in ((memory_root, source), (memory_root, workspace))
+        ):
+            raise ValueError(
+                "shared hypothesis memory must be separate from source and run workspace"
+            )
+    papers = normalize_papers(papers)
+    client = agents._client(inference, "scout")
+    original_params = dict(client.completion_params)
+    client.completion_params["max_tokens"] = max_output_tokens
+    client.completion_params["num_retries"] = 0
+    attempt_number, query_numbers = 1, iter(())
+    protocol = None
+
+    def identity(_):
+        return ExperimentIdentity(
+            kind="llm",
+            study_id=protocol.study_id,
+            proposal_id=None,
+            revision_id=None,
+            protocol_hash=protocol.hash,
+            role=None,
+            dataset_id=None,
+            group_id=None,
+            split_digest=None,
+            seed=None,
+            source_hash=protocol.source_hash,
+            patch_hash=None,
+            checkout_hash=None,
+            environment_hash=protocol.environment_hash,
+            profile_hash=protocol.model_config_hash,
+            fidelity="discovery",
+            side=None,
+            stage=f"discover:{attempt_number}",
+            attempt=next(query_numbers),
+        )
+
+    def micros(value):
+        return int(
+            (Decimal(str(value)) * 1000000).to_integral_value(rounding=ROUND_CEILING)
+        )
+
+    bridge = ProviderBudgetBridge(
+        [client],
+        ledger=None,
+        upper=BudgetAmount(requests=1, usd_micros=micros(max_attempt_cost_usd)),
+        max_output_tokens=max_output_tokens,
+        identity_factory=identity,
+    )
+    audit_name = "EVOLVE_AGENT_LLM_AUDIT"
+    previous_audit = os.environ.get(audit_name)
+    try:
+        source_hash = source_fingerprint(source)
+        binding = dict(
+            source=str(source),
+            workspace=str(workspace),
+            memory_root=str(memory_root) if memory_root else None,
+            count=count,
+            max_queries=max_queries,
+            max_cost_usd_micros=micros(max_cost_usd),
+            scope=scope,
+            papers=papers,
+            max_output_tokens=max_output_tokens,
+            max_attempt_cost_usd_micros=micros(max_attempt_cost_usd),
+        )
+        protocol = DiscoveryProtocol(
+            study_id="discovery-" + canonical_digest(str(workspace))[:16],
+            source_hash=source_hash,
+            environment_hash=canonical_digest(runtime_description()),
+            model_config_hash=bridge.effective_config(client),
+            controller_hash=controller_version(),
+            limits=BudgetLimits(
+                total=BudgetAmount(
+                    requests=max_queries, usd_micros=micros(max_cost_usd)
+                ),
+                reserved_final=BudgetAmount(),
+                provider_attempt=ProviderAttemptLimits(
+                    max_output_tokens, micros(max_attempt_cost_usd)
+                ),
+            ),
+            binding=binding,
+        )
+        ownership = {
+            "schema": "code-first-discovery-v2",
+            "status": "not_measured",
+            "datasets_selected": False,
+            "protocol": protocol.to_dict(),
+            "protocol_hash": protocol.hash,
+        }
+        if resume:
+            if not (workspace / "discovery.json").is_file():
+                raise ValueError(
+                    "resumable discovery binding missing; old pre-ledger runs cannot be replayed"
+                )
+            if json.loads((workspace / "discovery.json").read_text()) != ownership:
+                raise ValueError(
+                    "discovery resume binding differs from original inputs/model/source/budget"
+                )
+        else:
+            workspace.mkdir(mode=0o700, exist_ok=False)
+            write_json_atomic(workspace / "discovery.json", ownership)
+        with controller_lock(workspace), ExitStack() as locks:
+            ledger = BudgetLedger(workspace / "ledger", protocol)
+            bridge.ledger = ledger
+            ledger.check_provider_recovery()
+            memory = HypothesisMemory(memory_root) if memory_root is not None else None
+            if memory is not None:
+                # One Scout may judge and publish novelty against this memory at a time.
+                locks.enter_context(
+                    controller_lock(memory_root / "discovery-controller")
+                )
+            state_path = workspace / "discovery-state.json"
+            state = (
+                json.loads(state_path.read_text())
+                if state_path.is_file()
+                else {"next_attempt": 1, "proposals": [], "rejections": []}
+            )
+            os.environ[audit_name] = str(workspace / "model-responses.jsonl")
+            try:
+                with bridge:
+                    while len(state["proposals"]) < count:
+                        attempt_number = state["next_attempt"]
+                        query_numbers = iter(range(1, max_queries + 1))
+                        slot = len(state["proposals"]) + 1
+                        inputs_path = (
+                            workspace / f"attempt-{attempt_number}-inputs.json"
+                        )
+                        outcome_path = (
+                            workspace / f"attempt-{attempt_number}-outcome.json"
+                        )
+                        if inputs_path.is_file():
+                            envelope = json.loads(inputs_path.read_text())
+                            if (
+                                envelope["digest"]
+                                != canonical_digest(envelope["inputs"])
+                                or envelope["protocol_hash"] != protocol.hash
+                            ):
+                                raise ValueError("discovery attempt inputs corrupted")
+                            inputs = envelope["inputs"]
+                        else:
+                            pages = memory.context_pages() if memory else []
+                            inputs = {
+                                "slot": slot,
+                                "attempt": attempt_number,
+                                "memory_pages": pages,
+                                "prior": (
+                                    [card for page in pages for card in page][-50:]
+                                    + state["rejections"][-10:]
+                                )
+                                if memory
+                                else [r["hypothesis"] for r in state["proposals"]],
+                            }
+                            if scope == "broad":
+                                from ..discovery.repo_map import repository_overview
+
+                                inputs["repository_overview"] = repository_overview(
+                                    source
+                                )
+                                inputs["planning_summary"] = (
+                                    agents.broad_history_summary(
+                                        pages, state["rejections"]
+                                    )
+                                )
+                            write_json_atomic(
+                                inputs_path,
+                                {
+                                    "inputs": inputs,
+                                    "digest": canonical_digest(inputs),
+                                    "protocol_hash": protocol.hash,
+                                },
+                            )
+                        if (
+                            inputs["slot"] != slot
+                            or inputs["attempt"] != attempt_number
+                        ):
+                            raise ValueError("discovery attempt/state conflict")
+
+                        def require_reviewed_memory():
+                            if memory is None:
+                                return
+                            reviewed_ids = {
+                                card["id"]
+                                for page in inputs["memory_pages"]
+                                for card in page
+                            }
+                            current_ids = {
+                                card["id"]
+                                for page in memory.context_pages()
+                                for card in page
+                            }
+                            own_origin = {
+                                "run_ref": str(workspace),
+                                "discovery_attempt": attempt_number,
+                            }
+                            if reviewed_ids - current_ids or any(
+                                memory.origin(identity) != own_origin
+                                for identity in current_ids - reviewed_ids
+                            ):
+                                raise ValueError(
+                                    "unreviewed memory changed during interruption; paid results preserved"
+                                )
+
+                        # Frozen prompts remain replayable; newly appended ideas require a new review,
+                        # so refuse before transport rather than silently changing the paid request.
+                        require_reviewed_memory()
+                        if outcome_path.is_file():
+                            envelope = json.loads(outcome_path.read_text())
+                            if (
+                                envelope["digest"]
+                                != canonical_digest(envelope["outcome"])
+                                or envelope["protocol_hash"] != protocol.hash
+                            ):
+                                raise ValueError("discovery outcome corrupted")
+                            outcome = envelope["outcome"]
+                        else:
+                            initial_plan = None
+                            model_prior = inputs["prior"]
+                            study_context = {
+                                "proposal_slot": slot,
+                                "proposal_attempt": attempt_number,
+                                "prior_hypotheses": model_prior,
+                                "criterion": "predictive quality under equal resources; fixes eligible",
+                            }
+                            if scope == "broad":
+                                initial_plan = agents.plan_broad_direction(
+                                    inference=client,
+                                    overview=inputs["repository_overview"],
+                                    explored=inputs["planning_summary"],
+                                    papers=papers,
+                                )
+                                planned_inputs = inputs | {"initial_plan": initial_plan}
+                                plan_envelope = {
+                                    "inputs": planned_inputs,
+                                    "digest": canonical_digest(planned_inputs),
+                                    "protocol_hash": protocol.hash,
+                                }
+                                plan_path = (
+                                    workspace / f"attempt-{attempt_number}-plan.json"
+                                )
+                                if plan_path.is_file():
+                                    if (
+                                        json.loads(plan_path.read_text())
+                                        != plan_envelope
+                                    ):
+                                        raise ValueError(
+                                            "frozen broad planning inputs differ from durable response"
+                                        )
+                                else:
+                                    write_json_atomic(plan_path, plan_envelope)
+                                model_prior = inputs["planning_summary"]
+                                study_context = {
+                                    "proposal_slot": slot,
+                                    "proposal_attempt": attempt_number,
+                                    "initial_plan": initial_plan,
+                                    "repository_overview": inputs[
+                                        "repository_overview"
+                                    ],
+                                    "explored": model_prior,
+                                    "criterion": "mechanism-level predictive quality change",
+                                }
+                            try:
+                                path, line, trace = agents.discover_site(
+                                    client,
+                                    source,
+                                    None,
+                                    papers,
+                                    min(
+                                        12 if scope == "broad" else 4,
+                                        max_queries - minimum_queries + 1,
+                                    ),
+                                    scope=scope,
+                                    study_context=study_context,
+                                )
+                            except (agents.InvalidHypothesis, ValidationError) as error:
+                                rejected = {
+                                    "status": "navigation_rejected",
+                                    "attempt": attempt_number,
+                                    "initial_plan": initial_plan,
+                                    "navigation_error": str(error),
+                                }
+                                write_json_atomic(
+                                    workspace
+                                    / f"navigation-rejected-{attempt_number}.json",
+                                    rejected,
+                                )
+                                state["rejections"].append(rejected)
+                                state["next_attempt"] += 1
+                                write_json_atomic(state_path, state)
+                                continue
+                            context = agents.collect_source_context(
+                                source,
+                                path,
+                                line=line,
+                                related_files=trace[-1].get("related_files", ()),
+                            )
+                            if source_fingerprint(source) != source_hash:
+                                raise ValueError("source changed during discovery")
+                            record = agents.propose_unmeasured(
+                                inference=client,
+                                source_context=context,
+                                prior_hypotheses=model_prior,
+                                scope=scope,
+                                papers=papers,
+                                initial_plan=initial_plan,
+                            )
+                            record.update(
+                                slot=slot,
+                                navigation=trace,
+                                run_ref=str(workspace),
+                                discovery_attempt=attempt_number,
+                                discovery_scope=scope,
+                                papers=papers,
+                            )
+                            if scope == "broad":
+                                record["initial_plan"] = initial_plan
+                                record["scope_review"] = agents.review_broad_scope(
+                                    inference=client,
+                                    hypothesis=record["hypothesis"],
+                                    source_context=context,
+                                )
+                            reviews = []
+                            for page in inputs["memory_pages"]:
+                                review = agents.review_hypothesis_novelty(
+                                    inference=client,
+                                    hypothesis=record["hypothesis"],
+                                    memory=page,
+                                )
+                                reviews.append(review)
+                                if review["decision"] != "novel":
+                                    break
+                            record["novelty_reviews"] = reviews
+                            novel = all(r["decision"] == "novel" for r in reviews)
+                            scope_accepted = (
+                                scope != "broad"
+                                or record["scope_review"]["decision"]
+                                == "mechanism_level"
+                            )
+                            outcome = {
+                                "record": record,
+                                "novel": novel,
+                                "accepted": novel and scope_accepted,
+                            }
+                            write_json_atomic(
+                                outcome_path,
+                                {
+                                    "outcome": outcome,
+                                    "digest": canonical_digest(outcome),
+                                    "protocol_hash": protocol.hash,
+                                },
+                            )
+                        record, accepted = outcome["record"], outcome["accepted"]
+                        if outcome.get("novel", accepted) and memory:
+                            require_reviewed_memory()
+                            memory_id, inserted = memory.remember(record)
+                            accepted = accepted and (
+                                inserted
+                                or memory.origin(memory_id)
+                                == {
+                                    "run_ref": str(workspace),
+                                    "discovery_attempt": attempt_number,
+                                }
+                            )
+                            record = record | {"memory_id": memory_id}
+                        if accepted:
+                            write_json_atomic(
+                                workspace / f"hypothesis-{slot}.json", record
+                            )
+                            state["proposals"].append(record)
+                        else:
+                            rejected_for_scope = (
+                                outcome.get("novel", False)
+                                and scope == "broad"
+                                and record["scope_review"]["decision"]
+                                != "mechanism_level"
+                            )
+                            prefix = (
+                                "rejected-for-broad"
+                                if rejected_for_scope
+                                else "duplicate"
+                            )
+                            write_json_atomic(
+                                workspace / f"{prefix}-{attempt_number}.json", record
+                            )
+                            state["rejections"].append(
+                                {
+                                    "hypothesis": record["hypothesis"],
+                                    "novelty_reviews": record.get(
+                                        "novelty_reviews", []
+                                    ),
+                                    "scope_review": record.get("scope_review"),
+                                }
+                            )
+                        state["next_attempt"] += 1
+                        write_json_atomic(state_path, state)
+                        write_json_atomic(
+                            workspace / "progress.json",
+                            {
+                                "saved": len(state["proposals"]),
+                                "status": "not_measured",
+                                "budget": ledger.snapshot(),
+                            },
+                        )
+                result = {
+                    "saved": len(state["proposals"]),
+                    "status": "not_measured",
+                    "source_hash": source_hash,
+                    "scope": scope,
+                    "hypotheses": state["proposals"],
+                    "budget": ledger.snapshot(),
+                }
+                write_json_atomic(workspace / "hypotheses.json", result)
+                return result
+            finally:
+                write_json_atomic(workspace / "budget.json", ledger.snapshot())
+    finally:
+        client.completion_params.clear()
+        client.completion_params.update(original_params)
+        if previous_audit is None:
+            os.environ.pop(audit_name, None)
+        else:
+            os.environ[audit_name] = previous_audit

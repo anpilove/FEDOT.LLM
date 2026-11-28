@@ -107,39 +107,6 @@ def test_successful_print_is_not_evidence_of_target_probe_use(tmp_path):
     assert uses[-1]["applied"] == "unknown"
 
 
-def test_campaign_procedure_signals_use_only_same_branch_controller_events(tmp_path):
-    from fedotllm.agents.evolve.controller.campaign import _procedure_signals
-    from fedotllm.agents.evolve.storage.journal import append_journal
-
-    event = {
-        "event": "technical_attempt",
-        "fixer_call_id": "a" * 32,
-        "run_id": "run",
-        "revision": 1,
-        "hypothesis_id": "branch",
-        "proposal_id": "pending",
-        "attempt": 1,
-        "stage": "patch",
-        "action": "apply_patch",
-        "origin": "controller",
-        "category": "structural",
-        "status": "failed",
-        "reason_code": "apply_failed",
-        "source_hash": "a" * 64,
-        "contract_hash": "b" * 64,
-        "model_hash": "c" * 64,
-    }
-    path = tmp_path / "technical_events.jsonl"
-    append_journal(path, event)
-    append_journal(path, {**event, "run_id": "foreign", "reason_code": "missing_probe"})
-    append_journal(
-        path, {**event, "origin": "model", "reason_code": "observation_count"}
-    )
-    append_journal(path, {**event, "reason_code": "FINAL_GAIN=100"})
-    assert _procedure_signals(tmp_path, "run", "branch") == ("apply_failed",)
-    assert _procedure_signals(tmp_path, "run", "another-branch") == ()
-
-
 def test_internal_apply_attempts_have_verified_evidence_and_original_manifest(tmp_path):
     source, lead = fixture_source(tmp_path)
     workspace = tmp_path / "run"

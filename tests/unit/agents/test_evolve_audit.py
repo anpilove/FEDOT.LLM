@@ -734,35 +734,6 @@ def test_worker_thread_defaults_and_explicit_override(tmp_path, monkeypatch):
     assert env["OPENBLAS_NUM_THREADS"] == "2"
 
 
-def test_dev_feedback_reveals_moved_crash_without_leaking_unchanged_protect_crash():
-    from fedotllm.agents.evolve.controller.feedback import _dev_feedback
-
-    def failure(root, method, line):
-        return ScoreResult(
-            "pca->catboost",
-            "crash",
-            0.5,
-            detail="IndexError: index 1",
-            traceback=f'  File "{root}/fedot/models.py", line {line}, in {method}\n'
-            '  File "' + root + '/fedot/data.py", line 718, in get_not_encoded_data\n',
-        )
-
-    stock = {"pca->catboost": failure("/stock", "fit", 10)}
-    unchanged = {"pca->catboost": failure("/experiment", "fit", 25)}
-    moved = {"pca->catboost": failure("/experiment", "predict_proba", 40)}
-    decision = Decision(
-        False,
-        "target_delta 0 below threshold",
-        0.0,
-        regression_deltas={"pca->catboost": 0.0},
-    )
-    assert "pca->catboost" not in _dev_feedback(decision, unchanged, stock=stock)
-    feedback = _dev_feedback(decision, moved, stock=stock)
-    assert "predict_proba" in feedback
-    assert "IndexError" in feedback
-    assert "/experiment" not in feedback
-
-
 @pytest.mark.parametrize("legacy", [False, True])
 def test_resume_preserves_controller_observed_crash(tmp_path, legacy):
     from dataclasses import asdict
@@ -872,58 +843,6 @@ def test_resume_recovers_candidate_artifact_without_decision(tmp_path):
     assert resumed["hypothesis_id"] == "h-interrupted"
 
 
-@pytest.mark.parametrize(
-    "status,expected_confirmations", [("verified_bug", 2), ("quality_hypothesis", 0)]
-)
-def test_ablation_uses_the_same_evidence_gate_as_campaign(
-    tmp_path, monkeypatch, status, expected_confirmations
-):
-    from fedotllm.agents.evolve.controller import ablation
-    from fedotllm.agents.evolve.types import (
-        PatchCandidate,
-        PatchEdit,
-        TestResult,
-        VerificationResult,
-    )
-
-    monkeypatch.setattr(
-        ablation, "create_experiment_checkout", lambda *_a, **_k: tmp_path
-    )
-    monkeypatch.setattr(ablation, "discard_experiment_checkout", lambda *_a, **_k: None)
-    monkeypatch.setattr(ablation, "apply_patch", lambda *_a: True)
-    monkeypatch.setattr(ablation, "import_error", lambda *_a: None)
-    confirmations = []
-
-    def confirm(*_args, **_kwargs):
-        confirmations.append(True)
-        return False, {}
-
-    ablation.ablate_candidate(
-        tmp_path,
-        tmp_path,
-        "run",
-        PatchCandidate(
-            "c",
-            edits=[
-                PatchEdit("fedot/a.py", "a", "b"),
-                PatchEdit("fedot/b.py", "x", "y"),
-            ],
-            behavior_probe="an optional invalid synthetic probe",
-        ),
-        ("rf",),
-        ("rf",),
-        ("rf",),
-        tmp_path / "ablation.jsonl",
-        baseline_tests=TestResult("passed", 0),
-        verification=VerificationResult(status),
-        compare_behavior_probe_fn=lambda *_a: {"status": "invalid"},
-        behavior_probe_blocks_fn=lambda _r: True,
-        measure_fedot_tests_fn=lambda *_a: TestResult("passed", 0),
-        confirm_dev_fn=confirm,
-    )
-    assert len(confirmations) == expected_confirmations
-
-
 def test_symbol_tool_empty_query_does_not_return_unrelated_code(tmp_path):
     from fedotllm.agents.evolve.discovery.research_tools import symbol_runtime
 
@@ -933,40 +852,6 @@ def test_symbol_tool_empty_query_does_not_return_unrelated_code(tmp_path):
     output = symbol_runtime(tmp_path, "")
     assert "empty symbol query" in output
     assert "Unrelated" not in output
-
-
-def test_controller_correctness_replay_uses_only_crashes_that_reached_lead():
-    from fedotllm.agents.evolve.controller.campaign import (
-        _controller_crashes_for_lead,
-    )
-
-    lead = MatchSite("execution", "fedot/core/target.py", 10)
-    stock = {
-        "trace_hit": ScoreResult(
-            "trace_hit",
-            "crash",
-            0.5,
-            traceback='File "/checkout/fedot/core/target.py", line 10',
-        ),
-        "coverage_hit": ScoreResult(
-            "coverage_hit",
-            "crash",
-            0.5,
-            coverage=({"file_path": "fedot/core/target.py", "line": 4},),
-        ),
-        "unrelated": ScoreResult(
-            "unrelated",
-            "crash",
-            0.5,
-            traceback='File "/checkout/fedot/core/other.py", line 10',
-        ),
-        "healthy": ScoreResult("healthy", "ok", 0.8),
-    }
-
-    assert _controller_crashes_for_lead(stock, lead) == (
-        "trace_hit",
-        "coverage_hit",
-    )
 
 
 def test_scout_symbol_alias_retrieves_requested_class(tmp_path):
@@ -1071,25 +956,3 @@ def test_stage_clients_preserve_explicit_reasoning_output_budget(monkeypatch):
     scout.completion_params["max_tokens"] = 123
     assert fixer.completion_params["max_tokens"] == 8000
     assert config.llm.completion_params["max_tokens"] == 8000
-
-
-def test_runtime_context_preserves_training_rows_and_transformed_shape():
-    from fedotllm.agents.evolve.controller.feedback import _runtime_operation_evidence
-
-    row = {
-        "operation": "lagged",
-        "implementation": "LaggedImplementation",
-        "stage": "fit",
-        "input": {"features_shape": [2000], "active_width": 1},
-        "output": {
-            "features_shape": [2000],
-            "predict_shape": [1880, 97],
-            "active_width": 97,
-        },
-    }
-    context = _runtime_operation_evidence(
-        (row,), symbol="LaggedImplementation.transform"
-    )
-    assert "shape=[2000]->[1880, 97]" in context
-    assert "width=1->97" in context
-    assert "target" not in context

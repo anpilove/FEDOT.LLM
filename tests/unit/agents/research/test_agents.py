@@ -1116,3 +1116,1055 @@ def test_multisite_fit_and_predict_keep_hash_inside_strings(tmp_path, invalid):
     namespace = {}
     exec(target.read_text(), namespace)
     assert namespace["predict"](namespace["fit"]()) == 2
+
+
+def test_scout_can_open_code_before_any_dataset_or_dev_measurement(tmp_path):
+    from fedotllm.agents.evolve.research.agents import discover_site
+
+    (tmp_path / "fedot").mkdir()
+    (tmp_path / "fedot/search.py").write_text("def search():\n    return []\n")
+    client, prompts = scripted_client(
+        {"action": "open", "file_path": "fedot/search.py", "line": 1}
+    )
+    path, line, trace = discover_site(client, tmp_path, None, [], 1)
+    assert (path, line) == ("fedot/search.py", 1)
+    rendered = json.dumps(prompts[0])
+    assert "not_measured" in rendered
+    assert "No dataset roster has been selected" in rendered
+
+
+def test_preliminary_hypothesis_is_bound_to_code_and_never_claims_measurement(tmp_path):
+    from fedotllm.agents.evolve.research import agents
+
+    (tmp_path / "fedot").mkdir()
+    (tmp_path / "fedot/search.py").write_text("def search():\n    return []\n")
+    response = dict(
+        observation="code observation",
+        hypothesis="test hypothesis",
+        mechanism="test mechanism",
+        conditions=["test condition"],
+        intervention="test intervention",
+        expected_effect="predicted effect",
+        alternative="noise",
+        falsification="no effect",
+        scope_recommendation=["classification"],
+        revision_intents=["implement", "refine"],
+        implementation_cost="one module",
+        validation_cost="paired short searches",
+    )
+    client, prompts = scripted_client(response)
+    context = agents.collect_source_context(tmp_path, "fedot/search.py", line=1)
+    result = agents.propose_unmeasured(
+        inference=client, source_context=context, prior_hypotheses=[]
+    )
+    assert result["status"] == "not_measured"
+    assert result["hypothesis"]["mechanism"] == "test mechanism"
+    assert result["source_hash"]
+    assert result["source_context"] == json.loads(context)
+    assert "No measurements" in json.dumps(prompts[0])
+
+
+def test_code_discovery_saves_hypotheses_and_refuses_blind_paid_replay(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    (tmp_path / "source/fedot").mkdir(parents=True)
+    (tmp_path / "source/fedot/search.py").write_text("def search():\n    return []\n")
+    proposal = dict(
+        observation="observation",
+        hypothesis="quality hypothesis",
+        mechanism="mechanism",
+        conditions=["condition"],
+        intervention="intervention",
+        expected_effect="quality gain prediction",
+        alternative="noise",
+        falsification="no gain",
+        scope_recommendation=["classification"],
+        revision_intents=["implement", "refine"],
+        implementation_cost="one file",
+        validation_cost="paired fits",
+    )
+    client, prompts = _discovery_transport(
+        monkeypatch,
+        [dict(action="open", file_path="fedot/search.py", line=1), proposal],
+    )
+    output = tmp_path / "discovery"
+    report = discover_hypotheses(
+        source=tmp_path / "source",
+        workspace=output,
+        inference=client,
+        count=1,
+        max_queries=4,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    assert report["status"] == "not_measured" and report["saved"] == 1
+    assert (
+        json.loads((output / "hypothesis-1.json").read_text())["hypothesis"] == proposal
+    )
+    assert (output / "model-responses.jsonl").is_file()
+    with pytest.raises(FileExistsError):
+        discover_hypotheses(
+            source=tmp_path / "source",
+            workspace=output,
+            inference=client,
+            count=1,
+            max_queries=4,
+            max_cost_usd=1,
+            memory_root=tmp_path / "memory",
+        )
+
+
+def test_hypothesis_memory_survives_new_instance_and_rejects_exact_reworded_case(
+    tmp_path,
+):
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    record = {
+        "status": "not_measured",
+        "source_hash": "a" * 64,
+        "source_context": {"opened_site": {"file_path": "fedot/encoder.py", "line": 1}},
+        "hypothesis": {
+            "hypothesis": "fix encoding",
+            "mechanism": "Stable category codes",
+            "intervention": "Do not mutate trained classes",
+        },
+    }
+    first = HypothesisMemory(tmp_path / "memory")
+    identity, inserted = first.remember(record)
+    assert inserted
+    record["source_hash"] = "b" * 64
+    record["hypothesis"]["mechanism"] = " stable   CATEGORY codes "
+    second = HypothesisMemory(tmp_path / "memory")
+    assert second.remember(record) == (identity, False)
+    context = second.context()
+    assert len(context) == 1 and context[0]["id"] == identity
+    assert context[0]["mechanism"] == "Stable category codes"
+    assert "source_context" not in context[0]
+    second.record_dev_review(
+        identity,
+        {
+            "scope": "mechanism",
+            "status": "refuted",
+            "reason": "premise absent in source",
+        },
+    )
+    assert (
+        HypothesisMemory(tmp_path / "memory").context()[0]["dev_review"]["status"]
+        == "refuted"
+    )
+    with pytest.raises(ValueError, match="FINAL"):
+        second.record_dev_review(
+            identity,
+            {"scope": "final", "status": "supported", "reason": "closed result"},
+        )
+    with pytest.raises(ValueError, match="unmeasured"):
+        second.remember(record | {"status": "confirmed_final"})
+
+
+def test_scout_does_not_count_semantic_repeat_as_new_hypothesis(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+    from fedotllm.agents.evolve.research import agents
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source = tmp_path / "source"
+    (source / "fedot").mkdir(parents=True)
+    (source / "fedot/search.py").write_text("def search():\n    return []\n")
+    context = json.loads(
+        agents.collect_source_context(source, "fedot/search.py", line=1)
+    )
+    original = dict(
+        observation="observed code",
+        hypothesis="stable codes",
+        mechanism="preserve trained mappings",
+        conditions=["condition"],
+        intervention="freeze classes",
+        expected_effect="quality",
+        alternative="noise",
+        falsification="no gain",
+        scope_recommendation=["classification"],
+        revision_intents=["implement", "refine"],
+        implementation_cost="one file",
+        validation_cost="paired fits",
+    )
+    memory = HypothesisMemory(tmp_path / "memory")
+    identity, _ = memory.remember(
+        {
+            "status": "not_measured",
+            "source_hash": context["opened_site"]["source_hash"],
+            "source_context": context,
+            "hypothesis": original,
+        }
+    )
+    duplicate = original | {
+        "mechanism": "keep fitted IDs stable",
+        "intervention": "do not reorder class IDs",
+    }
+    novel = original | {
+        "mechanism": "different causal mechanism",
+        "intervention": "different code change",
+    }
+    open_site = dict(action="open", file_path="fedot/search.py", line=1)
+    client, _ = _discovery_transport(
+        monkeypatch,
+        [
+            open_site,
+            duplicate,
+            {"decision": "duplicate", "duplicate_of": identity, "reason": "same cause"},
+            open_site,
+            novel,
+            {"decision": "novel", "duplicate_of": None, "reason": "different cause"},
+        ],
+    )
+    output = tmp_path / "run"
+    report = discover_hypotheses(
+        source=source,
+        workspace=output,
+        inference=client,
+        count=1,
+        max_queries=8,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    assert (
+        report["hypotheses"][0]["hypothesis"]["mechanism"]
+        == "different causal mechanism"
+    )
+    assert (output / "duplicate-1.json").is_file()
+    assert len(HypothesisMemory(tmp_path / "memory").context()) == 2
+
+
+def _discovery_transport(monkeypatch, answers):
+    from types import SimpleNamespace
+    from fedotllm import llm
+
+    client = AIInference(
+        LLMConfig(
+            api_key="test", provider="openrouter", model_name="z-ai/glm-5.3-flash"
+        )
+    )
+    prompts = []
+    iterator = None if callable(answers) else iter(answers)
+
+    def transport(messages, params):
+        prompts.append(messages)
+        item = answers(messages) if callable(answers) else next(iterator)
+        if isinstance(item, BaseException):
+            raise item
+        return SimpleNamespace(
+            id=f"response-{len(prompts)}",
+            usage={"cost": 0.000001},
+            _hidden_params={},
+            choices=[
+                SimpleNamespace(message=SimpleNamespace(content=json.dumps(item)))
+            ],
+        )
+
+    monkeypatch.setattr(llm, "completion_with_timeout", transport)
+    return client, prompts
+
+
+def _discovery_case(tmp_path):
+    from fedotllm.agents.evolve.research import agents
+
+    source = tmp_path / "source"
+    (source / "fedot").mkdir(parents=True)
+    (source / "fedot/search.py").write_text("def search():\n    return []\n")
+    context = json.loads(
+        agents.collect_source_context(source, "fedot/search.py", line=1)
+    )
+    proposal = dict(
+        observation="observation",
+        hypothesis="quality hypothesis",
+        mechanism="mechanism",
+        conditions=["condition"],
+        intervention="intervention",
+        expected_effect="quality prediction",
+        alternative="noise",
+        falsification="no gain",
+        scope_recommendation=["classification"],
+        revision_intents=["implement", "refine"],
+        implementation_cost="coordinated code",
+        validation_cost="paired fits",
+    )
+    return (
+        source,
+        context,
+        proposal,
+        dict(action="open", file_path="fedot/search.py", line=1),
+    )
+
+
+def _broad_direction():
+    return {
+        "direction": "change the search decision procedure",
+        "procedure": "pipeline_search",
+        "mechanism": "adapt resource allocation using observed candidate learning progress",
+        "code_queries": ["search candidate evaluation"],
+        "validation_strategy": "equal-budget paired quality",
+    }
+
+
+def _scope_review(decision="mechanism_level"):
+    return {
+        "decision": decision,
+        "is_only_contract_repair": False,
+        "causal_reason": "changes the search selection procedure"
+        if decision == "mechanism_level"
+        else "only a local row or value correction",
+        "code_targets": [{"file_path": "fedot/search.py", "line": 1}],
+    }
+
+
+def test_broad_discovery_rejects_local_scope_remembers_it_and_accepts_one_file_mechanism(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    source, context, proposal, opened = _discovery_case(tmp_path)
+    seed = proposal | {
+        "hypothesis": "PRIVATE_ANCHOR_OLD_NAN_PATCH",
+        "mechanism": "old NaN local repair",
+        "intervention": "old scalar substitution",
+    }
+    memory = HypothesisMemory(tmp_path / "memory")
+    memory.remember(
+        {
+            "status": "not_measured",
+            "source_hash": context["opened_site"]["source_hash"],
+            "source_context": context,
+            "hypothesis": seed,
+        }
+    )
+    local = proposal | {
+        "hypothesis": "local row mask correction",
+        "mechanism": "align one stored snapshot",
+        "intervention": "apply a missing mask",
+    }
+    mechanism = proposal | {
+        "hypothesis": "adaptive search allocation",
+        "mechanism": "allocate search effort according to candidate learning progress",
+        "intervention": "change the resource allocation and selection procedure",
+    }
+    novel = {
+        "decision": "novel",
+        "duplicate_of": None,
+        "reason": "different causal idea",
+    }
+    proposed = 0
+
+    def answer(messages):
+        nonlocal proposed
+        text = str(messages)
+        if "BroadResearchDirection" in text:
+            return _broad_direction()
+        if "NavigationStep" in text:
+            return opened
+        if "PreliminaryHypothesisResponse" in text:
+            proposed += 1
+            return local if proposed == 1 else mechanism
+        if "BroadScopeReview" in text:
+            return _scope_review("local" if proposed == 1 else "mechanism_level")
+        if "HypothesisNoveltyResponse" in text:
+            return novel
+        raise AssertionError("unexpected model stage")
+
+    client, prompts = _discovery_transport(monkeypatch, answer)
+    result = discover_hypotheses(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=15,
+        max_cost_usd=2,
+        memory_root=tmp_path / "memory",
+        scope="broad",
+    )
+    assert result["saved"] == 1 and result["hypotheses"][0]["hypothesis"] == mechanism
+    assert (tmp_path / "run/rejected-for-broad-1.json").is_file()
+    cards = memory.context()
+    assert len(cards) == 3 and cards[1]["scope_review"]["decision"] == "local"
+    assert "PRIVATE_ANCHOR_OLD_NAN_PATCH" not in str(prompts[0])
+    assert "PRIVATE_ANCHOR_OLD_NAN_PATCH" in str(prompts[4])
+    assert result["hypotheses"][0]["source_context"]["related_sites"] == []
+    planned = json.loads((tmp_path / "run/attempt-1-plan.json").read_text())["inputs"]
+    assert (
+        planned["initial_plan"] == _broad_direction() and "planning_summary" in planned
+    )
+    assert "PRIVATE_ANCHOR_OLD_NAN_PATCH" not in json.dumps(planned["planning_summary"])
+
+
+def test_broad_scope_paid_review_reopens_without_repayment(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.research import budget, development_run
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(
+        monkeypatch, [_broad_direction(), opened, proposal, _scope_review()]
+    )
+    original = budget.BudgetLedger.publish_provider_response
+    interrupted = False
+
+    def publish(self, *args, **kwargs):
+        nonlocal interrupted
+        original(self, *args, **kwargs)
+        if len(prompts) == 4 and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("after paid independent scope review")
+
+    monkeypatch.setattr(budget.BudgetLedger, "publish_provider_response", publish)
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=6,
+        max_cost_usd=2,
+        memory_root=tmp_path / "memory",
+        scope="broad",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        development_run.discover_hypotheses(**args)
+    result = development_run.discover_hypotheses(**args, resume=True)
+    assert (
+        len(prompts) == 4
+        and result["budget"]["spent"]["requests"] == 4
+        and result["saved"] == 1
+    )
+    assert result["hypotheses"][0]["scope_review"]["decision"] == "mechanism_level"
+
+
+def test_discovery_canonicalizes_observed_opened_module_repeated_in_related(tmp_path):
+    from fedotllm.agents.evolve.research import agents
+
+    source = tmp_path / "source"
+    primary = "fedot/core/operations/evaluation/operation_implementations/models/boostings_implementations.py"
+    related = "fedot/core/operations/evaluation/operation_implementations/implementation_interfaces.py"
+    for path in (primary, related):
+        target = source / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("value = 1\n" * 40)
+    client, _ = scripted_client(
+        {
+            "action": "open",
+            "file_path": primary,
+            "line": 34,
+            "related_files": [primary, related, related],
+        }
+    )
+    path, line, trace = agents.discover_site(client, source, None, [], 1)
+    assert trace[-1]["related_files"] == [related]
+    context = json.loads(
+        agents.collect_source_context(
+            source, path, line=line, related_files=[primary, related, related]
+        )
+    )
+    assert [site["file_path"] for site in context["related_sites"]] == [related]
+    from fedotllm.agents.evolve.research.protocol import FrozenSourceSite
+
+    FrozenSourceSite(**context["opened_site"]).related(context["related_sites"])
+
+
+def test_discovery_reopens_paid_raw_response_after_interruption(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.research import budget
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(
+        monkeypatch, [_broad_direction(), opened, proposal, _scope_review()]
+    )
+    original = budget.BudgetLedger.publish_provider_response
+    interrupted = False
+
+    def publish(self, *args, **kwargs):
+        nonlocal interrupted
+        original(self, *args, **kwargs)
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("after durable provider response")
+
+    monkeypatch.setattr(budget.BudgetLedger, "publish_provider_response", publish)
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=5,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+        scope="broad",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        discover_hypotheses(**args)
+    result = discover_hypotheses(**args, resume=True)
+    assert len(prompts) == 4
+    assert result["saved"] == 1 and result["budget"]["spent"]["requests"] == 4
+    assert "model families" in str(prompts)
+    with pytest.raises(ValueError, match="binding"):
+        discover_hypotheses(**(args | {"scope": "quality"}), resume=True)
+    assert len(prompts) == 4
+
+
+def test_discovery_unknown_attempt_blocks_resume_without_retry(tmp_path, monkeypatch):
+    from fedotllm.agents.evolve.research.budget import ProviderAttemptUnknown
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, _, _, _ = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(
+        monkeypatch, [RuntimeError("provider connection lost")]
+    )
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=4,
+        max_cost_usd=1,
+    )
+    with pytest.raises(ProviderAttemptUnknown):
+        discover_hypotheses(**args)
+    with pytest.raises(ProviderAttemptUnknown):
+        discover_hypotheses(**args, resume=True)
+    assert len(prompts) == 1
+    state = json.loads((tmp_path / "run/ledger/state.json").read_text())
+    assert state["reserved"]["requests"] == 1 and state["spent"]["requests"] == 0
+
+
+def test_discovery_checks_semantic_duplicates_in_oldest_memory_page(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, context, proposal, opened = _discovery_case(tmp_path)
+    memory = HypothesisMemory(tmp_path / "memory")
+    identity, _ = memory.remember(
+        {
+            "status": "not_measured",
+            "source_hash": context["opened_site"]["source_hash"],
+            "source_context": context,
+            "hypothesis": proposal,
+        }
+    )
+    for i in range(50):
+        memory.remember(
+            {
+                "status": "not_measured",
+                "source_hash": context["opened_site"]["source_hash"],
+                "source_context": context,
+                "hypothesis": proposal
+                | {"mechanism": f"unrelated{i}", "intervention": f"other{i}"},
+            }
+        )
+    duplicate = proposal | {
+        "mechanism": "paraphrase of first cause",
+        "intervention": "alternative first fix",
+    }
+    novel = proposal | {
+        "mechanism": "new global mechanism",
+        "intervention": "new global intervention",
+    }
+    client, prompts = _discovery_transport(
+        monkeypatch,
+        [
+            opened,
+            duplicate,
+            {
+                "decision": "duplicate",
+                "duplicate_of": identity,
+                "reason": "same first cause",
+            },
+            opened,
+            novel,
+            {"decision": "novel", "duplicate_of": None, "reason": "different"},
+            {"decision": "novel", "duplicate_of": None, "reason": "different"},
+        ],
+    )
+    result = discover_hypotheses(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=10,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    assert result["hypotheses"][0]["hypothesis"]["mechanism"] == "new global mechanism"
+    assert (tmp_path / "run/duplicate-1.json").is_file()
+    assert len(prompts) == 7
+
+
+def test_discovery_resumes_partial_portfolio_without_repaying_accepted_slot(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research import development_run
+
+    source, _, first, opened = _discovery_case(tmp_path)
+    second = first | {
+        "mechanism": "second cause",
+        "intervention": "second intervention",
+    }
+    client, prompts = _discovery_transport(
+        monkeypatch,
+        [
+            opened,
+            first,
+            opened,
+            second,
+            {"decision": "novel", "duplicate_of": None, "reason": "different cause"},
+        ],
+    )
+    write = development_run.write_json_atomic
+    interrupted = False
+
+    def publish(path, value):
+        nonlocal interrupted
+        write(path, value)
+        if path.name == "progress.json" and value["saved"] == 1 and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("between portfolio slots")
+
+    monkeypatch.setattr(development_run, "write_json_atomic", publish)
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=2,
+        max_queries=8,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        development_run.discover_hypotheses(**args)
+    assert len(prompts) == 2
+    report = development_run.discover_hypotheses(**args, resume=True)
+    assert report["saved"] == 2 and report["budget"]["spent"]["requests"] == 5
+    assert len(prompts) == 5
+    assert development_run.discover_hypotheses(**args, resume=True) == report
+    assert len(prompts) == 5
+
+
+def test_shared_memory_refuses_parallel_discovery_before_provider_call(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.budget import ControllerBusy, controller_lock
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(monkeypatch, [opened, proposal])
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=4,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    with controller_lock(tmp_path / "memory/discovery-controller"):
+        with pytest.raises(ControllerBusy):
+            discover_hypotheses(**args)
+    assert prompts == []
+    assert discover_hypotheses(**args, resume=True)["saved"] == 1
+
+
+@pytest.mark.parametrize("interrupt_at", ["raw", "outcome", "memory"])
+def test_discovery_resume_refuses_unreviewed_memory_appended_during_interruption(
+    tmp_path, monkeypatch, interrupt_at
+):
+    from fedotllm.agents.evolve.research import budget, development_run
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    source, context, proposal, opened = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(monkeypatch, [opened, proposal])
+    publish_raw = budget.BudgetLedger.publish_provider_response
+    publish_json = development_run.write_json_atomic
+    remember = HypothesisMemory.remember
+    interrupted = False
+
+    def raw(self, *args, **kwargs):
+        nonlocal interrupted
+        publish_raw(self, *args, **kwargs)
+        if interrupt_at == "raw" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("after paid raw response")
+
+    def write(path, value):
+        nonlocal interrupted
+        publish_json(path, value)
+        if (
+            interrupt_at == "outcome"
+            and path.name == "attempt-1-outcome.json"
+            and not interrupted
+        ):
+            interrupted = True
+            raise KeyboardInterrupt("after checked outcome")
+
+    def save(self, record):
+        nonlocal interrupted
+        result = remember(self, record)
+        if interrupt_at == "memory" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("after own idempotent publication")
+        return result
+
+    monkeypatch.setattr(budget.BudgetLedger, "publish_provider_response", raw)
+    monkeypatch.setattr(development_run, "write_json_atomic", write)
+    monkeypatch.setattr(HypothesisMemory, "remember", save)
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=5,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        development_run.discover_hypotheses(**args)
+    before = len(prompts)
+    other = proposal | {
+        "mechanism": "paraphrase published by another Scout",
+        "intervention": "same intervention expressed differently",
+    }
+    HypothesisMemory(tmp_path / "memory").remember(
+        {
+            "status": "not_measured",
+            "source_hash": context["opened_site"]["source_hash"],
+            "source_context": context,
+            "hypothesis": other,
+            "run_ref": "other-run",
+            "discovery_attempt": 1,
+        }
+    )
+    with pytest.raises(ValueError, match="unreviewed"):
+        development_run.discover_hypotheses(**args, resume=True)
+    assert len(prompts) == before
+    assert not (tmp_path / "run/hypothesis-1.json").exists()
+    assert len(HypothesisMemory(tmp_path / "memory").context()) == (
+        2 if interrupt_at == "memory" else 1
+    )
+
+
+def test_discovery_resume_accepts_only_its_own_crash_publication_without_repaying(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    client, prompts = _discovery_transport(monkeypatch, [opened, proposal])
+    remember = HypothesisMemory.remember
+    interrupted = False
+
+    def publish(self, record):
+        nonlocal interrupted
+        result = remember(self, record)
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt("after own memory publication")
+        return result
+
+    monkeypatch.setattr(HypothesisMemory, "remember", publish)
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=5,
+        max_cost_usd=1,
+        memory_root=tmp_path / "memory",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        discover_hypotheses(**args)
+    result = discover_hypotheses(**args, resume=True)
+    assert result["saved"] == 1 and result["budget"]["spent"]["requests"] == 2
+    assert (
+        len(prompts) == 2 and len(HypothesisMemory(tmp_path / "memory").context()) == 1
+    )
+
+
+def test_discovery_keeps_portfolio_after_navigation_exhausts_correction_turns(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    invalid = opened | {"file_path": "fedot/missing.py"}
+    client, prompts = _discovery_transport(
+        monkeypatch, [invalid] * 4 + [opened, proposal]
+    )
+    result = discover_hypotheses(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=10,
+        max_cost_usd=2,
+    )
+    assert result["saved"] == 1 and result["budget"]["spent"]["requests"] == 6
+    assert (tmp_path / "run/navigation-rejected-1.json").is_file()
+    assert len(prompts) == 6
+
+
+def test_broad_api_defaults_to_shared_memory_and_does_not_count_repeated_mechanism(
+    tmp_path, monkeypatch
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    source, _, first, opened = _discovery_case(tmp_path)
+    duplicate = first | {
+        "mechanism": "same causal mechanism in other words",
+        "intervention": "equivalent change expressed differently",
+    }
+    second = first | {
+        "mechanism": "a distinct learning procedure",
+        "intervention": "a distinct candidate selection rule",
+    }
+    first_id = HypothesisMemory._identity(
+        {"status": "not_measured", "hypothesis": first}
+    )
+    client, prompts = _discovery_transport(
+        monkeypatch,
+        [
+            _broad_direction(),
+            opened,
+            first,
+            _scope_review(),
+            _broad_direction(),
+            opened,
+            duplicate,
+            _scope_review(),
+            {
+                "decision": "duplicate",
+                "duplicate_of": first_id,
+                "reason": "same first mechanism",
+            },
+            _broad_direction(),
+            opened,
+            second,
+            _scope_review(),
+            {
+                "decision": "novel",
+                "duplicate_of": None,
+                "reason": "different procedure",
+            },
+        ],
+    )
+    args = dict(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=2,
+        max_queries=20,
+        max_cost_usd=2,
+        scope="broad",
+    )
+    result = discover_hypotheses(**args)
+    assert [row["hypothesis"]["mechanism"] for row in result["hypotheses"]] == [
+        first["mechanism"],
+        second["mechanism"],
+    ]
+    assert (tmp_path / "run/duplicate-2.json").is_file()
+    cards = HypothesisMemory(tmp_path / "hypothesis-memory").context()
+    assert len(cards) == 2 and cards[0]["id"] == first_id
+    assert result["budget"]["spent"]["requests"] == 14 and len(prompts) == 14
+    binding = json.loads((tmp_path / "run/discovery.json").read_text())["protocol"][
+        "binding"
+    ]
+    assert binding["memory_root"] == str(tmp_path / "hypothesis-memory")
+    assert discover_hypotheses(**args, resume=True) == result
+    assert len(prompts) == 14
+
+
+def test_broad_planning_summary_keeps_qualified_global_mechanisms_and_duplicate_feedback(
+    tmp_path,
+):
+    from fedotllm.agents.evolve.research.agents import broad_history_summary
+
+    global_card = {
+        "id": "a" * 64,
+        "file_path": "fedot/search.py",
+        "hypothesis": "GLOBAL_TITLE",
+        "mechanism": "GLOBAL_CAUSE " + "complete causal detail " * 60,
+        "intervention": "GLOBAL_INTERVENTION " + "coordinated change " * 60,
+        "scope_review": {
+            "decision": "mechanism_level",
+            "causal_reason": "procedure change",
+            "code_targets": [],
+        },
+        "dev_review": {
+            "scope": "mechanism",
+            "status": "deprioritized",
+            "reason": "later found only contract repair " + "review detail " * 60,
+        },
+    }
+    legacy = {
+        "id": "b" * 64,
+        "file_path": "fedot/encoder.py",
+        "hypothesis": "OLD_LOCAL_RAW_NAN_PROSE" * 100,
+        "mechanism": "OLD_LOCAL_RAW_DTYPE_PROSE" * 100,
+        "intervention": "OLD_LOCAL_RAW_MASK_PROSE" * 100,
+        "discovery_scope": "broad",
+    }
+    local = legacy | {
+        "id": "c" * 64,
+        "scope_review": {
+            "decision": "local",
+            "causal_reason": "local repair",
+            "code_targets": [],
+        },
+    }
+    rejections = [
+        {
+            "scope_review": {
+                "decision": "mechanism_level",
+                "causal_reason": "procedure change",
+            },
+            "novelty_reviews": [
+                {
+                    "decision": "duplicate",
+                    "duplicate_of": global_card["id"],
+                    "reason": "same accepted global mechanism",
+                },
+                {
+                    "decision": "uncertain",
+                    "duplicate_of": None,
+                    "reason": "not clearly distinct from previous direction",
+                },
+            ],
+        }
+    ]
+    summary = broad_history_summary([[global_card, legacy, local]], rejections)
+    cards = summary["qualified_global_mechanisms"]
+    assert (
+        len(cards) == 1
+        and cards[0]["id"] == global_card["id"]
+        and cards[0]["title"] == "GLOBAL_TITLE"
+    )
+    assert (
+        cards[0]["mechanism"].startswith("GLOBAL_CAUSE")
+        and len(cards[0]["mechanism"]) <= 400
+    )
+    assert (
+        cards[0]["intervention"].startswith("GLOBAL_INTERVENTION")
+        and len(cards[0]["intervention"]) <= 300
+    )
+    assert summary["recent_novelty_rejections"] == rejections[0]["novelty_reviews"]
+    assert "OLD_LOCAL_RAW" not in json.dumps(summary)
+    assert cards[0]["latest_review"]["scope"] == "mechanism"
+    assert cards[0]["latest_review"]["status"] == "deprioritized"
+    assert len(cards[0]["latest_review"]["reason"]) <= 300
+    assert global_card["scope_review"]["decision"] == "mechanism_level"
+    from fedotllm.agents.evolve.storage.hypothesis import HypothesisMemory
+
+    memory = HypothesisMemory(tmp_path / "memory")
+    original_scope = {
+        "decision": "mechanism_level",
+        "causal_reason": "original verdict",
+        "code_targets": [{"file_path": "fedot/search.py", "line": 1}],
+    }
+    identity, _ = memory.remember(
+        {
+            "status": "not_measured",
+            "source_hash": "d" * 64,
+            "source_context": {
+                "opened_site": {"file_path": "fedot/search.py", "line": 1}
+            },
+            "hypothesis": {
+                key: global_card[key]
+                for key in ("hypothesis", "mechanism", "intervention")
+            },
+            "scope_review": original_scope,
+        }
+    )
+    memory.record_dev_review(
+        identity,
+        {
+            "scope": "mechanism",
+            "status": "refuted",
+            "reason": "later source audit refuted the premise",
+        },
+    )
+    reopened = broad_history_summary(memory.context_pages(), [])[
+        "qualified_global_mechanisms"
+    ][0]
+    assert reopened["latest_review"]["status"] == "refuted"
+    first_row = json.loads(memory.path.read_text().splitlines()[0])
+    assert first_row["record"]["scope_review"] == original_scope
+    assert "is_only_contract_repair" not in first_row["record"]["scope_review"]
+
+
+@pytest.mark.parametrize(
+    "repair_flag,expected_decision", [(True, "local"), (None, "uncertain")]
+)
+def test_broad_vetoes_contract_repair_even_when_scope_model_calls_it_mechanism(
+    tmp_path, monkeypatch, repair_flag, expected_decision
+):
+    from fedotllm.agents.evolve.research.development_run import discover_hypotheses
+
+    source, _, proposal, opened = _discovery_case(tmp_path)
+    (source / "fedot/search.py").write_text(
+        "def boosting_mutation(nodes, operation_ids):\n    return [n for n in nodes if str(n) in operation_ids]\n\ndef search(candidates):\n    return candidates[0]\n"
+    )
+    repair = proposal | {
+        "hypothesis": "correct intended boosting wiring",
+        "mechanism": "restore existing intended mutation contract",
+        "intervention": "compare node.operation.operation_type to operation IDs instead of str(node) so intended boosting wiring actually runs",
+    }
+    policy = proposal | {
+        "hypothesis": "alternative candidate allocation",
+        "mechanism": "change learning budget allocation policy",
+        "intervention": "introduce a distinct progress-dependent candidate allocation procedure",
+    }
+    proposed = 0
+
+    def answer(messages):
+        nonlocal proposed
+        text = str(messages)
+        if "BroadResearchDirection" in text:
+            return _broad_direction()
+        if "NavigationStep" in text:
+            return opened
+        if "PreliminaryHypothesisResponse" in text:
+            proposed += 1
+            return repair if proposed == 1 else policy
+        if "BroadScopeReview" in text:
+            review = _scope_review()
+            if "is_only_contract_repair" in text:
+                review["is_only_contract_repair"] = (
+                    repair_flag if proposed == 1 else False
+                )
+                if proposed > 1:
+                    review["code_targets"] = [
+                        {"file_path": "fedot/search.py", "line": 4}
+                    ]
+            else:
+                review.pop("is_only_contract_repair", None)
+            return review
+        if "HypothesisNoveltyResponse" in text:
+            return {
+                "decision": "novel",
+                "duplicate_of": None,
+                "reason": "distinct candidate mechanism",
+            }
+        raise AssertionError("unexpected model stage")
+
+    client, _ = _discovery_transport(monkeypatch, answer)
+    result = discover_hypotheses(
+        source=source,
+        workspace=tmp_path / "run",
+        inference=client,
+        count=1,
+        max_queries=15,
+        max_cost_usd=2,
+        memory_root=tmp_path / "memory",
+        scope="broad",
+    )
+    assert result["hypotheses"][0]["hypothesis"] == policy
+    rejected = json.loads((tmp_path / "run/rejected-for-broad-1.json").read_text())
+    assert rejected["scope_review"]["decision"] == expected_decision
+    assert rejected["scope_review"]["is_only_contract_repair"] is repair_flag
+    assert result["hypotheses"][0]["source_context"]["related_sites"] == []

@@ -530,3 +530,35 @@ def _call_name(node: ast.Call) -> str:
     if isinstance(func, ast.Attribute):
         return func.attr
     return ""
+
+
+def repository_overview(checkout: Path) -> list[dict]:
+    """List every indexed runtime module, with a compact public-symbol sample.
+
+    This view is for choosing a research direction before code navigation; it
+    must not collapse to the first twenty symbols of one implementation area.
+    The sample bounds context only, never which modules can be opened or edited.
+    """
+    modules: dict[str, list[Symbol]] = {}
+    for symbol in iter_symbols(checkout):
+        modules.setdefault(symbol.file_path, []).append(symbol)
+    result = []
+    for filename, symbols in sorted(modules.items()):
+        public = [item for item in symbols if not item.name.startswith("_")]
+        sample = sorted(public, key=lambda item: (item.kind != "class", item.line))[:8]
+        result.append(
+            {
+                "file_path": filename,
+                "area": str(Path(filename).parent),
+                "symbol_count": len(symbols),
+                "symbols": [
+                    dict(
+                        name=(item.parent + "." if item.parent else "") + item.name,
+                        kind=item.kind,
+                        line=item.line,
+                    )
+                    for item in sample
+                ],
+            }
+        )
+    return result

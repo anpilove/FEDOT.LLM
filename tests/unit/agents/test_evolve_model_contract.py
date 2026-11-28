@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from fedotllm.agents.evolve.controller.campaign import run_once
-
 from fedotllm.agents.evolve.model_contract import (
     KNOWN_MODEL_STAGES,
     REQUIRED_MODEL_NAME,
@@ -69,8 +67,7 @@ def test_model_contract_rejects_wrong_model_with_stage_diagnostic():
 
     assert payload["ok"] is False
     assert payload["diagnostics"] == [
-        "scout: model_name must be 'z-ai/glm-5.3-flash', got "
-        "'openai/gpt-5-mini'"
+        "scout: model_name must be 'z-ai/glm-5.3-flash', got 'openai/gpt-5-mini'"
     ]
     assert payload["stages"]["scout"]["qualified_model"] == (
         "openrouter/openai/gpt-5-mini"
@@ -93,8 +90,7 @@ def test_model_contract_rejects_configured_fallbacks_for_each_stage():
         "anthropic/claude",
     ]
     assert payload["diagnostics"] == [
-        "scout: fallback_models must be empty, got "
-        "openai/gpt-5-mini, anthropic/claude"
+        "scout: fallback_models must be empty, got openai/gpt-5-mini, anthropic/claude"
     ]
 
 
@@ -128,38 +124,3 @@ def test_model_contract_treats_config_without_model_name_as_real_and_invalid():
     assert payload["diagnostics"] == [
         "scout: model_name must be 'z-ai/glm-5.3-flash', got ''"
     ]
-
-
-def test_campaign_stops_before_any_request_when_model_contract_is_invalid(tmp_path):
-    source = tmp_path / "source"
-    (source / "fedot").mkdir(parents=True)
-    (source / "fedot/__init__.py").write_text("", encoding="utf-8")
-
-    class Client:
-        def __init__(self):
-            self.config = SimpleNamespace(
-                provider="openrouter",
-                model_name="openai/gpt-5-mini",
-                fallback_models="",
-            )
-            self.calls = 0
-
-        def create(self, *_args, **_kwargs):
-            self.calls += 1
-            raise AssertionError("model request must not start")
-
-    client = Client()
-    workspace = tmp_path / "work"
-    decision = run_once(
-        checkout=source,
-        scout_inference=client,
-        verifier_inference=client,
-        fixer_inference=client,
-        workspace=workspace,
-    )
-
-    assert decision.infrastructure_error is True
-    assert decision.reason.startswith("model_contract_invalid:")
-    assert client.calls == 0
-    artifact = json.loads((workspace / "model_contract.json").read_text())
-    assert artifact["ok"] is False

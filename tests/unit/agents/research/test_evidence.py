@@ -2088,3 +2088,40 @@ def test_timeout_without_a_reaped_child_remains_unknown(compact_store, monkeypat
     assert amounts["reserved"]["sides"] == 1
     assert amounts["spent"]["sides"] == 0
     assert store.checked_dev_baseline_results() == ()
+
+
+def test_status_reads_admitted_witness_without_prepared_data_or_native_runtime(
+    tmp_path, laboratory, monkeypatch, capsys
+):
+    from fedotllm.agents.evolve.__main__ import main
+
+    store, identity, paths = profile_attempt(tmp_path, laboratory)
+    store.record_side(identity, paths["worker_result_path"])
+    protocol = store.protocol
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("read-only status must not rebuild physical proof")
+
+    monkeypatch.setattr(evidence.EvidenceStore, "_physical", forbidden)
+    for key in ("worker_log_path", "worker_spec_path", "worker_result_path"):
+        Path(paths[key]).unlink()
+    for binding in protocol.datasets:
+        binding.manifest_path.unlink(missing_ok=True)
+    args = [
+        "--protocol",
+        str(protocol.origin_path),
+        "--workspace",
+        str(store.workspace),
+        "--control-root",
+        str(store.control_root),
+    ]
+    assert main(["status", *args]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["recorded_sides"]["dev"] == result["measured_sides"]["dev"] == 1
+    assert result["evidence_scope"] == "recorded_witnesses"
+    assert main(["report", *args]) == 4
+    capsys.readouterr()
+    with store._change() as state:
+        state["witnesses"][identity.hash]["receipt"]["metric"] += 0.1
+    assert main(["status", *args]) == 4
+    assert "stored worker witness conflicts" in capsys.readouterr().err

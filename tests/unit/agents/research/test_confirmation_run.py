@@ -68,9 +68,8 @@ def sealed(campaign):
 
 @pytest.mark.parametrize("interrupt_at", [1, 6])
 def test_confirm_runs_selection_and_final_once_then_revalidates_proof(
-    sealed, monkeypatch, capsys, interrupt_at
+    sealed, monkeypatch, interrupt_at
 ):
-    from fedotllm.agents.evolve.__main__ import main
     from fedotllm.agents.evolve.research.confirmation_run import run_confirmation
 
     store, ledger, _, _ = sealed
@@ -124,24 +123,7 @@ def test_confirm_runs_selection_and_final_once_then_revalidates_proof(
     paid = ledger.snapshot()
     assert paid["physical_starts"] == starts + 18
     assert all(t["state"] == "complete" for t in paid["tickets"].values())
-    capsys.readouterr()
-    assert (
-        main(
-            [
-                "research",
-                "confirm",
-                "--apply",
-                "--protocol",
-                str(protocol.origin_path),
-                "--workspace",
-                str(store.workspace),
-                "--control-root",
-                str(store.control_root),
-            ]
-        )
-        == 0
-    )
-    assert json.loads(capsys.readouterr().out) == first.to_dict()
+    assert confirm().to_dict() == first.to_dict()
     assert ledger.snapshot() == paid
     store.load_pairs("final", "r1")[0].patch.worker_log_path.write_text("changed")
     with pytest.raises(ValueError):

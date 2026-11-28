@@ -71,6 +71,125 @@ def edit_list(candidate: PatchCandidate) -> list[PatchEdit]:
     ]
 
 
+_UNIFIED_HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
+_GIT_INDEX = re.compile(r"index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?")
+
+
+def _unified_path(raw, *, old):
+    prefixes = ("a/", "stock/") if old else ("b/", "patched/")
+    for prefix in prefixes:
+        if raw.startswith(prefix):
+            raw = raw.removeprefix(prefix)
+            break
+    path = Path(raw)
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or not path.parts
+        or path.parts[0] != "fedot"
+    ):
+        raise ValueError(f"unsupported unified diff file path: {raw}")
+    return path
+
+
+def parse_unified_hunks(
+    patch_text: str, *, source: Path | None = None
+) -> list[PatchEdit]:
+    """Validate each hunk of an in-place FEDOT diff and convert it to SEARCH/REPLACE."""
+    if "\r" in patch_text or not patch_text.endswith("\n"):
+        raise ValueError("unified diff requires UTF-8 lines terminated by LF")
+    lines = patch_text.split("\n")
+    while lines and not lines[-1]:
+        lines.pop()
+    if not lines:
+        raise ValueError("empty unified diff")
+    edits = []
+    paths = set()
+    cursor = 0
+    while cursor < len(lines):
+        git_paths = None
+        if lines[cursor].startswith("diff --git "):
+            git_paths = lines[cursor][len("diff --git ") :].split(" ")
+            cursor += 1
+            if cursor < len(lines) and _GIT_INDEX.fullmatch(lines[cursor]):
+                cursor += 1
+        if (
+            cursor + 1 >= len(lines)
+            or not lines[cursor].startswith("--- ")
+            or not lines[cursor + 1].startswith("+++ ")
+        ):
+            raise ValueError("expected both unified diff file paths")
+        old_path = _unified_path(lines[cursor][4:], old=True)
+        new_path = _unified_path(lines[cursor + 1][4:], old=False)
+        if old_path != new_path or (
+            git_paths is not None
+            and (
+                len(git_paths) != 2
+                or _unified_path(git_paths[0], old=True) != old_path
+                or _unified_path(git_paths[1], old=False) != new_path
+            )
+        ):
+            raise ValueError("unified diff file paths differ")
+        if old_path in paths:
+            raise ValueError(f"repeated unified diff file path: {old_path}")
+        paths.add(old_path)
+        cursor += 2
+        if cursor >= len(lines) or not lines[cursor].startswith("@@"):
+            raise ValueError(f"unified diff file has no hunks: {old_path}")
+        source_lines = None
+        if source is not None:
+            target = source / old_path
+            if target != target.resolve() or not target.is_file():
+                raise ValueError(
+                    f"unified diff file path is unavailable or redirected: {target}"
+                )
+            source_lines = target.read_bytes().decode("utf-8").splitlines(keepends=True)
+        previous_end = offset = 0
+        while cursor < len(lines) and lines[cursor].startswith("@@"):
+            header = _UNIFIED_HUNK.fullmatch(lines[cursor])
+            if header is None:
+                raise ValueError(f"malformed unified diff hunk: {lines[cursor]}")
+            old_start, old_size, new_start, new_size = (
+                int(value or 1) for value in header.groups()
+            )
+            if old_size == 0:
+                raise ValueError(f"unsupported contextless insertion: {old_path}")
+            old_index = old_start - 1
+            new_index = new_start - bool(new_size)
+            if old_index < previous_end or new_index != old_index + offset:
+                raise ValueError(f"inconsistent unified diff hunk location: {old_path}")
+            cursor += 1
+            before, after = [], []
+            while len(before) < old_size or len(after) < new_size:
+                if cursor >= len(lines) or lines[cursor][:1] not in {" ", "+", "-"}:
+                    raise ValueError(
+                        f"malformed or unsupported unified diff body: {old_path}"
+                    )
+                prefix, body = lines[cursor][0], lines[cursor][1:] + "\n"
+                if prefix != "+":
+                    before.append(body)
+                if prefix != "-":
+                    after.append(body)
+                if len(before) > old_size or len(after) > new_size:
+                    raise ValueError(f"unified diff hunk length mismatch: {old_path}")
+                cursor += 1
+            previous_end = old_index + old_size
+            offset += new_size - old_size
+            if (
+                source_lines is not None
+                and source_lines[old_index:previous_end] != before
+            ):
+                raise ValueError(
+                    f"unified diff does not match source at its declared lines: {old_path}:{old_start}"
+                )
+            if before == after:
+                raise ValueError(f"unified diff hunk has no change: {old_path}")
+            edits.append(
+                PatchEdit(old_path.as_posix(), "".join(before), "".join(after))
+            )
+    return edits
+
+
 def apply_patch(
     checkout: Path,
     candidate: PatchCandidate,

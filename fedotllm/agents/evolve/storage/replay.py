@@ -698,12 +698,38 @@ def _probe_only_rejection(row: dict) -> bool:
     )
 
 
+def cheap_screen_not_quality_verdict(
+    *,
+    probe_status: str = "",
+    reason: str = "",
+    target_delta: object = None,
+    stage: str = "",
+) -> bool:
+    """Toy 100-tree / bit-identical δ=0 / probe ``no_change`` never judge hour Fedot.
+
+    Hour-long ``stage="quality"`` scores remain the only quality verdict.
+    """
+
+    if str(stage or "") == "quality":
+        return False
+    status = str(probe_status or "")
+    why = str(reason or "")
+    if status == "no_change" or why in {
+        "behavior_probe_no_change",
+        "no_affected_metric_signal",
+        "technically_valid",
+    }:
+        return True
+    if why.startswith("target_delta"):
+        try:
+            return target_delta is not None and abs(float(target_delta)) <= 1e-12
+        except (TypeError, ValueError):
+            return "0.0000" in why
+    return False
+
+
 def _cheap_screen_not_quality_verdict(row: dict) -> bool:
     """Historical toy δ=0 / probe no_change must stay hour-queue eligible."""
-
-    from fedotllm.agents.evolve.controller.quality_queue import (
-        cheap_screen_not_quality_verdict,
-    )
 
     probe = (
         row.get("behavior_probe") if isinstance(row.get("behavior_probe"), dict) else {}

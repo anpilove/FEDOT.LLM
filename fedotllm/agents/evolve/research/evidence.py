@@ -1582,6 +1582,9 @@ class EvidenceStore:
         }:
             raise ValueError("invalid receipt query origin")
         state = self._db.read()
+        return self._checked_receipts(state, role, revision_id)
+
+    def _checked_receipts(self, state, role, revision_id=None):
         if revision_id is not None:
             return self._checked(state, role, revision_id)
         return tuple(
@@ -1589,6 +1592,219 @@ class EvidenceStore:
             for revision in ("r0", *sorted(state["revisions"]))
             for r in self._checked(state, role, revision)
         )
+
+    def _recorded_receipts(self, state):
+        """Check witnessed identities and parent attestations from saved journal records."""
+        receipts = {}
+        for key, witness in state["witnesses"].items():
+            plan = state["plans"][key]
+            completion = state["completions"][key]
+            raw = witness["receipt"]
+            identity = ExperimentIdentity(**raw["identity"])
+            binding = self._check_identity(state, identity)
+            self._active(state, identity)
+            paths = plan["paths"]
+            hashes = completion["artifact_sha256"]
+            parent = (
+                completion.get("parent_timeout") or completion.get("parent_exit")
+                if raw.get("result_origin") == "native_parent"
+                else None
+            )
+            result_path, result_hash = (
+                (parent["manifest_path"], parent["manifest_sha256"])
+                if parent
+                else (paths["worker_result_path"], hashes["worker_result_path"])
+            )
+            if (
+                key != identity.hash
+                or plan["identity"] != raw["identity"]
+                or completion["identity_hash"] != key
+                or completion["ticket_generation"] != plan["ticket"]["generation"]
+                or completion["worker_invocation_id"] != paths["worker_invocation_id"]
+                or completion != witness["completion"]
+                or witness["spec_path"] != paths["worker_spec_path"]
+                or witness["spec_sha256"] != hashes["worker_spec_path"]
+                or raw["result_path"] != result_path
+                or raw["result_sha256"] != result_hash
+                or raw["worker_log_path"] != paths["worker_log_path"]
+                or raw["worker_log_sha256"] != hashes["worker_log_path"]
+                or raw["status"] != completion["status"]
+                or raw["metric"] != completion["metric"]
+                or raw["metric_valid"] != (completion["status"] == "ok")
+                or raw["worker_seconds"]
+                != math.ceil(completion["worker_elapsed_seconds"])
+                or raw["queue_seconds"] != plan["queue_seconds"]
+                or raw["problem"] != binding.descriptor.problem
+                or raw["metric_name"] != binding.descriptor.metric
+                or (raw.get("result_origin") == "native_parent" and parent is None)
+            ):
+                raise ValueError(
+                    "stored worker witness conflicts with its plan or completion"
+                )
+            fields = raw | {"identity": identity}
+            if raw.get("native_trace") is not None:
+                fields["native_trace"] = tuple(
+                    NativeLineCount(**row) for row in raw["native_trace"]
+                )
+            receipt = Receipt(**fields)
+            receipts.setdefault((identity.role, identity.revision_id), []).append(
+                receipt
+            )
+        return {
+            key: tuple(
+                sorted(
+                    items,
+                    key=lambda r: (
+                        r.identity.dataset_id,
+                        r.identity.seed,
+                        r.identity.side,
+                    ),
+                )
+            )
+            for key, items in receipts.items()
+        }
+
+    def _side_receipts(self, state, role, revision_id, recorded):
+        if recorded is None:
+            return self._checked(state, role, revision_id)
+        return recorded.get((role, revision_id), ())
+
+    def _matrix_ready(self, state, role, revision_id, *, recorded=None):
+        receipts = self._side_receipts(state, role, revision_id, recorded)
+        actual = {
+            (r.identity.dataset_id, r.identity.seed, r.identity.side) for r in receipts
+        }
+        expected = {
+            (b.dataset_id, seed, side)
+            for b in self.protocol.datasets
+            if b.role == role
+            for seed in self.protocol.seeds
+            for side in ("stock", "patch")
+        }
+        if actual - expected or len(actual) != len(receipts):
+            raise ValueError(f"foreign or duplicate {role} side for {revision_id}")
+        return bool(receipts) and actual == expected
+
+    def matrix_ready(self, role, revision_id):
+        return self._matrix_ready(self._db.read(), role, revision_id)
+
+    def _dev_ineligibility(self, state, candidates, *, recorded=None):
+        if not candidates or (
+            self.protocol.can_confirm
+            and not (
+                self._eligible_dev_mechanisms(state, recorded=recorded).keys()
+                & set(candidates)
+            )
+        ):
+            return self._terminal_dev_issue(state) or (
+                "no eligible DEV mechanism under the approved causal scope"
+            )
+        return None
+
+    def dev_ineligibility(self, candidates):
+        return self._dev_ineligibility(self._db.read(), candidates)
+
+    def _confirmation_progress(self, state, frozen, exposed, *, recorded=None):
+        if not state["seal"]:
+            return "development", None
+        candidates = self._selection_ids(state)
+        issue = self._dev_ineligibility(state, candidates, recorded=recorded)
+        if issue is not None:
+            return "completed", issue
+        if frozen is not None:
+            phase = (
+                "completed"
+                if exposed
+                and self._matrix_ready(
+                    state, "final", frozen.revision.revision_id, recorded=recorded
+                )
+                else "final"
+            )
+            return phase, None
+        if all(
+            self._matrix_ready(state, "selection", key, recorded=recorded)
+            for key in candidates
+        ):
+            _, winner = self._selection(state, recorded=recorded)
+            if winner is None:
+                return "completed", "selection did not yield an eligible revision"
+        return "selection", None
+
+    def _proposal_origin(self, state, frozen):
+        if frozen is not None:
+            proposal, _ = self._proposal_for_revision(
+                state, frozen.revision.revision_id
+            )
+            if proposal.proposal_id != frozen.revision.proposal_id:
+                raise ValueError("frozen revision proposal origin changed")
+            return proposal.proposal_id, proposal.claim_scope or "undetermined"
+        if self.protocol.portfolio is None:
+            proposal = state["proposal"].get("proposal", {})
+            return proposal.get("proposal_id"), proposal.get(
+                "claim_scope"
+            ) or "undetermined"
+        return None, None
+
+    def study_progress(self):
+        """Summarize saved witnesses without reopening data, checkouts or native runtime."""
+        state = self._db.read()
+        recorded = self._recorded_receipts(state)
+        if state["seal"] and state["seal"]["digest"] != self._stored_memory_digest(
+            state
+        ):
+            raise ValueError("sealed DEV journal changed")
+        frozen = self._frozen(state, recorded=recorded)
+        exposed = self._matching_exposure(state, frozen)
+        for (role, revision), rows in recorded.items():
+            if role == "final" and (
+                exposed is None
+                or revision != exposed.revision.revision_id
+                or any(row.exposure_token != exposed.exposure_token for row in rows)
+            ):
+                raise ValueError("stored FINAL witness has no matching exposure")
+        phase, reason = self._confirmation_progress(
+            state, frozen, exposed, recorded=recorded
+        )
+        proposal_id, claim_scope = self._proposal_origin(state, frozen)
+        if phase == "completed" and frozen is None:
+            proposal_id = claim_scope = None
+        receipts = {
+            role: [
+                receipt
+                for (recorded_role, _), rows in recorded.items()
+                if role == recorded_role
+                for receipt in rows
+            ]
+            for role in ("calibration", "dev", "selection", "final")
+        }
+        binding = state.get("study_binding")
+        return {
+            "evidence_scope": "recorded_witnesses",
+            "phase": phase,
+            "reason": reason,
+            "proposal_id": proposal_id,
+            "claim_scope": claim_scope,
+            "portfolio": self._portfolio_progress(state),
+            "controller_sha256": binding["inputs"].get("controller_sha256")
+            if binding
+            else None,
+            "recorded_sides": {role: len(rows) for role, rows in receipts.items()},
+            "measured_sides": {
+                role: sum(
+                    r.status == "ok" and r.metric_valid and r.metric is not None
+                    for r in rows
+                )
+                for role, rows in receipts.items()
+            },
+            "profile": self.protocol.profile.to_dict()
+            | {
+                "max_parallel_pairs": binding["inputs"]["max_parallel_pairs"]
+                if binding
+                else self.protocol.profile.max_parallel_pairs
+            },
+            "frozen_revision": frozen.revision.revision_id if frozen else None,
+            "final_exposed": exposed is not None,
+        }
 
     def _verification_matrix(self, state, role, stage, revision_id, revisions):
         from .analysis import (
@@ -1752,24 +1968,8 @@ class EvidenceStore:
 
         exposed = self._exposed(state)
         frozen = exposed or self._frozen(state)
-        if frozen is not None:
-            proposal, _ = self._proposal_for_revision(
-                state, frozen.revision.revision_id
-            )
-            if proposal.proposal_id != frozen.revision.proposal_id:
-                raise ValueError("frozen revision proposal origin changed")
-            proposal_id, claim_scope = (
-                proposal.proposal_id,
-                proposal.claim_scope or "undetermined",
-            )
-        elif protocol.portfolio is None:
-            proposal = state["proposal"].get("proposal", {})
-            proposal_id, claim_scope = (
-                proposal.get("proposal_id"),
-                proposal.get("claim_scope") or "undetermined",
-            )
-        else:
-            proposal_id = claim_scope = None
+        proposal_id, claim_scope = self._proposal_origin(state, frozen)
+        phase, reason = self._confirmation_progress(state, frozen, exposed)
         slots = [
             ("calibration", "calibration", "r0"),
             ("dev", "profile_development", "r0"),
@@ -1805,19 +2005,33 @@ class EvidenceStore:
         except ValueError:
             calibration = None
         decision = None
-        if exposed is not None:
+        if exposed is not None and phase == "completed":
             final = self._pairs(
                 self._checked(state, "final", exposed.revision.revision_id)
             )
             decision = confirm_revision(protocol, exposed, calibration, final).to_dict()
+        if phase == "completed" and reason is not None:
+            from .protocol import ResearchDecision
+
+            decision = ResearchDecision(
+                "not_evaluated",
+                protocol.mode,
+                protocol.study_id,
+                protocol.hash,
+                reason=reason,
+                work_kind=protocol.work_kind,
+            ).to_dict()
         selection = None
         if state["seal"]:
             digest, winner = self._selection(state)
             selection = {"digest": digest, "winner": winner}
+        study_inputs = state.get("study_binding", {}).get("inputs", {})
         return {
             "study_id": protocol.study_id,
             "mode": protocol.mode,
             "work_kind": protocol.work_kind,
+            "controller_sha256": study_inputs.get("controller_sha256"),
+            "bound_max_parallel_pairs": study_inputs.get("max_parallel_pairs"),
             **(
                 {"portfolio": self._portfolio_progress(state)}
                 if protocol.portfolio
@@ -1880,6 +2094,9 @@ class EvidenceStore:
     def _memory_digest(self, state):
         for revision_id in state["journal"]:
             self._checked(state, "dev", revision_id)
+        return self._stored_memory_digest(state)
+
+    def _stored_memory_digest(self, state):
         if self.protocol.schema_version >= 2 or self.protocol.portfolio:
             memory = {"proposal": state["proposal"], "journal": state["journal"]}
             if state.get("portfolio_resolution") is not None:
@@ -1995,7 +2212,7 @@ class EvidenceStore:
                 self._diagnosed_evidence(state, revision_id)
         return self._memory_digest(state)
 
-    def _eligible_dev_mechanisms(self, state):
+    def _eligible_dev_mechanisms(self, state, *, recorded=None):
         from .analysis import assess_batch, primary_native_execution_observed
 
         eligible = {}
@@ -2003,15 +2220,19 @@ class EvidenceStore:
             proposal, _ = self._proposal_for_revision(state, key)
             if proposal.claim_scope != "whole_revision" or row["diagnosis"] is None:
                 continue
-            evidence, diagnosis = self._diagnosed_evidence(state, key)
+            if recorded is None:
+                evidence, diagnosis = self._diagnosed_evidence(state, key)
+                observations = evidence.observations
+            else:
+                diagnosis = DevDiagnosis(**row["diagnosis"])
+                observations = self._pairs(recorded.get(("dev", key), ()))
             targets = diagnosis.mechanism_targets
             if (
                 diagnosis.causal_check == "whole_revision"
                 and targets
-                and assess_batch(self.protocol, evidence.observations).signal
-                != "invalid"
+                and assess_batch(self.protocol, observations).signal != "invalid"
                 and primary_native_execution_observed(
-                    self.protocol, evidence.observations, targets=targets
+                    self.protocol, observations, targets=targets
                 )
             ):
                 eligible[key] = targets
@@ -2023,19 +2244,32 @@ class EvidenceStore:
             raise ValueError("causal eligibility requires sealed DEV evidence")
         return self._eligible_dev_mechanisms(state)
 
-    def _selection(self, state):
+    def _selection(self, state, *, recorded=None):
         from .analysis import select_revision
 
-        if not state["seal"] or state["seal"]["digest"] != self._sealed_inputs(state):
+        seal_digest = (
+            (
+                self._sealed_inputs(state)
+                if recorded is None
+                else self._stored_memory_digest(state)
+            )
+            if state["seal"]
+            else None
+        )
+        if not state["seal"] or state["seal"]["digest"] != seal_digest:
             raise ValueError("selection requires sealed DEV journal")
         rows = {}
         pairs = []
         represented = set()
         scientific = self.protocol.can_confirm and self.protocol.schema_version >= 2
-        eligible = self._eligible_dev_mechanisms(state) if scientific else None
+        eligible = (
+            self._eligible_dev_mechanisms(state, recorded=recorded)
+            if scientific
+            else None
+        )
         candidates = self._selection_ids(state)
         for key in candidates:
-            receipts = self._checked(state, "selection", key)
+            receipts = self._side_receipts(state, "selection", key, recorded)
             checked_pairs = self._pairs(receipts)
             if checked_pairs:
                 pairs.extend(checked_pairs)
@@ -2071,13 +2305,14 @@ class EvidenceStore:
         digest, _ = self.selection_result()
         return digest
 
-    def _frozen(self, state):
+    def _frozen(self, state, *, recorded=None):
         raw = state["frozen"].get("revision")
         if raw is None:
             return None
         revision = self._registered(state, raw["revision_id"])
-        self._check_checkout(revision)
-        selection_digest, winner = self._selection(state)
+        if recorded is None:
+            self._check_checkout(revision)
+        selection_digest, winner = self._selection(state, recorded=recorded)
         if (
             raw["revision_hash"] != revision.hash
             or raw["revision_id"] != winner
@@ -2091,7 +2326,9 @@ class EvidenceStore:
             raw["selection_digest"],
             raw["exposure_token"],
             mechanism_targets=(
-                self._eligible_dev_mechanisms(state).get(revision.revision_id)
+                self._eligible_dev_mechanisms(state, recorded=recorded).get(
+                    revision.revision_id
+                )
                 if self.protocol.schema_version >= 2 and self.protocol.can_confirm
                 else None
             ),
@@ -2206,7 +2443,9 @@ class EvidenceStore:
         )
 
     def _exposed(self, state):
-        frozen = self._frozen(state)
+        return self._matching_exposure(state, self._frozen(state))
+
+    def _matching_exposure(self, state, frozen):
         if frozen is None:
             return None
         registry = self._registry()

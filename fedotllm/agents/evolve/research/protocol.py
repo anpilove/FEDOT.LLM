@@ -146,6 +146,42 @@ class BudgetLimits(_Record):
 
 
 @dataclass(frozen=True)
+class DiscoveryProtocol(_Record):
+    """Dataset-free ownership and provider budget for preliminary discovery."""
+
+    study_id: str
+    source_hash: str
+    environment_hash: str
+    model_config_hash: str
+    controller_hash: str
+    limits: BudgetLimits
+    binding: dict
+
+    def __post_init__(self):
+        _text(self.study_id, "discovery id")
+        for name in (
+            "source_hash",
+            "environment_hash",
+            "model_config_hash",
+            "controller_hash",
+        ):
+            _digest(getattr(self, name), name)
+        if not isinstance(self.limits, BudgetLimits) or not isinstance(
+            self.binding, dict
+        ):
+            raise ValueError("discovery limits and binding required")
+        if (
+            self.limits.reserved_final != BudgetAmount()
+            or self.limits.total.sides
+            or self.limits.total.worker_seconds
+        ):
+            raise ValueError("discovery cannot fund ML workers or FINAL")
+        if self.limits.provider_attempt is None:
+            raise ValueError("explicit discovery provider attempt cap required")
+        canonical_digest(self.binding)
+
+
+@dataclass(frozen=True)
 class GuardPolicy(_Record):
     problem: str
     metric: str
@@ -436,7 +472,20 @@ class StudyProtocol(_Record):
         default=None, metadata={"omit_none": True}
     )
 
+    stop_after_dev: bool | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+    preliminary_hypotheses: AssetReference | None = dataclass_field(
+        default=None, metadata={"omit_none": True}
+    )
+
     def __post_init__(self):
+        if self.stop_after_dev is not None:
+            _boolean(self.stop_after_dev, "stop_after_dev")
+        if self.preliminary_hypotheses is not None and not isinstance(
+            self.preliminary_hypotheses, AssetReference
+        ):
+            raise ValueError("preliminary_hypotheses requires AssetReference")
         _integer(self.schema_version, "schema_version", 1)
         if self.work_kind is not None:
             _choice(self.work_kind, {"research", "fix"}, "work_kind")
@@ -596,6 +645,44 @@ class StudyProtocol(_Record):
             object.__setattr__(
                 self, "origin_path", _absolute_path(self.origin_path, "protocol path")
             )
+
+    def preliminary_for_slot(self, slot):
+        asset = self.preliminary_hypotheses
+        if asset is None:
+            return None
+        _integer(slot, "proposal slot", 1)
+        if any(p.is_symlink() for p in (asset.path, *asset.path.parents)):
+            raise ValueError("preliminary hypothesis asset is redirected")
+        raw = asset.path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != asset.sha256:
+            raise ValueError("preliminary hypothesis hash mismatch")
+        payload = json.loads(raw, object_pairs_hook=_unique_object)
+        canonical_digest(payload)
+        if (
+            type(payload) is not dict
+            or payload.get("status") != "not_measured"
+            or payload.get("source_hash") != self.source_hash
+            or type(payload.get("hypotheses")) is not list
+            or len(payload["hypotheses"]) != self.portfolio_limits.proposals
+            or slot > len(payload["hypotheses"])
+        ):
+            raise ValueError(
+                "preliminary hypotheses differ from the study portfolio or source"
+            )
+        record = payload["hypotheses"][slot - 1]
+        if (
+            type(record) is not dict
+            or record.get("status") != "not_measured"
+            or record.get("source_hash") != self.source_hash
+            or type(record.get("hypothesis")) is not dict
+        ):
+            raise ValueError("invalid preliminary hypothesis")
+        context = record["source_context"]
+        site = FrozenSourceSite(**context["opened_site"])
+        site.related(context["related_sites"])
+        if site.source_hash != self.source_hash:
+            raise ValueError("preliminary source context mismatch")
+        return record
 
     @property
     def portfolio_limits(self):
@@ -781,7 +868,7 @@ class StudyProtocol(_Record):
 
     @property
     def can_confirm(self) -> bool:
-        return self.mode == "research"
+        return self.mode == "research" and not self.stop_after_dev
 
 
 def _construct(cls, payload, **overrides):
@@ -806,7 +893,7 @@ def _unique_object(pairs):
     return result
 
 
-def load_protocol(path: Path | str) -> StudyProtocol:
+def load_protocol(path: Path | str, *, verify_manifests=True) -> StudyProtocol:
     path = _absolute_path(Path(path).absolute(), "protocol path")
     payload = json.loads(
         path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object
@@ -867,11 +954,12 @@ def load_protocol(path: Path | str) -> StudyProtocol:
                 tags=tuple(row["descriptor"].get("tags", ())),
             )
             binding = _construct(DatasetBinding, row, descriptor=descriptor)
-            actual = hashlib.sha256(binding.manifest_path.read_bytes()).hexdigest()
-            if actual != binding.manifest_sha256:
-                raise ValueError(f"manifest hash mismatch: {binding.manifest_path}")
+            if verify_manifests:
+                actual = hashlib.sha256(binding.manifest_path.read_bytes()).hexdigest()
+                if actual != binding.manifest_sha256:
+                    raise ValueError(f"manifest hash mismatch: {binding.manifest_path}")
             bindings.append(binding)
-        return _construct(
+        protocol = _construct(
             StudyProtocol,
             payload,
             profile=profile,
@@ -880,14 +968,39 @@ def load_protocol(path: Path | str) -> StudyProtocol:
             datasets=tuple(bindings),
             seeds=tuple(payload["seeds"]),
             origin_path=path,
+            preliminary_hypotheses=(
+                _construct(AssetReference, payload["preliminary_hypotheses"])
+                if payload.get("preliminary_hypotheses") is not None
+                else None
+            ),
             portfolio=(
                 _construct(PortfolioLimits, payload["portfolio"])
                 if payload.get("portfolio") is not None
                 else None
             ),
         )
+        if verify_manifests and protocol.preliminary_hypotheses is not None:
+            from .agents import PreliminaryHypothesisResponse
+
+            for slot in range(1, protocol.portfolio_limits.proposals + 1):
+                record = protocol.preliminary_for_slot(slot)
+                PreliminaryHypothesisResponse.model_validate(record["hypothesis"])
+        return protocol
     except (KeyError, TypeError) as error:
         raise ValueError(f"invalid protocol structure: {error}") from error
+
+
+def require_resume_origin(inputs, controller_hash, *, cli=False):
+    """Match the recorded release and client origin before opening mutable work."""
+    saved_hash = inputs.get("controller_sha256")
+    preset = inputs.get("client_preset")
+    if saved_hash is None or "client_preset" not in inputs or (preset is None and cli):
+        raise ValueError("study lacks its original controller release or preset")
+    _digest(saved_hash, "controller release")
+    if preset is not None:
+        _text(preset, "client preset")
+    if saved_hash != controller_hash:
+        raise ValueError("controller release differs from the saved study")
 
 
 @dataclass(frozen=True)

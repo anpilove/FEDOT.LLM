@@ -25,6 +25,7 @@ from .protocol import (
     ExperimentIdentity,
     Receipt,
     StudyProtocol,
+    DiscoveryProtocol,
     Ticket,
     _digest,
     canonical_digest,
@@ -176,9 +177,9 @@ def write_json_atomic(path, state):
 class BudgetLedger:
     """Durable upper-bound reservations, in integer micro-USD/worker seconds."""
 
-    def __init__(self, root: Path, protocol: StudyProtocol):
-        if not isinstance(protocol, StudyProtocol):
-            raise LedgerError("ledger requires StudyProtocol")
+    def __init__(self, root: Path, protocol: StudyProtocol | DiscoveryProtocol):
+        if not isinstance(protocol, (StudyProtocol, DiscoveryProtocol)):
+            raise LedgerError("ledger requires StudyProtocol or DiscoveryProtocol")
         self.root = _directory(root)
         self.protocol = protocol
         self._lock_path = self.root / "ledger.lock"
@@ -228,13 +229,37 @@ class BudgetLedger:
         if not isinstance(identity, ExperimentIdentity):
             raise LedgerError("full ExperimentIdentity required")
         protocol = self.protocol
+        discovery = isinstance(protocol, DiscoveryProtocol)
+        if discovery and (
+            identity.kind != "llm"
+            or any(
+                getattr(identity, name) is not None
+                for name in (
+                    "role",
+                    "dataset_id",
+                    "group_id",
+                    "split_digest",
+                    "seed",
+                    "side",
+                )
+            )
+        ):
+            raise LedgerError("discovery permits only dataset-free LLM identities")
         for name, expected in (
             ("protocol_hash", protocol.hash),
             ("study_id", protocol.study_id),
             ("source_hash", protocol.source_hash),
             ("environment_hash", protocol.environment_hash),
-            ("profile_hash", protocol.profile.hash),
-            ("fidelity", "smoke" if protocol.profile.is_smoke else "full"),
+            (
+                "profile_hash",
+                protocol.model_config_hash if discovery else protocol.profile.hash,
+            ),
+            (
+                "fidelity",
+                "discovery"
+                if discovery
+                else ("smoke" if protocol.profile.is_smoke else "full"),
+            ),
         ):
             if getattr(identity, name) != expected:
                 raise LedgerError(f"identity {name} conflicts with protocol")
@@ -830,21 +855,43 @@ class BudgetLedger:
     def snapshot(self) -> dict:
         """Fresh checked state plus remaining totals and unresolved identity hashes."""
         with self._transaction() as state:
-            state["remaining"] = {
-                name: max(
-                    0,
-                    getattr(self.protocol.limits.total, name)
-                    - state["spent"][name]
-                    - state["reserved"][name],
-                )
-                for name in _DIMENSIONS
-            }
-            state["unknown"] = sorted(
-                key
-                for key, record in state["tickets"].items()
-                if record["state"] == "unknown"
+            return self._summarize(state)
+
+    @classmethod
+    def read_snapshot(cls, root, protocol):
+        """Read the atomically published ledger without creating a file or taking a write lock."""
+        root = Path(os.path.abspath(root))
+        ledger = cls.__new__(cls)
+        ledger.protocol = protocol
+        ledger._state_path = root / "state.json"
+        if any(
+            not stat.S_ISDIR(part.lstat().st_mode) for part in (root, *root.parents)
+        ):
+            raise LedgerError("ledger path must be a nonredirected directory")
+        lock = root / "ledger.lock"
+        _regular(lock)
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            if handle.read(4096) != protocol.hash.encode():
+                raise LedgerError("lock protocol conflict")
+        return ledger._summarize(ledger._read_checked_state())
+
+    def _summarize(self, state):
+        state["remaining"] = {
+            name: max(
+                0,
+                getattr(self.protocol.limits.total, name)
+                - state["spent"][name]
+                - state["reserved"][name],
             )
-            return state
+            for name in _DIMENSIONS
+        }
+        state["unknown"] = sorted(
+            key
+            for key, record in state["tickets"].items()
+            if record["state"] == "unknown"
+        )
+        return state
 
 
 # The transport shim is installed only for active bridges. Context-local capture
