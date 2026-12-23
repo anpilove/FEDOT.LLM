@@ -1,0 +1,608 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-12-21",
+  "tiers": {
+    "dev": {
+      "status": "active_dev",
+      "datasets": [
+        {
+          "dataset_name": "spambase",
+          "openml_did": 44,
+          "problem_type": "binary",
+          "source_family_id": "spambase"
+        },
+        {
+          "dataset_name": "kr-vs-kp",
+          "openml_did": 3,
+          "problem_type": "binary",
+          "source_family_id": "kr-vs-kp"
+        },
+        {
+          "dataset_name": "pendigits",
+          "openml_did": 32,
+          "problem_type": "multiclass",
+          "source_family_id": "pendigits"
+        },
+        {
+          "dataset_name": "cmc",
+          "openml_did": 23,
+          "problem_type": "multiclass",
+          "source_family_id": "cmc"
+        },
+        {
+          "dataset_name": "abalone",
+          "openml_did": 44956,
+          "problem_type": "regression",
+          "source_family_id": "abalone"
+        },
+        {
+          "dataset_name": "Moneyball",
+          "openml_did": 41021,
+          "problem_type": "regression",
+          "source_family_id": "moneyball"
+        }
+      ]
+    },
+    "dev_v2": {
+      "status": "active_dev_v2",
+      "description": "8-task realistic non-ceiling DEV suite (1.2K-58.3K rows, 5-800 features, mixed cat/NaN, aligned to 4 cluster slots, 0% overlap with dev/local_smoke_holdout/exposed_ref/sealed_mvp_1h)",
+      "datasets": [
+        {
+          "dataset_name": "adult",
+          "openml_did": 1590,
+          "problem_type": "binary",
+          "source_family_id": "adult"
+        },
+        {
+          "dataset_name": "jasmine",
+          "openml_did": 41143,
+          "problem_type": "binary",
+          "source_family_id": "jasmine"
+        },
+        {
+          "dataset_name": "MagicTelescope",
+          "openml_did": 1120,
+          "problem_type": "binary",
+          "source_family_id": "magictelescope"
+        },
+        {
+          "dataset_name": "steel-plates-fault",
+          "openml_did": 40982,
+          "problem_type": "multiclass",
+          "source_family_id": "steel-plates-fault"
+        },
+        {
+          "dataset_name": "fabert",
+          "openml_did": 41164,
+          "problem_type": "multiclass",
+          "source_family_id": "fabert"
+        },
+        {
+          "dataset_name": "volkert",
+          "openml_did": 41166,
+          "problem_type": "multiclass",
+          "source_family_id": "volkert"
+        },
+        {
+          "dataset_name": "socmob",
+          "openml_did": 44987,
+          "problem_type": "regression",
+          "source_family_id": "socmob"
+        },
+        {
+          "dataset_name": "Ailerons",
+          "openml_did": 44137,
+          "problem_type": "regression",
+          "source_family_id": "ailerons"
+        }
+      ]
+    },
+    "local_smoke_holdout": {
+      "status": "smoke_only_exposed_legacy",
+      "datasets": [
+        {
+          "dataset_name": "credit-approval",
+          "openml_did": 29,
+          "problem_type": "binary",
+          "source_family_id": "credit-approval"
+        },
+        {
+          "dataset_name": "kc1",
+          "openml_did": 1067,
+          "problem_type": "binary",
+          "source_family_id": "kc1"
+        },
+        {
+          "dataset_name": "vehicle",
+          "openml_did": 54,
+          "problem_type": "multiclass",
+          "source_family_id": "vehicle"
+        },
+        {
+          "dataset_name": "mfeat-fourier",
+          "openml_did": 14,
+          "problem_type": "multiclass",
+          "source_family_id": "mfeat-fourier"
+        },
+        {
+          "dataset_name": "energy_efficiency",
+          "openml_did": 44960,
+          "problem_type": "regression",
+          "source_family_id": "energy_efficiency"
+        },
+        {
+          "dataset_name": "forest_fires",
+          "openml_did": 44962,
+          "problem_type": "regression",
+          "source_family_id": "forest_fires"
+        }
+      ]
+    },
+    "exposed_ref": {
+      "status": "exposed_ref",
+      "source": "TabArena-v0.1 (Fold 0 Lite)",
+      "datasets": [
+        {
+          "dataset_name": "airfoil_self_noise",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "airfoil_self_noise"
+        },
+        {
+          "dataset_name": "Amazon_employee_access",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "amazon_employee_access"
+        },
+        {
+          "dataset_name": "anneal",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "anneal"
+        },
+        {
+          "dataset_name": "Another-Dataset-on-used-Fiat-500",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "another-dataset-on-used-fiat-500"
+        },
+        {
+          "dataset_name": "APSFailure",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "apsfailure"
+        },
+        {
+          "dataset_name": "bank-marketing",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "bank-marketing"
+        },
+        {
+          "dataset_name": "Bank_Customer_Churn",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "bank_customer_churn"
+        },
+        {
+          "dataset_name": "Bioresponse",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "bioresponse"
+        },
+        {
+          "dataset_name": "blood-transfusion-service-center",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "blood-transfusion-service-center"
+        },
+        {
+          "dataset_name": "churn",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "churn"
+        },
+        {
+          "dataset_name": "coil2000_insurance_policies",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "coil2000_insurance_policies"
+        },
+        {
+          "dataset_name": "concrete_compressive_strength",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "concrete_compressive_strength"
+        },
+        {
+          "dataset_name": "credit-g",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "credit-g"
+        },
+        {
+          "dataset_name": "credit_card_clients_default",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "credit_card_clients_default"
+        },
+        {
+          "dataset_name": "customer_satisfaction_in_airline",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "customer_satisfaction_in_airline"
+        },
+        {
+          "dataset_name": "diabetes",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "diabetes"
+        },
+        {
+          "dataset_name": "Diabetes130US",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "diabetes130us"
+        },
+        {
+          "dataset_name": "diamonds",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "diamonds"
+        },
+        {
+          "dataset_name": "E-CommereShippingData",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "e-commereshippingdata"
+        },
+        {
+          "dataset_name": "Fitness_Club",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "fitness_club"
+        },
+        {
+          "dataset_name": "Food_Delivery_Time",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "food_delivery_time"
+        },
+        {
+          "dataset_name": "GiveMeSomeCredit",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "givemesomecredit"
+        },
+        {
+          "dataset_name": "hazelnut-spread-contaminant-detection",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "hazelnut-spread-contaminant-detection"
+        },
+        {
+          "dataset_name": "healthcare_insurance_expenses",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "healthcare_insurance_expenses"
+        },
+        {
+          "dataset_name": "heloc",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "heloc"
+        },
+        {
+          "dataset_name": "hiva_agnostic",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "hiva_agnostic"
+        },
+        {
+          "dataset_name": "houses",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "houses"
+        },
+        {
+          "dataset_name": "HR_Analytics_Job_Change_of_Data_Scientists",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "hr_analytics_job_change_of_data_scientists"
+        },
+        {
+          "dataset_name": "in_vehicle_coupon_recommendation",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "in_vehicle_coupon_recommendation"
+        },
+        {
+          "dataset_name": "Is-this-a-good-customer",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "is-this-a-good-customer"
+        },
+        {
+          "dataset_name": "kddcup09_appetency",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "kddcup09_appetency"
+        },
+        {
+          "dataset_name": "Marketing_Campaign",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "marketing_campaign"
+        },
+        {
+          "dataset_name": "maternal_health_risk",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "maternal_health_risk"
+        },
+        {
+          "dataset_name": "miami_housing",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "miami_housing"
+        },
+        {
+          "dataset_name": "MIC",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "mic"
+        },
+        {
+          "dataset_name": "NATICUSdroid",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "naticusdroid"
+        },
+        {
+          "dataset_name": "online_shoppers_intention",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "online_shoppers_intention"
+        },
+        {
+          "dataset_name": "physiochemical_protein",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "physiochemical_protein"
+        },
+        {
+          "dataset_name": "polish_companies_bankruptcy",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "polish_companies_bankruptcy"
+        },
+        {
+          "dataset_name": "qsar-biodeg",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "qsar-biodeg"
+        },
+        {
+          "dataset_name": "QSAR-TID-11",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "qsar-tid-11"
+        },
+        {
+          "dataset_name": "QSAR_fish_toxicity",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "qsar_fish_toxicity"
+        },
+        {
+          "dataset_name": "SDSS17",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "sdss17"
+        },
+        {
+          "dataset_name": "seismic-bumps",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "seismic-bumps"
+        },
+        {
+          "dataset_name": "splice",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "splice"
+        },
+        {
+          "dataset_name": "students_dropout_and_academic_success",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "students_dropout_and_academic_success"
+        },
+        {
+          "dataset_name": "superconductivity",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "superconductivity"
+        },
+        {
+          "dataset_name": "taiwanese_bankruptcy_prediction",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "taiwanese_bankruptcy_prediction"
+        },
+        {
+          "dataset_name": "website_phishing",
+          "problem_type": "multiclass",
+          "eval_metric": "log_loss",
+          "source_family_id": "website_phishing"
+        },
+        {
+          "dataset_name": "wine_quality",
+          "problem_type": "regression",
+          "eval_metric": "rmse",
+          "source_family_id": "wine_quality"
+        },
+        {
+          "dataset_name": "jm1",
+          "problem_type": "binary",
+          "eval_metric": "roc_auc",
+          "source_family_id": "jm1"
+        }
+      ]
+    },
+    "sealed_mvp_1h": {
+      "status": "retired",
+      "source": "BeyondArena (strictly disjoint from TabArena-v0.1, dev, local_smoke_holdout)",
+      "selection_rule": "Deterministic 6-quantile size stratification per problem_type (binary/multiclass/regression), zero inspection or pre-runs",
+      "datasets": [
+        {
+          "dataset_name": "indian_liver_patient_dataset",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 583,
+          "split_type": "random",
+          "source_family_id": "beyondarena:indianliverpatientdataset"
+        },
+        {
+          "dataset_name": "drug_induced_autoimmunity_prediction",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 597,
+          "split_type": "random",
+          "source_family_id": "beyondarena:druginducedautoimmunityprediction"
+        },
+        {
+          "dataset_name": "thyroid_discordant",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 3711,
+          "split_type": "random",
+          "source_family_id": "beyondarena:thyroiddiscordant"
+        },
+        {
+          "dataset_name": "homeq_default_prediction",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 5708,
+          "split_type": "random",
+          "source_family_id": "beyondarena:homeqdefaultprediction"
+        },
+        {
+          "dataset_name": "emscad",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 17460,
+          "split_type": "random",
+          "source_family_id": "beyondarena:emscad"
+        },
+        {
+          "dataset_name": "anes_voting_2026",
+          "problem_type": "binary",
+          "openml_did": null,
+          "size_hint": 48587,
+          "split_type": "temporal",
+          "source_family_id": "beyondarena:anesvoting2026"
+        },
+        {
+          "dataset_name": "micro_mass",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 571,
+          "split_type": "grouped",
+          "source_family_id": "beyondarena:micromass"
+        },
+        {
+          "dataset_name": "hepatitis_c_prediction",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 608,
+          "split_type": "random",
+          "source_family_id": "beyondarena:hepatitiscprediction"
+        },
+        {
+          "dataset_name": "biogeographical_ancestry_prediction",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 635,
+          "split_type": "random",
+          "source_family_id": "beyondarena:biogeographicalancestryprediction"
+        },
+        {
+          "dataset_name": "asp_potassco_classification",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 1212,
+          "split_type": "grouped",
+          "source_family_id": "beyondarena:asppotasscoclassification"
+        },
+        {
+          "dataset_name": "cardiotocography",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 2126,
+          "split_type": "grouped",
+          "source_family_id": "beyondarena:cardiotocography"
+        },
+        {
+          "dataset_name": "ghanas_indigenous_intel",
+          "problem_type": "multiclass",
+          "openml_did": null,
+          "size_hint": 10928,
+          "split_type": "temporal",
+          "source_family_id": "beyondarena:ghanasindigenousintel"
+        },
+        {
+          "dataset_name": "telemonitoring_parkinsons_biomedical_voice_measurements",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 502,
+          "split_type": "grouped",
+          "source_family_id": "beyondarena:telemonitoringparkinsonsbiomedicalvoicemeasurements"
+        },
+        {
+          "dataset_name": "mutual_funds_india",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 793,
+          "split_type": "random",
+          "source_family_id": "beyondarena:mutualfundsindia"
+        },
+        {
+          "dataset_name": "coffee_rating_prediction",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 2369,
+          "split_type": "temporal",
+          "source_family_id": "beyondarena:coffeeratingprediction"
+        },
+        {
+          "dataset_name": "mercedes_benz_greener_manufacturing",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 4204,
+          "split_type": "temporal",
+          "source_family_id": "beyondarena:mercedesbenzgreenermanufacturing"
+        },
+        {
+          "dataset_name": "video_game_fps_prediction",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 12288,
+          "split_type": "grouped",
+          "source_family_id": "beyondarena:videogamefpsprediction"
+        },
+        {
+          "dataset_name": "sberbank_housing_market_forecasting",
+          "problem_type": "regression",
+          "openml_did": null,
+          "size_hint": 27195,
+          "split_type": "temporal",
+          "source_family_id": "beyondarena:sberbankhousingmarketforecasting"
+        }
+      ],
+      "dedup_verified": "exact_norm + did + exact_row_count + substr(>=5) + token_overlap(>=2) + manual_ban vs TabArena-v0.1/DEV/Holdout",
+      "retired_utc": "2026-12-22T23:26:00Z",
+      "outcome": "SEALED_FAIL_partial_9_of_18_mean_-6.33pct_wtl_1_1_6"
+    }
+  }
+}

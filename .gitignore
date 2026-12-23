@@ -203,4 +203,8 @@ temp-*
 # Ruff
 .ruff_cache/
 
-
+# EvolveAgent runtime & local artifacts
+runs/
+.runtime/
+.env
+.sandbox-*

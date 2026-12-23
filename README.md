@@ -1,260 +1,125 @@
-# FEDOT.LLM
+# FEDOT.LLM — EvolveAgent
 
-<p align="center">
-  <img src="./docs/fedot-llm.png" width="600" title="Fedot.LLM logo">
-</p>
+**EvolveAgent** is an autonomous evolutionary research & engineering agent that profiles the [FEDOT](https://github.com/aimclub/FEDOT) AutoML framework, generates architectural and algorithmic improvements from literature and runtime diagnostics, filters them through deterministic runtime & dead-code gates plus an independent fail-closed LLM auditor, and verifies candidates on strictly isolated same-hardware DEV benchmarks before blind evaluation.
 
-[![Acknowledgement ITMO](https://raw.githubusercontent.com/aimclub/open-source-ops/43bb283758b43d75ec1df0a6bb4ae3eb20066323/badges/ITMO_badge.svg)](https://itmo.ru/)
-[![Acknowledgement NCCR](https://raw.githubusercontent.com/aimclub/open-source-ops/43bb283758b43d75ec1df0a6bb4ae3eb20066323/badges/NCCR_badge.svg)](https://actcognitive.org/)
-[![Mirror](https://img.shields.io/badge/mirror-GitLab-orange)](https://gitlab.actcognitive.org/itmo-nccr-code/fedot-llm)
-![Python](https://img.shields.io/badge/python-3.11-blue.svg)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/aimclub/FEDOT.LLM)
+---
 
-FEDOT.LLM is an LLM-based prototype for next-generation AutoML. It combines the power of Large Language Models with automated machine learning techniques to enhance data analysis and pipeline building processes.
+## Verified Headline Results (`FEDOT_evolve_v1_1`)
 
-## ⚙️ Installation and Setup
+All 6 algorithmic layers of `FEDOT_evolve_v1_1` (frozen SHA-256 `b8b6603e6f898223...`) were discovered autonomously by `EvolveAgent` strictly on 8 OpenML DEV datasets — with **zero visibility** into `TabArena-Lite` datasets, names, metrics, or logs.
 
+### Official Blind `TabArena-Lite` (`51 / 51` datasets, `3600s`, `8 CPU`, Fold 0; vs `84` official configs / `42` official model families)
 
-### 📦 Basic Installation
+| FEDOT Version | Family Rank (`43` families) | Full Config Rank (`85` configs) | Elo (95% CI) | Winrate | Improvability | Valid-47 Elo (`0%` imp.) | Failures |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `FEDOT_stock8990` (upstream `8990f28`) | `#37 / 43` | `#64 / 85` | `1119.1` (`+52.5/-64.0`) | `34.62%` | `24.24%` | `1128.5` | `4 / 51` |
+| `FEDOT_evolve-mvp-v1` (stability + tuner) | `#37 / 43` | `#63 / 85` | `1124.7` (`+56.5/-55.4`) | `35.19%` | `22.22%` | `1117.4` | `0 / 51` |
+| **`FEDOT_evolve-v1-1` (full 6-layer stack)** | **`#32 / 43` (`+5`)** | **`#50 / 85` (`+14`)** | **`1226.8` (`+107.7`)** | **`46.16%`** | **`19.49%`** | **`1225.4` (`+96.9`)** | **`0 / 51`** |
 
-We offer two installation methods to suit your preferences:
+- **Non-regression & OOD:** **`316 / 316`** upstream FEDOT unit tests green; **`4 / 4`** Time Series forecasting parity (`0` errors); **`8 / 17`** independent `BeyondArena` OOD Wave 1 Mean `+3.26%`, `0` errors (`-3.7 min` faster than stock).
 
+- **Methods overtaken on official `TabArena-Lite` (8-core CPU, 1h):** `TABPFNV2_GPU (default)` (`#51`), `MNCA_GPU (default)` (`#52`), `EBM (tuned)` (`#53`), `XT (tuned + ensemble)` (`#54`), `NN_TORCH (tuned)` (`#55`), `XGB (default)` (`#57`), `FASTAI (tuned + ensemble)` (`#58`).
+- **Strictly same-hardware `51 / 51` (`v1.1` vs `MVP v1`):** **`39W / 8T / 4L`**, Mean **`+4.29%`** (`95% CI [+2.40%, +6.61%]`), IQM **`+2.15%`**, positive across Binary (`27/2/1`, `+4.53%`), Multiclass (`6/1/1`, `+9.90%`), and Regression (`6/5/2`, `+0.30%`), and **`3.3 min` faster** on average (`3434s` vs `3632s`).
+- **Strictly same-hardware `31 / 31` (`v1.1` vs `stock-ctrl`):** **`20W / 1T / 10L`**, Mean **`+7.78%`** (`95% CI [+1.55%, +15.71%]`), IQM **`+1.87%`**, positive across all 3 task types.
 
-#### 🚀 Method 1: Using uv (Recommended)
+---
 
-<details>
-<summary><b>📋 Step-by-step installation with uv</b></summary>
+## System Architecture
 
-**Step 1: Install uv**
+```mermaid
+flowchart TD
+    A["Current Champion FEDOT"] --> B["DEV Profiler (X-ray: stage timings, gens, HPO valid/total)"]
+    R["AutoMLRadar (arXiv + OpenAlex, zero-leakage filter)"] --> C
+    M["Harness Memory + Anonymized DEV Feedback"] --> C
+    B --> C["EvolveAgent Generator (DeepSeek v4.1 Flash)"]
+    C --> D["Stage 0 Gate: Import, Unfit, NaN/Unseen, OOF-align, TS + sys.settrace Wiring Gate"]
+    D -->|FAIL| M
+    D -->|PASS| E["Fail-Closed L0 Audit (Independent Second Family: GPT-4.1-mini)"]
+    E -->|BLOCK| M
+    E -->|PASS| F["Orthogonal Auto-Stacker (compose non-overlapping patches)"]
+    F --> G["Same-Hardware Cluster DEV Verification (1h x 16 pairs)"]
+    G --> H{"Strict Promotion Gate (0 err, 0 TO, Mean >= +0.25%, IQM >= 0%)"}
+    H -->|REJECT| M
+    H -->|PROMOTE| I["Freeze New Champion (SHA-256) -> Next Round"]
+    I -.->|"Frozen & Blind (never fed back!)"| J["Blind Evaluation: TabArena-Lite 51/51 + BeyondArena OOD + TS"]
+```
 
+### Key Safeguards Against Overfitting & Silent Failures
+1. **Hard Data Isolation (`dataset_registry.json` + `assert_no_leakage`):** Blind benchmark tiers (`TabArena-Lite`, `sealed_mvp_1h` / `BeyondArena`) are strictly blocked from prompts, literature queries, and campaign feedback.
+2. **Stage 0 Behavioral & `sys.settrace` Wiring Gate (`wiring_gate.py`):** Every generated patch must pass real `Fedot.fit()` / `predict_proba()` / `unfit()` / unseen-category+NaN / Time-Series smoke checks AND prove via `sys.settrace` that new modules and added executable lines actually execute on the production fit path (eliminating dead/unwired code).
+3. **Dual-Family Fail-Closed L0 Audit (`auditor.py`):** An independent model family (`openai/gpt-4.1-mini`) audits every diff for data leakage, hardcoded dataset logic, timeout violations, and OOF row-alignment bugs.
+4. **Same-Hardware Paired Promotion (`campaign.py`):** Candidates are evaluated strictly against the current champion on identical CPU hardware (`0` errors, `0` timeouts, positive Mean & IQM, bounded worst-case regression) before promotion.
+
+---
+
+## Autonomous Improvements Discovered in `FEDOT_evolve_v1_1`
+
+| Layer | Patch | Target Files in FEDOT | Mechanism | Production Telemetry (`TabArena-Lite 51/51`) |
+|---:|---|---|---|---|
+| 0 | Stability Base | `data_types.py`, `boostings_implementations.py`, `gp_composer.py`, `data_objective_eval.py`, `base_cache_db.py`, `pipeline.py` | Fixes 4 deterministic TabArena crashes (`HR_Analytics`, `QSAR-TID-11`, `anneal`, `hiva_agnostic`), `n_jobs`, `eval_deadline`, SQLite locking | `47/51 → 51/51` (`0` failures) |
+| 1 | `r7:node-0006` | `search_space.py` | CatBoost / CatBoostReg HPO search-space canonicalization | Eliminates invalid HPO parameter combinations |
+| 2 | `r8:node-0001` | `validity_tuner.py`, `tuner_builder.py`, `api_composer.py`, `main.py` | `ValidityAwareSimultaneousTuner` + monotonic `eval_deadline` | `0 / 51` timeouts |
+| 3 | `r9:node-0001` | `oof_ensemble.py`, `api_composer.py` | **Budget-Reserved OOF Greedy Archive Ensemble over `OptHistory`** | Assembled on **`38 / 51` (`74.5%`)** blind tasks |
+| 4 | `r10:node-0001` | `api_composer.py` | Fitness-ranked `OptHistory` + sparse-history canonical diverse supplement (`gens=0`) | Activated on slow/wide tasks (`3 / 51`, e.g. `Bioresponse +7.31%`) |
+| 5 | `r10:node-0003` | `calibration.py`, `oof_ensemble.py` | Zero-cost OOF Temperature Scaling (`T > 0`) | Applied on **`31 / 51` (`60.8%`)** blind tasks |
+| 6 | `r10:node-0005` | `thread_governance.py`, `data_objective_eval.py` | Native GBDT thread-pool governance (prevents oversubscription) | `-3.3 min` mean train time (`3632s → 3434s`) |
+
+---
+
+## Quickstart
+
+### Prerequisites
+- Python `3.11+` (`uv` or `.venv`)
+- `OPENROUTER_API_KEY` in `.env`
+- Target `FEDOT` checkout (`--fedot-root`)
+
+### Run a Single `EvolveAgent` Round (Local DEV Screening + L0 Audit)
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
+python -u -m fedotllm.evolve_agent \
+  --run runs/evolve_round_demo \
+  --agent-type evolve \
+  --mode general \
+  --suite openml_v2 \
+  --fedot-root .runtime/FEDOT_evolve_v1_1_frozen \
+  --model deepseek/deepseek-v4.1-flash \
+  --auditor-model openai/gpt-4.1-mini \
+  --drafts 5 --waves 3 --fast-only-gate --cpus 4 --max-cost 2.0
 ```
 
-**Step 2: Clone the repository**
+### Run a Continuous Multi-Round Autonomous Campaign (with Parallel SSH Cluster Evaluation)
 ```bash
-git clone https://github.com/aimclub/FEDOT.LLM.git
-cd FEDOT.LLM
+python -u tools/evolve_campaign.py \
+  --campaign-dir runs/campaign_autonomous \
+  --fedot-root .runtime/FEDOT_evolve_v1_1_frozen \
+  --max-rounds 4 --max-cost 8.0 --max-stale-rounds 2 \
+  --ssh-host fedot-b,fedot-a --ssh-config ~/.ssh/fedot-1223.conf \
+  --baseline-results-dir path/to/s42_baseline,path/to/s43_baseline \
+  --eval-budget 3600 --eval-seeds 42,43
 ```
+Create `runs/campaign_autonomous/STOP` at any time for a graceful stop after the active round.
 
-**Step 3: Create and activate virtual environment**
+### Run Unit Tests
 ```bash
-uv venv --python 3.11
-source .venv/bin/activate  # On Unix/macOS
-# Or on Windows:
-# .venv\Scripts\activate
+pytest -q
 ```
+*(Current status: `77 passed, 4 skipped`.)*
 
-**Step 4: Install dependencies**
-```bash
-uv sync
-```
+---
 
-</details>
+## Repository Map
 
-#### 🐍 Method 2: Using conda
-
-<details>
-<summary><b>📋 Step-by-step installation with conda</b></summary>
-
-**Step 1: Create conda environment**
-```bash
-conda create -n FedotLLM python=3.11
-conda activate FedotLLM
-```
-
-**Step 2: Clone the repository**
-```bash
-git clone https://github.com/aimclub/FEDOT.LLM.git
-cd FEDOT.LLM
-```
-
-**Step 3: Install dependencies**
-```bash
-pip install -e .
-```
-
-</details>
-
-### 🐳 Quick Start with Docker
-
-For the fastest setup experience, use Docker with our comprehensive Makefile commands:
-
-#### Prerequisites
-- [Docker](https://docs.docker.com/get-docker/) (version 20.10 or later)
-- [Docker Compose](https://docs.docker.com/compose/install/) (version 2.0 or later)
-- [Make](https://www.gnu.org/software/make/) (usually pre-installed on Unix systems)
-
-#### Quick Launch
-```bash
-# Clone the repository
-git clone https://github.com/aimclub/FEDOT.LLM.git
-cd FEDOT.LLM
-
-# Create your .env file with API keys (see Environment Configuration below)
-cp .env.example .env  # Edit with your API keys
-
-# Build and start all services with development features
-make docker-dev-build
-```
-
-The application will be available at:
-- **🌐 Streamlit Web Interface**: [http://localhost:8080](http://localhost:8080)
-
-#### Docker Commands
-
-| Command | Description | Use Case |
-|---------|-------------|----------|
-| `make docker-build` | Build Docker images | 🔨 Manual builds |
-| `make docker-run` | Start services with docker-compose | 🚀 Standard startup |
-| `make docker-dev` | Start development environment with watch mode | 🔄 Active development |
-| `make docker-dev-build` | Build and start development environment | 🆕 First-time setup |
-| `make docker-stop` | Stop all containers | ⏹️ Clean shutdown |
-| `make docker-logs` | View container logs | 🔍 Debugging |
-| `make docker-shell` | Access app container shell | 🐚 Interactive debugging |
-| `make docker-clean` | Clean up containers and images | 🧹 Regular cleanup |
-
-### 🔧 Environment Configuration
-
-FEDOT.LLM requires API keys to access external services. Configure them through environment variables for seamless operation.
-
-#### Option 1: Create `.env` file (Recommended)
-
-Create a `.env` file in the project root:
-
-```bash
-# Required API Keys
-FEDOTLLM_LLM_API_KEY=your_llm_api_key_here
-FEDOTLLM_EMBEDDINGS_API_KEY=your_embeddings_api_key_here
-
-# Optional: For tracing LLM calls with Langfuse
-LANGFUSE_SECRET_KEY=your_langfuse_secret_key_here
-LANGFUSE_PUBLIC_KEY=your_langfuse_public_key_here
-```
-
-#### Option 2: Export directly
-
-```bash
-export FEDOTLLM_LLM_API_KEY=your_llm_api_key_here
-export FEDOTLLM_EMBEDDINGS_API_KEY=your_embeddings_api_key_here
-
-# Optional: For tracing LLM calls with Langfuse
-export LANGFUSE_SECRET_KEY=your_langfuse_secret_key_here
-export LANGFUSE_PUBLIC_KEY=your_langfuse_public_key_here
-```
-
-<div align="center">
-
-**🎉 Congratulations! You're ready to explore FEDOT.LLM**
-
-</div>
-
-### 🛠️ Development with Makefile
-
-Our Makefile provides comprehensive automation for development workflows:
-
-#### Essential Commands
-
-| Category | Command | Description |
-|----------|---------|-------------|
-| **🐳 Docker** | `make docker-dev` | Start development environment |
-| | `make docker-build` | Build Docker images |
-| | `make docker-clean` | Clean containers and images |
-| **🧪 Testing** | `make test` | Run tests |
-| | `make test-coverage` | Run tests with coverage |
-| | `make test-watch` | Run tests in watch mode |
-| **🔍 Quality** | `make lint` | Run linting |
-| | `make format` | Format code |
-| | `make quality` | Run all quality checks |
-| **🚀 Apps** | `make streamlit` | Run Streamlit app locally |
-| | `make jupyter` | Start Jupyter notebook |
-| **🛠️ Utils** | `make install` | Install dependencies |
-| | `make clean` | Clean temporary files |
-| | `make help` | Show all commands |
-
-#### Quick Development Setup
-```bash
-# Install dependencies and start development environment
-make dev
-
-# Run quality checks before committing
-make quick-test
-
-# Full project validation
-make full-check
-
-# Reset everything and reinstall
-make reset
-```
-
-## How to Use
-
-FEDOT.LLM provides a high-level API with simple interface through FedotAI class. It can be used to start the whole pipeline of LLM-powered dataset analysis and making predictions using FEDOT.
-
-To use the API, follow these steps:
-
-1. Import FedotAI class
-   ```
-   from fedotllm.main import FedotAI
-   ```
-
-2. Initialize the FedotAI object. The following parameters are required:
-
-* The `task_path` parameter specifies the directory path where the competition files are located.
-* The `inference` parameter chat model to be utilized. A comprehensive list of supported models and providers can be accessed via the litellm official documentation at [https://docs.litellm.ai/docs/providers](https://docs.litellm.ai/docs/providers).
-* The `handlers` parameter is a list of output handlers to be utilized. It is possible to develop custom output handlers or utilize existing ones. For example, `JupyterOutput` includes handlers specifically designed for Jupyter notebooks. To subscribe to all available handlers, use the `subscribe` attribute.
-
-To acquire predictions, use the `ask` method with a string description of the dataset and associated task in an arbitrary form.
-
-```python
-# Import necessary modules and classes
-import os
-from pathlib import Path
-
-from fedotllm.data.loaders import PathDatasetLoader
-from fedotllm.llm.inference import AIInference
-from fedotllm.main import FedotAI
-from fedotllm.output.jupyter import JupyterOutput
-
-# Initialize the LLM model
-inference = AIInference(model="openai/gpt-4o", api_key=os.getenv('FEDOTLLM_LLM_API_KEY'))
-
-# Set the path to the dataset
-# Load the dataset using PathDatasetLoader
-dataset_path = Path('datasets') / 'Health_Insurance'
-
-# Define the task description for the model
-msg="""Create a model that perform this task:
-Our client is an insurance company that has provided health insurance to its customers.
-They are interested in whether the policyholders (customers) from last year
-will also be interested in the car insurance provided by the company."""
-
-# Initialize FedotAI with the dataset, language model, and output handlers
-fedot_ai = FedotAI(
-        task_path=dataset_path,
-        inference=inference,
-        workspace=output_path,
-        handlers=JupyterOutput().subscribe
-    )
-
-# Asynchronously process the task using FedotAI
-# The loop continues until the task is completed
-async for _ in fedot_ai.ask(message=msg):
-    continue
-```
-
-## Examples and demo
-
-You can also use the Streamlit web interface for a more interactive experience. To run it:
-
-```zsh
-uv run python -m streamlit run fedotllm/web/streamlit-app.py
-```
-
-Funding
-=======
-
-This research is financially supported by the Foundation for
-National Technology Initiative's Projects Support as a part of the roadmap
-implementation for the development of the high-tech field of
-Artificial Intelligence for the period up to 2030 (agreement 70-2021-00187)
+| Path | Purpose |
+|---|---|
+| `fedotllm/evolve_agent/agent.py` | Core evolutionary hypothesis generator, patch application, and archive loop |
+| `fedotllm/evolve_agent/evaluator.py` | Stage 0 behavioral/TS/OOF smoke checks and fast DEV evaluation |
+| `fedotllm/evolve_agent/wiring_gate.py` | `sys.settrace` Stage 0 dead-code & unwired-module execution detector |
+| `fedotllm/evolve_agent/auditor.py` | Independent second-family fail-closed L0 LLM code auditor |
+| `fedotllm/evolve_agent/campaign.py` | Continuous multi-round `AutonomousCampaign`, orthogonal Auto-Stacker, promotion gate, and leakage guard |
+| `fedotllm/evolve_agent/radar.py` & `literature.py` | Zero-leakage `AutoMLRadar` (arXiv + OpenAlex API literature discovery) |
+| `fedotllm/evolve_agent/harness_memory.py` | Structured persistent failure/success memory across rounds |
+| `fedotllm/evolve_agent/profiler.py` | Runtime stage & HPO diagnostic profiler for FEDOT |
+| `tools/evolve_campaign.py` | CLI driver for continuous local + remote SSH cluster campaigns |
+| `tools/run_tabarena_fedot.py` & `fedotllm/evolve_bench/tabarena_system.py` | Official `TabArena-Lite` 1-hour runner and adapter |
+| `dataset_registry.json` | Tiered dataset registry enforcing DEV vs Blind Exam isolation |
+| `docs/RESULTS_V1_1.md` | Full TabArena-Lite v1.1 tables, same-hardware CIs, and PR breakdown |
+| `tests/` | Unit & contract tests for EvolveAgent, wiring gate, campaign controller, and auditor |

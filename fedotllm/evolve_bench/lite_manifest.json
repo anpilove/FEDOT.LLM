@@ -1,0 +1,1734 @@
+{
+  "profile": {
+    "fold": 0,
+    "repeat": 0,
+    "n_jobs": 1,
+    "with_tuning": false,
+    "full_search": true,
+    "budget_seconds": 1200,
+    "wall_timeout_seconds": 1500,
+    "status": "local churn control only; not a calibrated series profile"
+  },
+  "availability": "historical audit only; verify current download SHA",
+  "tasks": [
+    {
+      "spec": {
+        "dataset": "APSFailure",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "50666",
+        "n_test": "25334",
+        "train_hash": "56bda6f0d1e13f3b",
+        "test_hash": "3fdd29ea4840cf32",
+        "dataset_id": "46908",
+        "task_id": "363616",
+        "target_feature": "AirPressureSystemFailure",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46908/dataset_46908.pq",
+        "sha256": "b43f3448ca335258b2b813adea6104daa8cd3e18d5ed62243da43065a4fb4504",
+        "bytes": 35142382,
+        "missing": 1078695,
+        "target_missing": 0,
+        "types": {
+          "number": 170
+        }
+      },
+      "golden": {
+        "dataset": "APSFailure",
+        "n_rows": "76000",
+        "n_features": "170",
+        "target_hash": "2a9daf50e25cc407",
+        "columns_hash": "94ff1cecb2041ac2"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Amazon_employee_access",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "21846",
+        "n_test": "10923",
+        "train_hash": "0bb86dd8a4fd7a2c",
+        "test_hash": "ce6d45b6e0ec3fcd",
+        "dataset_id": "46905",
+        "task_id": "363613",
+        "target_feature": "ResourceApproved",
+        "problem_type": "binary",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46905/dataset_46905.pq",
+        "sha256": "d1be0e14e9f48fd596aa5767fbd6b0f0d4b430902ffdf06b0e78e9e29a805f63",
+        "bytes": 438403,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 9
+        }
+      },
+      "golden": {
+        "dataset": "Amazon_employee_access",
+        "n_rows": "32769",
+        "n_features": "9",
+        "target_hash": "d41481b33d0e2951",
+        "columns_hash": "891f3a2527c60eb5"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Another-Dataset-on-used-Fiat-500",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1025",
+        "n_test": "513",
+        "train_hash": "441f5884fb024dc3",
+        "test_hash": "ca6536a9093970cf",
+        "dataset_id": "46907",
+        "task_id": "363615",
+        "target_feature": "price",
+        "problem_type": "regression",
+        "licence": "CC0: Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46907/dataset_46907.pq",
+        "sha256": "fdef3ec544a9bf6c4c877afaa182af308a9e48ecbea9b37d22d9dc8fd6c1249e",
+        "bytes": 27026,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6,
+          "category": 1
+        }
+      },
+      "golden": {
+        "dataset": "Another-Dataset-on-used-Fiat-500",
+        "n_rows": "1538",
+        "n_features": "7",
+        "target_hash": "3c18a94203cba575",
+        "columns_hash": "634e43fa6162b1b3"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Bank_Customer_Churn",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "6666",
+        "n_test": "3334",
+        "train_hash": "9289f62121fe257c",
+        "test_hash": "3508677c3c81f191",
+        "dataset_id": "46911",
+        "task_id": "363619",
+        "target_feature": "churn",
+        "problem_type": "binary",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46911/dataset_46911.pq",
+        "sha256": "6f3d4f9bd184d860799df33d8101fcc708dd54bc4e07e27ab810b84c2f821611",
+        "bytes": 174754,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6,
+          "category": 4
+        }
+      },
+      "golden": {
+        "dataset": "Bank_Customer_Churn",
+        "n_rows": "10000",
+        "n_features": "10",
+        "target_hash": "299fa8b1f9235b09",
+        "columns_hash": "c83dc9c077959a26"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Bioresponse",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "2500",
+        "n_test": "1251",
+        "train_hash": "fed519c08332250f",
+        "test_hash": "eff02cf17113c6f5",
+        "dataset_id": "46912",
+        "task_id": "363620",
+        "target_feature": "MoleculeElicitsResponse",
+        "problem_type": "binary",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46912/dataset_46912.pq",
+        "sha256": "44ec2028029fc3a234e63483dbcd69455c70c353a7a6c1df8952fff823dc096e",
+        "bytes": 3795277,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 1776
+        }
+      },
+      "golden": {
+        "dataset": "Bioresponse",
+        "n_rows": "3751",
+        "n_features": "1776",
+        "target_hash": "22fc8d5df989d5e0",
+        "columns_hash": "5077d44353745e96"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Diabetes130US",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "47678",
+        "n_test": "23840",
+        "train_hash": "6a8a9d773b934595",
+        "test_hash": "ba5923f5db6e837c",
+        "dataset_id": "46922",
+        "task_id": "363630",
+        "target_feature": "EarlyReadmission",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46922/dataset_46922.pq",
+        "sha256": "ef4db493d52450dec9e3dbb9e633c8b735a5ab459ba446cfff7e8d1c752b4e18",
+        "bytes": 999825,
+        "missing": 137663,
+        "target_missing": 0,
+        "types": {
+          "category": 39,
+          "number": 8
+        }
+      },
+      "golden": {
+        "dataset": "Diabetes130US",
+        "n_rows": "71518",
+        "n_features": "47",
+        "target_hash": "7d91c5a94f7f0e93",
+        "columns_hash": "6ea10ac494c322c2"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "E-CommereShippingData",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "7332",
+        "n_test": "3667",
+        "train_hash": "cfbed48724049a56",
+        "test_hash": "94ab9e1821b5e9c1",
+        "dataset_id": "46924",
+        "task_id": "363632",
+        "target_feature": "ArrivedLate",
+        "problem_type": "binary",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46924/dataset_46924.pq",
+        "sha256": "a66d12fb54521e405bd98321a1b89bd0c076144a609e0bb56059b15309ba932e",
+        "bytes": 88617,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6,
+          "category": 4
+        }
+      },
+      "golden": {
+        "dataset": "E-CommereShippingData",
+        "n_rows": "10999",
+        "n_features": "10",
+        "target_hash": "9dea55af44218905",
+        "columns_hash": "156126746490ee8d"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Fitness_Club",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1000",
+        "n_test": "500",
+        "train_hash": "36e4efbcb82de41a",
+        "test_hash": "561ae7073f1e570f",
+        "dataset_id": "46927",
+        "task_id": "363671",
+        "target_feature": "attended",
+        "problem_type": "binary",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46927/dataset_46927.pq",
+        "sha256": "24ad1662eeaa9ebf3f269dd86631d2466cc136075a0af6de8b7b18384459e617",
+        "bytes": 17741,
+        "missing": 20,
+        "target_missing": 0,
+        "types": {
+          "number": 3,
+          "category": 3
+        }
+      },
+      "golden": {
+        "dataset": "Fitness_Club",
+        "n_rows": "1500",
+        "n_features": "6",
+        "target_hash": "2cbe995be0197006",
+        "columns_hash": "89d179c237dbee88"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Food_Delivery_Time",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "30300",
+        "n_test": "15151",
+        "train_hash": "04dbf3bb81d0d794",
+        "test_hash": "7f789f384f5ef92a",
+        "dataset_id": "46928",
+        "task_id": "363672",
+        "target_feature": "Time_taken(min)",
+        "problem_type": "regression",
+        "licence": "Database Contents License (DbCL) v1.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46928/dataset_46928.pq",
+        "sha256": "6e0c67b2857816548bee0cb159893443ad1a575a5af133cd1505696e75b12e54",
+        "bytes": 533805,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6,
+          "category": 3
+        }
+      },
+      "golden": {
+        "dataset": "Food_Delivery_Time",
+        "n_rows": "45451",
+        "n_features": "9",
+        "target_hash": "fa8b2a949d465a94",
+        "columns_hash": "4d67ce8fe09a81a3"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "GiveMeSomeCredit",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "100000",
+        "n_test": "50000",
+        "train_hash": "57190e6268170923",
+        "test_hash": "76401c4ae97801b4",
+        "dataset_id": "46929",
+        "task_id": "363673",
+        "target_feature": "FinancialDistressNextTwoYears",
+        "problem_type": "binary",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46929/dataset_46929.pq",
+        "sha256": "bd4eeb5341b179a4caaa48a6e673f8198014455608f5afe21a3f6f1a900498f9",
+        "bytes": 3343752,
+        "missing": 33655,
+        "target_missing": 0,
+        "types": {
+          "number": 10
+        }
+      },
+      "golden": {
+        "dataset": "GiveMeSomeCredit",
+        "n_rows": "150000",
+        "n_features": "10",
+        "target_hash": "c48f07ae5f14d2c6",
+        "columns_hash": "6e6b827eb4fe117f"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "HR_Analytics_Job_Change_of_Data_Scientists",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "12772",
+        "n_test": "6386",
+        "train_hash": "0b3eaab732d1e8c7",
+        "test_hash": "3e637ddfc0268e9d",
+        "dataset_id": "46935",
+        "task_id": "363679",
+        "target_feature": "LookingForJobChange",
+        "problem_type": "binary",
+        "licence": "CC0: Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46935/dataset_46935.pq",
+        "sha256": "78a3794c05892d9af21223e83d3ee797a2feae80a4bd0c1bd501a6c8b504e998",
+        "bytes": 131894,
+        "missing": 65,
+        "target_missing": 0,
+        "types": {
+          "category": 9,
+          "number": 2,
+          "other": 1
+        }
+      },
+      "golden": {
+        "dataset": "HR_Analytics_Job_Change_of_Data_Scientists",
+        "n_rows": "19158",
+        "n_features": "12",
+        "target_hash": "b856a5ea1050fe16",
+        "columns_hash": "05a80d81cb79b05c"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Is-this-a-good-customer",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1148",
+        "n_test": "575",
+        "train_hash": "a96942d7be67b083",
+        "test_hash": "61db8c80f81a2de1",
+        "dataset_id": "46938",
+        "task_id": "363682",
+        "target_feature": "bad_client_target",
+        "problem_type": "binary",
+        "licence": "CC0: Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46938/dataset_46938.pq",
+        "sha256": "3aaa17c39e531131573284fcdcf511c1a763d4593ff9d8b87f61536af912ddcf",
+        "bytes": 24119,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 8,
+          "number": 5
+        }
+      },
+      "golden": {
+        "dataset": "Is-this-a-good-customer",
+        "n_rows": "1723",
+        "n_features": "13",
+        "target_hash": "a71b235b26ee7573",
+        "columns_hash": "e7ff00addfda780c"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "MIC",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1132",
+        "n_test": "567",
+        "train_hash": "0721457d6e5300d0",
+        "test_hash": "0dc3417c70fb1f55",
+        "dataset_id": "46980",
+        "task_id": "363711",
+        "target_feature": "LET_IS",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46980/dataset_46980.pq",
+        "sha256": "c11fbe1287697050d5bfb4b99bec749cb6ec59518feb86af573dedd55515cb30",
+        "bytes": 131063,
+        "missing": 6513,
+        "target_missing": 0,
+        "types": {
+          "category": 94,
+          "number": 17
+        }
+      },
+      "golden": {
+        "dataset": "MIC",
+        "n_rows": "1699",
+        "n_features": "111",
+        "target_hash": "d77da3212908cbed",
+        "columns_hash": "a4b5458a5ce6fc04"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "Marketing_Campaign",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1493",
+        "n_test": "747",
+        "train_hash": "e7ed4ffa1109f420",
+        "test_hash": "026eec0725fe71bb",
+        "dataset_id": "46940",
+        "task_id": "363684",
+        "target_feature": "Response",
+        "problem_type": "binary",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46940/dataset_46940.pq",
+        "sha256": "e468d6379be297953dac8780594ccdd98af606a6c5bd7ee43408365a27a360a6",
+        "bytes": 75082,
+        "missing": 24,
+        "target_missing": 0,
+        "types": {
+          "number": 16,
+          "category": 8,
+          "other": 1
+        }
+      },
+      "golden": {
+        "dataset": "Marketing_Campaign",
+        "n_rows": "2240",
+        "n_features": "25",
+        "target_hash": "013716473eca282d",
+        "columns_hash": "34a21d3c0e237ab2"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "NATICUSdroid",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "4994",
+        "n_test": "2497",
+        "train_hash": "2cd7c235e0165b25",
+        "test_hash": "097ff8d0ffdab0a6",
+        "dataset_id": "46969",
+        "task_id": "363689",
+        "target_feature": "Malware",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46969/dataset_46969.pq",
+        "sha256": "8f328b5d8912578b7bbf702e0eeeba46a3891ba3e858bba920603dddf7292885",
+        "bytes": 150973,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 86
+        }
+      },
+      "golden": {
+        "dataset": "NATICUSdroid",
+        "n_rows": "7491",
+        "n_features": "86",
+        "target_hash": "01b3694f4c96ee11",
+        "columns_hash": "1cadd3f0fab4af3e"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "QSAR-TID-11",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "3828",
+        "n_test": "1914",
+        "train_hash": "00ef14bcd73348f1",
+        "test_hash": "5d27b9c667726718",
+        "dataset_id": "46953",
+        "task_id": "363697",
+        "target_feature": "MEDIAN_PXC50",
+        "problem_type": "regression",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46953/dataset_46953.pq",
+        "sha256": "6eff745d9b25126f825fd951a3ab0349f74c41a9366fc892f73fa024cdc0dadc",
+        "bytes": 1163302,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 1024
+        }
+      },
+      "golden": {
+        "dataset": "QSAR-TID-11",
+        "n_rows": "5742",
+        "n_features": "1024",
+        "target_hash": "c93d11aacd0911e7",
+        "columns_hash": "86e837dec9f31cce"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "QSAR_fish_toxicity",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "604",
+        "n_test": "303",
+        "train_hash": "eb1a62fa6c40d76d",
+        "test_hash": "ede026fd1bd1f98a",
+        "dataset_id": "46954",
+        "task_id": "363698",
+        "target_feature": "LC50",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46954/dataset_46954.pq",
+        "sha256": "ccf8655ae2a13062a436cd7e95c7594710576d7655ef148c320da6266ef5626c",
+        "bytes": 24598,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6
+        }
+      },
+      "golden": {
+        "dataset": "QSAR_fish_toxicity",
+        "n_rows": "907",
+        "n_features": "6",
+        "target_hash": "f9e5203f8743b1ec",
+        "columns_hash": "00c1923ef66decb7"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "SDSS17",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "52035",
+        "n_test": "26018",
+        "train_hash": "e413722d90cf1b91",
+        "test_hash": "c40b5c7ff7cc8037",
+        "dataset_id": "46955",
+        "task_id": "363699",
+        "target_feature": "ObjectType",
+        "problem_type": "multiclass",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46955/dataset_46955.pq",
+        "sha256": "668a363a27266198aa6c0da81e338e52aa91d1ca0f06a3bfc487f041f392f042",
+        "bytes": 6419467,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 9,
+          "category": 2
+        }
+      },
+      "golden": {
+        "dataset": "SDSS17",
+        "n_rows": "78053",
+        "n_features": "11",
+        "target_hash": "307ad4c832abe4bd",
+        "columns_hash": "5e08d2c71dea218d"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "airfoil_self_noise",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1002",
+        "n_test": "501",
+        "train_hash": "5f7758e6940e17d0",
+        "test_hash": "517387b12a6f9506",
+        "dataset_id": "46904",
+        "task_id": "363612",
+        "target_feature": "scaled-sound-pressure",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46904/dataset_46904.pq",
+        "sha256": "d98c8cf8b64d81cbd43aabd76222f4b54ae02f4cb2b67d4fb1c4ee9f309509d8",
+        "bytes": 20349,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 4,
+          "category": 1
+        }
+      },
+      "golden": {
+        "dataset": "airfoil_self_noise",
+        "n_rows": "1503",
+        "n_features": "5",
+        "target_hash": "45425d62e87d8bd2",
+        "columns_hash": "86cdf66032c1eb9e"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "anneal",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "598",
+        "n_test": "300",
+        "train_hash": "9c0a0147acffba05",
+        "test_hash": "ec08f882c8205851",
+        "dataset_id": "46906",
+        "task_id": "363614",
+        "target_feature": "classes",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46906/dataset_46906.pq",
+        "sha256": "b4c017e17fcd4ca820ff408b9c1a154b7a2d3cef40585779a0038dd0da2222f6",
+        "bytes": 36398,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 32,
+          "number": 6
+        }
+      },
+      "golden": {
+        "dataset": "anneal",
+        "n_rows": "898",
+        "n_features": "38",
+        "target_hash": "727560134a5e13aa",
+        "columns_hash": "4d2205f5274d6732"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "bank-marketing",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "30140",
+        "n_test": "15071",
+        "train_hash": "ec4429c4f815c775",
+        "test_hash": "5f5fdee062ef5c0a",
+        "dataset_id": "46910",
+        "task_id": "363618",
+        "target_feature": "SubscribeTermDeposit",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46910/dataset_46910.pq",
+        "sha256": "6ff0f63c357ed5e31ab264621ed8f78290951cf9823017b9555b84efd1efcddc",
+        "bytes": 320466,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 7,
+          "number": 5,
+          "other": 1
+        }
+      },
+      "golden": {
+        "dataset": "bank-marketing",
+        "n_rows": "45211",
+        "n_features": "13",
+        "target_hash": "470ae58ef115db05",
+        "columns_hash": "5747c4e49d7d5929"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "blood-transfusion-service-center",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "498",
+        "n_test": "250",
+        "train_hash": "4287c0bb60494128",
+        "test_hash": "3f03b282fb513043",
+        "dataset_id": "46913",
+        "task_id": "363621",
+        "target_feature": "DonatedBloodInMarch2007",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46913/dataset_46913.pq",
+        "sha256": "8e9fecb0a04af9e4c8d3c625c8cd1c173a15de655254ddaed480d77a9008d00a",
+        "bytes": 7858,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 4
+        }
+      },
+      "golden": {
+        "dataset": "blood-transfusion-service-center",
+        "n_rows": "748",
+        "n_features": "4",
+        "target_hash": "64e173a1c6cd7615",
+        "columns_hash": "569d3ef0c88f750a"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "churn",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "3333",
+        "n_test": "1667",
+        "train_hash": "361afbcca53575ec",
+        "test_hash": "5cf4d08da3ae5fb3",
+        "dataset_id": "46915",
+        "task_id": "363623",
+        "target_feature": "CustomerChurned",
+        "problem_type": "binary",
+        "licence": "MIT License"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46915/dataset_46915.pq",
+        "sha256": "22960d2796ac7ec4fa7f2ba775095746ba82d42b3e4e798d3a4adb5b0a1907d7",
+        "bytes": 149708,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 15,
+          "category": 4
+        }
+      },
+      "golden": {
+        "dataset": "churn",
+        "n_rows": "5000",
+        "n_features": "19",
+        "target_hash": "4a76035d9c3c68bf",
+        "columns_hash": "5e5fc065cb97352c"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "coil2000_insurance_policies",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "6548",
+        "n_test": "3274",
+        "train_hash": "d637ad9b34a3a6ab",
+        "test_hash": "84474b56c2ac9f93",
+        "dataset_id": "46916",
+        "task_id": "363624",
+        "target_feature": "MobileHomePolicy",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46916/dataset_46916.pq",
+        "sha256": "0ee5db0a99138321d9384ffc3db18e068da6a9f215ab7922bc7f0bc2f18b6796",
+        "bytes": 304980,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 80,
+          "category": 3,
+          "other": 2
+        }
+      },
+      "golden": {
+        "dataset": "coil2000_insurance_policies",
+        "n_rows": "9822",
+        "n_features": "85",
+        "target_hash": "75690a7d2e0dafa4",
+        "columns_hash": "89fa3c95da65230a"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "concrete_compressive_strength",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "686",
+        "n_test": "344",
+        "train_hash": "2694ca81cd683827",
+        "test_hash": "2ed5eea644258a62",
+        "dataset_id": "46917",
+        "task_id": "363625",
+        "target_feature": "ConcreteCompressiveStrength",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46917/dataset_46917.pq",
+        "sha256": "c5853f3c8e7e10524d81878cd2b0d61d8129242467a814187f4d015b4895df21",
+        "bytes": 31354,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 8
+        }
+      },
+      "golden": {
+        "dataset": "concrete_compressive_strength",
+        "n_rows": "1030",
+        "n_features": "8",
+        "target_hash": "7d209e21c02708a1",
+        "columns_hash": "9026f9bdca67f695"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "credit-g",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "666",
+        "n_test": "334",
+        "train_hash": "eddf7f4ef425cdc8",
+        "test_hash": "5b5d8d943e161b41",
+        "dataset_id": "46918",
+        "task_id": "363626",
+        "target_feature": "good_or_bad_customer",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46918/dataset_46918.pq",
+        "sha256": "bb071acb26470d6f7b6d0c8aa8fcfac7ced2d2172bee74f41fbbd82e4e84f31a",
+        "bytes": 29802,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 13,
+          "number": 7
+        }
+      },
+      "golden": {
+        "dataset": "credit-g",
+        "n_rows": "1000",
+        "n_features": "20",
+        "target_hash": "7d3291d400025fcb",
+        "columns_hash": "620d0ed94f8d9905"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "credit_card_clients_default",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "20000",
+        "n_test": "10000",
+        "train_hash": "05b548f8edf0e45d",
+        "test_hash": "d3415d961c65760c",
+        "dataset_id": "46919",
+        "task_id": "363627",
+        "target_feature": "DefaultOnPaymentNextMonth",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46919/dataset_46919.pq",
+        "sha256": "b49c5ab1e36de1a512f30523be95e996070327acf79d503745686bcdf2fc6e77",
+        "bytes": 1587743,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 20,
+          "category": 3
+        }
+      },
+      "golden": {
+        "dataset": "credit_card_clients_default",
+        "n_rows": "30000",
+        "n_features": "23",
+        "target_hash": "e901d044c1f83b02",
+        "columns_hash": "a67e4a0b6dc99261"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "customer_satisfaction_in_airline",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "86586",
+        "n_test": "43294",
+        "train_hash": "0673abee066eb123",
+        "test_hash": "9ae75748e5b49568",
+        "dataset_id": "46920",
+        "task_id": "363628",
+        "target_feature": "satisfaction",
+        "problem_type": "binary",
+        "licence": "CC0: Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46920/dataset_46920.pq",
+        "sha256": "fe1e17384dba5214792d92b2a32786374730726f9fcf384cfd55b37f7912990b",
+        "bytes": 1387320,
+        "missing": 393,
+        "target_missing": 0,
+        "types": {
+          "category": 16,
+          "number": 5
+        }
+      },
+      "golden": {
+        "dataset": "customer_satisfaction_in_airline",
+        "n_rows": "129880",
+        "n_features": "21",
+        "target_hash": "6c82562e41f740f1",
+        "columns_hash": "674fa29f413ac71e"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "diabetes",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "512",
+        "n_test": "256",
+        "train_hash": "653b104319ebf909",
+        "test_hash": "a77b30300858b55f",
+        "dataset_id": "46921",
+        "task_id": "363629",
+        "target_feature": "TestedPositiveForDiabetes",
+        "problem_type": "binary",
+        "licence": "CC0: Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46921/dataset_46921.pq",
+        "sha256": "4bd1b10df159f3212a7f82546105388cf77abb6239abc591be3c9a6cdf4691f3",
+        "bytes": 17939,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 8
+        }
+      },
+      "golden": {
+        "dataset": "diabetes",
+        "n_rows": "768",
+        "n_features": "8",
+        "target_hash": "8074dbc7089b3bae",
+        "columns_hash": "b611c2f4b53a0b11"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "diamonds",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "35960",
+        "n_test": "17980",
+        "train_hash": "826143e4c1e092ec",
+        "test_hash": "fdc2981df83d628a",
+        "dataset_id": "46923",
+        "task_id": "363631",
+        "target_feature": "price",
+        "problem_type": "regression",
+        "licence": "MIT License"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46923/dataset_46923.pq",
+        "sha256": "e0a0bbe26b698317d32f299c6df5a1042a915eb216483c6571dd99b8557e126a",
+        "bytes": 576323,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6,
+          "category": 3
+        }
+      },
+      "golden": {
+        "dataset": "diamonds",
+        "n_rows": "53940",
+        "n_features": "9",
+        "target_hash": "4262e9bdc48e1507",
+        "columns_hash": "e3c7a6808015aa50"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "hazelnut-spread-contaminant-detection",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1600",
+        "n_test": "800",
+        "train_hash": "b75c40fa2c198295",
+        "test_hash": "6e22902c542cf119",
+        "dataset_id": "46930",
+        "task_id": "363674",
+        "target_feature": "Contaminated",
+        "problem_type": "binary",
+        "licence": "CC BY-SA"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46930/dataset_46930.pq",
+        "sha256": "e77e8942836e009170196386614de7e378cde967787bef2445e241aaaa98791e",
+        "bytes": 401854,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 30
+        }
+      },
+      "golden": {
+        "dataset": "hazelnut-spread-contaminant-detection",
+        "n_rows": "2400",
+        "n_features": "30",
+        "target_hash": "42797adc2c2fc0d7",
+        "columns_hash": "633f3b85289728b6"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "healthcare_insurance_expenses",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "892",
+        "n_test": "446",
+        "train_hash": "410198b762ea6704",
+        "test_hash": "28df6cc9f0a66c5c",
+        "dataset_id": "46931",
+        "task_id": "363675",
+        "target_feature": "charges",
+        "problem_type": "regression",
+        "licence": "Database Contents License (DbCL) v1.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46931/dataset_46931.pq",
+        "sha256": "39ae8fca2934ba3e31d8176ae1ea2dd5eed0e5c0c77fbfe146317876286c1521",
+        "bytes": 24786,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 3,
+          "category": 3
+        }
+      },
+      "golden": {
+        "dataset": "healthcare_insurance_expenses",
+        "n_rows": "1338",
+        "n_features": "6",
+        "target_hash": "5dbd10b055323187",
+        "columns_hash": "b731dd06453a37b7"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "heloc",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "6972",
+        "n_test": "3487",
+        "train_hash": "697ca9c15b1cc9a6",
+        "test_hash": "fa695e2acf18b05b",
+        "dataset_id": "46932",
+        "task_id": "363676",
+        "target_feature": "RiskPerformance",
+        "problem_type": "binary",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46932/dataset_46932.pq",
+        "sha256": "65cec2870c8bebfcd83c3923a3486155955faf5d64e3fc5b8e0ff6630eb85531",
+        "bytes": 209550,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 23
+        }
+      },
+      "golden": {
+        "dataset": "heloc",
+        "n_rows": "10459",
+        "n_features": "23",
+        "target_hash": "1d09c7e9b4107c6f",
+        "columns_hash": "eab2fea5b0e3f0db"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "hiva_agnostic",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "2563",
+        "n_test": "1282",
+        "train_hash": "a41f53110560299f",
+        "test_hash": "f7068024b34fee5a",
+        "dataset_id": "46933",
+        "task_id": "363677",
+        "target_feature": "CompoundActivity",
+        "problem_type": "multiclass",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46933/dataset_46933.pq",
+        "sha256": "f282b74d988af35e616c390efe0ec159a1baf99b44e208a0795db7f55f1eb04c",
+        "bytes": 2078829,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 1617
+        }
+      },
+      "golden": {
+        "dataset": "hiva_agnostic",
+        "n_rows": "3845",
+        "n_features": "1617",
+        "target_hash": "f3df4ccb54a358cb",
+        "columns_hash": "2c1eb1dddc9659c8"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "houses",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "13760",
+        "n_test": "6880",
+        "train_hash": "14b0d9f905681154",
+        "test_hash": "3d4061da0161f024",
+        "dataset_id": "46934",
+        "task_id": "363678",
+        "target_feature": "LnMedianHouseValue",
+        "problem_type": "regression",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46934/dataset_46934.pq",
+        "sha256": "450e15e660005e5f286d69a1651e99aab276420bc8557c82bad86a3d1d084090",
+        "bytes": 431079,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 8
+        }
+      },
+      "golden": {
+        "dataset": "houses",
+        "n_rows": "20640",
+        "n_features": "8",
+        "target_hash": "1daf243aa83273a4",
+        "columns_hash": "a2ab20b6935af74c"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "in_vehicle_coupon_recommendation",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "8456",
+        "n_test": "4228",
+        "train_hash": "49c0a6949827da6c",
+        "test_hash": "cfb4c1673a1a682a",
+        "dataset_id": "46937",
+        "task_id": "363681",
+        "target_feature": "AcceptCoupon",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46937/dataset_46937.pq",
+        "sha256": "283ffe518c4d0f7ff119896002716d64de4962c4346aec752a128bc92d644962",
+        "bytes": 110071,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 21,
+          "number": 2,
+          "other": 1
+        }
+      },
+      "golden": {
+        "dataset": "in_vehicle_coupon_recommendation",
+        "n_rows": "12684",
+        "n_features": "24",
+        "target_hash": "09eaba17223ff7b1",
+        "columns_hash": "b336b5a810700766"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "jm1",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "7256",
+        "n_test": "3629",
+        "train_hash": "aec9a6cb63ec62f5",
+        "test_hash": "5fc269a6af48ca67",
+        "dataset_id": "46979",
+        "task_id": "363712",
+        "target_feature": "defects",
+        "problem_type": "binary",
+        "licence": "Public Domain"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46979/dataset_46979.pq",
+        "sha256": "fe4cf507abfccad54b41207526ff81d1edebf5970ba89ddc47435fdfcb80a5b0",
+        "bytes": 406647,
+        "missing": 25,
+        "target_missing": 0,
+        "types": {
+          "number": 21
+        }
+      },
+      "golden": {
+        "dataset": "jm1",
+        "n_rows": "10885",
+        "n_features": "21",
+        "target_hash": "de8e9cddbec2c54d",
+        "columns_hash": "04e3118edc24806f"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "kddcup09_appetency",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "33333",
+        "n_test": "16667",
+        "train_hash": "25abcd6b1cae8fb6",
+        "test_hash": "7e1ae6039b187225",
+        "dataset_id": "46939",
+        "task_id": "363683",
+        "target_feature": "appetency",
+        "problem_type": "binary",
+        "licence": "Public"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46939/dataset_46939.pq",
+        "sha256": "a09221ace7ce4cff48b0c795ca46ce6a13dece2c2c62bf2337b4628ab3ab7e0e",
+        "bytes": 6812625,
+        "missing": 6727959,
+        "target_missing": 0,
+        "types": {
+          "number": 174,
+          "category": 38
+        }
+      },
+      "golden": {
+        "dataset": "kddcup09_appetency",
+        "n_rows": "50000",
+        "n_features": "212",
+        "target_hash": "e293b0964090094f",
+        "columns_hash": "75878b02ffb9202f"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "maternal_health_risk",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "676",
+        "n_test": "338",
+        "train_hash": "dad55df8660a0b7c",
+        "test_hash": "6b0e780df2b15645",
+        "dataset_id": "46941",
+        "task_id": "363685",
+        "target_feature": "RiskLevel",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46941/dataset_46941.pq",
+        "sha256": "d9697e031fb0e3db02f3f62445ebbfdb15baff56c8cc2bc75520a4deaba83bc4",
+        "bytes": 9674,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 6
+        }
+      },
+      "golden": {
+        "dataset": "maternal_health_risk",
+        "n_rows": "1014",
+        "n_features": "6",
+        "target_hash": "b8290a7d10ea18e9",
+        "columns_hash": "c91410a8631060be"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "miami_housing",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "9184",
+        "n_test": "4592",
+        "train_hash": "c9ebfc5befde877f",
+        "test_hash": "aeae3c1058a673b1",
+        "dataset_id": "46942",
+        "task_id": "363686",
+        "target_feature": "SALE_PRC",
+        "problem_type": "regression",
+        "licence": "CC BY-NC-SA"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46942/dataset_46942.pq",
+        "sha256": "eb38dc11f87c375ca4a66222ce03cb7cd1d0e38084d9a91d4635f09900dfb898",
+        "bytes": 1039863,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 14,
+          "category": 1
+        }
+      },
+      "golden": {
+        "dataset": "miami_housing",
+        "n_rows": "13776",
+        "n_features": "15",
+        "target_hash": "f3a1ac54a71d97a1",
+        "columns_hash": "8c75b4b3329ab289"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "online_shoppers_intention",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "8220",
+        "n_test": "4110",
+        "train_hash": "2faed9fe2aba5f00",
+        "test_hash": "abcceaaad41f9115",
+        "dataset_id": "46947",
+        "task_id": "363691",
+        "target_feature": "Revenue",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46947/dataset_46947.pq",
+        "sha256": "0c2e251ee858a9fade1822ba109f9e1ae70fdf0c7ebd76e5ff5d290d0b48e580",
+        "bytes": 328478,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 10,
+          "category": 6,
+          "bool": 1
+        }
+      },
+      "golden": {
+        "dataset": "online_shoppers_intention",
+        "n_rows": "12330",
+        "n_features": "17",
+        "target_hash": "ec17f86ce027b615",
+        "columns_hash": "4f761d5297e81bf9"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "physiochemical_protein",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "30486",
+        "n_test": "15244",
+        "train_hash": "6ae66221b8f0704c",
+        "test_hash": "6d122e77cf800fc3",
+        "dataset_id": "46949",
+        "task_id": "363693",
+        "target_feature": "ResidualSize",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46949/dataset_46949.pq",
+        "sha256": "46732a883605311a85cc743e61980fb2766a1374e2bb7a40bd0727f15e845429",
+        "bytes": 2744600,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 9
+        }
+      },
+      "golden": {
+        "dataset": "physiochemical_protein",
+        "n_rows": "45730",
+        "n_features": "9",
+        "target_hash": "29c3a3bdcc9fe741",
+        "columns_hash": "54bee48943c52eb6"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "polish_companies_bankruptcy",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "3940",
+        "n_test": "1970",
+        "train_hash": "eb23da855c4c0ce1",
+        "test_hash": "8fa840b2622be4c9",
+        "dataset_id": "46950",
+        "task_id": "363694",
+        "target_feature": "company_bankrupt",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46950/dataset_46950.pq",
+        "sha256": "afe5fcf497e005cd4da0e6c36ce87e899f8b3080abe53b0e52f6e6d92f3d24e1",
+        "bytes": 3126979,
+        "missing": 4666,
+        "target_missing": 0,
+        "types": {
+          "number": 64
+        }
+      },
+      "golden": {
+        "dataset": "polish_companies_bankruptcy",
+        "n_rows": "5910",
+        "n_features": "64",
+        "target_hash": "1eddf4d6555c52ee",
+        "columns_hash": "9609b93256495e3b"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "qsar-biodeg",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "702",
+        "n_test": "352",
+        "train_hash": "5966a9b070615123",
+        "test_hash": "2ac42e21955a4f56",
+        "dataset_id": "46952",
+        "task_id": "363696",
+        "target_feature": "Biodegradable",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46952/dataset_46952.pq",
+        "sha256": "864c269749defdf2e50e52fa631fa89d4ad8360f3bf82bcd47e2ceaf0f48773d",
+        "bytes": 105768,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 36,
+          "category": 5
+        }
+      },
+      "golden": {
+        "dataset": "qsar-biodeg",
+        "n_rows": "1054",
+        "n_features": "41",
+        "target_hash": "8f552c9550ed749c",
+        "columns_hash": "88f627850ef65f0a"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "seismic-bumps",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "1722",
+        "n_test": "862",
+        "train_hash": "877c5e721484af56",
+        "test_hash": "8be398f9fcaaf529",
+        "dataset_id": "46956",
+        "task_id": "363700",
+        "target_feature": "HighEnergySeismicBump",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46956/dataset_46956.pq",
+        "sha256": "907dfa3a1301742a86bd6d3e2901814d8f50489567530ce99429a4002c426a4b",
+        "bytes": 53840,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 11,
+          "category": 3,
+          "other": 1
+        }
+      },
+      "golden": {
+        "dataset": "seismic-bumps",
+        "n_rows": "2584",
+        "n_features": "15",
+        "target_hash": "525d77b1b81f0ad8",
+        "columns_hash": "59da129c79d88276"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "splice",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "2126",
+        "n_test": "1064",
+        "train_hash": "c6e1fece34f13164",
+        "test_hash": "467ffb433e359889",
+        "dataset_id": "46958",
+        "task_id": "363702",
+        "target_feature": "SiteType",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46958/dataset_46958.pq",
+        "sha256": "7a6c5fae358d9e0eb0acc1defab3d9eb395e87da294396e40802caf4515c3dd4",
+        "bytes": 113187,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 60
+        }
+      },
+      "golden": {
+        "dataset": "splice",
+        "n_rows": "3190",
+        "n_features": "60",
+        "target_hash": "42056abd3a8ebc83",
+        "columns_hash": "16f0fd64e6b87108"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "students_dropout_and_academic_success",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "2949",
+        "n_test": "1475",
+        "train_hash": "0dc5ff3699a0f7e3",
+        "test_hash": "05b47004e8a53346",
+        "dataset_id": "46960",
+        "task_id": "363704",
+        "target_feature": "AcademicOutcome",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46960/dataset_46960.pq",
+        "sha256": "37fb1767ab33ed77c316eae266e9f868f90d923af0ce68a4137e5e80b71c14ec",
+        "bytes": 128045,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 19,
+          "category": 17
+        }
+      },
+      "golden": {
+        "dataset": "students_dropout_and_academic_success",
+        "n_rows": "4424",
+        "n_features": "36",
+        "target_hash": "46657c81abde4ccf",
+        "columns_hash": "c5a9ee9f6b84bde9"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "superconductivity",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "14175",
+        "n_test": "7088",
+        "train_hash": "554e9e6ec03c90eb",
+        "test_hash": "0382af8e9cc6c1bc",
+        "dataset_id": "46961",
+        "task_id": "363705",
+        "target_feature": "critical_temp",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46961/dataset_46961.pq",
+        "sha256": "5dd5598eb8039c9ad2c485202769a7840b7f06babcbfc700aa2e0d4712d12426",
+        "bytes": 7375748,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 81
+        }
+      },
+      "golden": {
+        "dataset": "superconductivity",
+        "n_rows": "21263",
+        "n_features": "81",
+        "target_hash": "fc7b06fff428f169",
+        "columns_hash": "e1d2afc3a85eb270"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "taiwanese_bankruptcy_prediction",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "4546",
+        "n_test": "2273",
+        "train_hash": "2afff1bb47cf6c36",
+        "test_hash": "e63108a54619cf70",
+        "dataset_id": "46962",
+        "task_id": "363706",
+        "target_feature": "Bankrupt",
+        "problem_type": "binary",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46962/dataset_46962.pq",
+        "sha256": "0c39553394605c0807d94797ec59b9ac7cb1ab88be24b31bfe2f284a752ba55d",
+        "bytes": 4681502,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 94
+        }
+      },
+      "golden": {
+        "dataset": "taiwanese_bankruptcy_prediction",
+        "n_rows": "6819",
+        "n_features": "94",
+        "target_hash": "9f1daa8117d157cc",
+        "columns_hash": "4c55557489e11905"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "website_phishing",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "902",
+        "n_test": "451",
+        "train_hash": "095d41d12f4d032c",
+        "test_hash": "5e27b000d1b9bb2a",
+        "dataset_id": "46963",
+        "task_id": "363707",
+        "target_feature": "WebsiteType",
+        "problem_type": "multiclass",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46963/dataset_46963.pq",
+        "sha256": "c7879d5e9acb671441ad4014ca09ebd40ef5b74edee740b31fbde7f593312a0a",
+        "bytes": 12206,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "category": 9
+        }
+      },
+      "golden": {
+        "dataset": "website_phishing",
+        "n_rows": "1353",
+        "n_features": "9",
+        "target_hash": "22ff5e1a853f1783",
+        "columns_hash": "b08ab27b275e8a29"
+      }
+    },
+    {
+      "spec": {
+        "dataset": "wine_quality",
+        "repeat": "0",
+        "fold": "0",
+        "n_train": "4331",
+        "n_test": "2166",
+        "train_hash": "9b1af0cb19d4776a",
+        "test_hash": "9491f79e2c8ce64f",
+        "dataset_id": "46964",
+        "task_id": "363708",
+        "target_feature": "median_wine_quality",
+        "problem_type": "regression",
+        "licence": "CC BY 4.0"
+      },
+      "source": {
+        "url": "https://data.openml.org/datasets/0004/46964/dataset_46964.pq",
+        "sha256": "d34509cc5ecaca4dfe35ea0eb72211f20aed8b88b6f727ab4a5d4bf4943277ee",
+        "bytes": 99603,
+        "missing": 0,
+        "target_missing": 0,
+        "types": {
+          "number": 11,
+          "category": 1
+        }
+      },
+      "golden": {
+        "dataset": "wine_quality",
+        "n_rows": "6497",
+        "n_features": "12",
+        "target_hash": "163898b95f973f4f",
+        "columns_hash": "0bb27922b9f8af95"
+      }
+    }
+  ]
+}
