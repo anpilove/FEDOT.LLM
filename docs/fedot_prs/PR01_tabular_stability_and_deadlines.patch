@@ -1,0 +1,438 @@
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/caching/base_cache_db.py
+--- a/fedot/core/caching/base_cache_db.py	2026-12-15 19:47:41
++++ b/fedot/core/caching/base_cache_db.py	2026-12-23 18:44:56
+@@ -29,11 +29,18 @@
+                  custom_pid=None):
+         self._main_table = main_table
+         self._db_suffix = f'.{main_table}_db'
+-        if cache_dir is None or Path(cache_dir).samefile(default_fedot_data_dir()):
+-            self.db_path = Path(default_fedot_data_dir())
++        default_dir = Path(default_fedot_data_dir())
++        if cache_dir is None:
++            self.db_path = default_dir
+             self._del_prev_temps()
+         else:
+-            self.db_path = Path(cache_dir)
++            cache_path = Path(cache_dir)
++            cache_path.mkdir(parents=True, exist_ok=True)
++            if cache_path.samefile(default_dir):
++                self.db_path = default_dir
++                self._del_prev_temps()
++            else:
++                self.db_path = cache_path
+ 
+         pid = custom_pid if custom_pid is not None else os.getpid()
+         self.db_path = self.db_path.joinpath(f'cache_{pid}').with_suffix(self._db_suffix)
+@@ -47,7 +54,9 @@
+         """
+         Opens a connection to the cache DB, waiting `DB_LOCK_TIMEOUT` for a lock held by a parallel worker.
+         """
+-        return sqlite3.connect(self.db_path, timeout=DB_LOCK_TIMEOUT)
++        conn = sqlite3.connect(self.db_path, timeout=DB_LOCK_TIMEOUT)
++        conn.execute(f'PRAGMA busy_timeout={DB_LOCK_TIMEOUT * 1000};')
++        return conn
+ 
+     def get_effectiveness(self) -> Optional[Tuple[int, int, int, int]]:
+         """
+@@ -108,12 +117,13 @@
+             except ValueError:
+                 pid = -1  # old format cache name, remove this line somewhere in the future
+             if pid not in psutil.pids():
+-                try:
+-                    file.unlink()
+-                except FileNotFoundError:
+-                    pass  # it means another process have already killed it
+-                except PermissionError:
+-                    pass  # the same
++                for candidate in (file, Path(f'{file}-wal'), Path(f'{file}-shm')):
++                    try:
++                        candidate.unlink()
++                    except FileNotFoundError:
++                        pass  # it means another process have already killed it
++                    except PermissionError:
++                        pass  # the same
+ 
+     def _inc_eff(self, cur: sqlite3.Cursor, col: str, inc_val: int = 1):
+         """
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/caching/operations_cache_db.py
+--- a/fedot/core/caching/operations_cache_db.py	2026-12-15 19:47:41
++++ b/fedot/core/caching/operations_cache_db.py	2026-12-23 18:44:56
+@@ -103,6 +103,7 @@
+         with closing(self.connect()) as conn:
+             with conn:
+                 cur = conn.cursor()
++                cur.execute('PRAGMA journal_mode=WAL;')
+                 cur.execute((
+                     f'CREATE TABLE IF NOT EXISTS {self._main_table} ('
+                     'id TEXT PRIMARY KEY,'
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/caching/preprocessing_cache_db.py
+--- a/fedot/core/caching/preprocessing_cache_db.py	2026-12-15 19:47:41
++++ b/fedot/core/caching/preprocessing_cache_db.py	2026-12-23 18:44:56
+@@ -73,6 +73,7 @@
+         with closing(self.connect()) as conn:
+             with conn:
+                 cur = conn.cursor()
++                cur.execute('PRAGMA journal_mode=WAL;')
+                 cur.execute((
+                     f'CREATE TABLE IF NOT EXISTS {self._main_table} ('
+                     'id TEXT PRIMARY KEY,'
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/composer/gp_composer/gp_composer.py
+--- a/fedot/core/composer/gp_composer/gp_composer.py	2026-12-15 19:47:41
++++ b/fedot/core/composer/gp_composer/gp_composer.py	2026-12-23 18:44:56
+@@ -1,6 +1,7 @@
+ import csv
+ import os
+-from datetime import datetime
++import time
++from datetime import datetime, timedelta
+ from typing import Collection, Optional, Sequence, Tuple, Union
+ from uuid import uuid4
+ 
+@@ -64,14 +65,25 @@
+             raise ValueError(f'Unknown parallelization_mode: {parallelization_mode}')
+ 
+         # Define objective function
++        time_constraint = self.composer_requirements.max_graph_fit_time
++        eval_deadline = None
++        if self.composer_requirements.timeout is not None:
++            timeout_seconds = max(0.0, self.composer_requirements.timeout.total_seconds())
++            eval_deadline = time.monotonic() + timeout_seconds
++            if time_constraint is None and timeout_seconds > 0:
++                cv_folds = max(1, int(self.composer_requirements.cv_folds or 1))
++                per_fold_seconds = min(timeout_seconds, max(30.0, timeout_seconds / (cv_folds * 2)))
++                time_constraint = timedelta(seconds=per_fold_seconds)
++
+         objective_evaluator = PipelineObjectiveEvaluate(objective=self.optimizer.objective,
+                                                         data_producer=data_producer,
+-                                                        time_constraint=self.composer_requirements.max_graph_fit_time,
++                                                        time_constraint=time_constraint,
+                                                         operations_cache=self.operations_cache,
+                                                         preprocessing_cache=self.preprocessing_cache,
+                                                         predictions_cache=self.predictions_cache,
+                                                         validation_blocks=data_splitter.validation_blocks,
+-                                                        eval_n_jobs=n_jobs_for_evaluation)
++                                                        eval_n_jobs=n_jobs_for_evaluation,
++                                                        eval_deadline=eval_deadline)
+         objective_function = objective_evaluator.evaluate
+ 
+         # Define callback for computing intermediate metrics if needed
+@@ -95,7 +107,13 @@
+         multi_objective = self.optimizer.objective.is_multi_objective
+         best_pipelines = [adapter.restore(graph) for graph in opt_result]
+         if not best_pipelines:
+-            return None, []
++            initial = getattr(self.optimizer, 'initial_graphs', None) or []
++            if initial:
++                best_pipelines = [g if isinstance(g, Pipeline) else adapter.restore(g) for g in initial]
++                self.log.warning('GP composition reached deadline before evaluating a candidate; '
++                                 'falling back to initial assumption.')
++            else:
++                return None, []
+         chosen_best_pipeline = best_pipelines if multi_objective else best_pipelines[0]
+         return chosen_best_pipeline, best_pipelines
+ 
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/operations/evaluation/operation_implementations/data_operations/sklearn_transformations.py
+--- a/fedot/core/operations/evaluation/operation_implementations/data_operations/sklearn_transformations.py	2026-12-15 19:47:41
++++ b/fedot/core/operations/evaluation/operation_implementations/data_operations/sklearn_transformations.py	2026-12-23 18:44:56
+@@ -1,3 +1,4 @@
++from copy import copy
+ import random
+ from typing import Optional, Union
+ 
+@@ -57,9 +58,16 @@
+             features = self.preprocess_input(input_data)
+             try:
+                 self.pca.fit(features)
++            except TimeoutError:
++                raise
+             except Exception as e:
+                 self.log.info(f'Switched from {type(self.pca).__name__} to default PCA on fit stage due to {e}')
+-                self.pca = PCA()
++                fallback_components = self.params.get('n_components')
++                if isinstance(fallback_components, int):
++                    fallback_components = min(fallback_components, self.number_of_samples, self.number_of_features)
++                    self.pca = PCA(n_components=fallback_components)
++                else:
++                    self.pca = PCA()
+                 self.pca.fit(features)
+ 
+         return self.pca
+@@ -123,7 +131,14 @@
+         """
+ 
+         _, n_cols = output_data.predict.shape
+-        output_data.supplementary_data.col_type_ids['features'] = np.array([TYPE_TO_ID[float]] * n_cols)
++        output_data.supplementary_data = copy(output_data.supplementary_data)
++        col_type_ids = dict(output_data.supplementary_data.col_type_ids or {})
++        col_type_ids['features'] = np.array([TYPE_TO_ID[float]] * n_cols)
++        output_data.supplementary_data.col_type_ids = col_type_ids
++        output_data.numerical_idx = np.arange(n_cols)
++        output_data.categorical_idx = np.array([], dtype=int)
++        output_data.encoded_idx = None
++        output_data.features_names = np.array([f'comp_{i}' for i in range(n_cols)])
+         return output_data
+ 
+ 
+@@ -198,9 +213,20 @@
+         params: OperationParameters with the hyperparameters
+     """
+ 
++    DEFAULT_MAX_COMPONENTS = 20
++
+     def __init__(self, params: Optional[OperationParameters]):
+         super().__init__(params)
+         self.pca = FastICA(**self.params.to_dict())
++
++    def check_and_correct_params(self, is_ts_data: bool = False):
++        max_valid_components = min(self.number_of_samples, self.number_of_features)
++        n_components = self.params.get('n_components')
++        if n_components is None:
++            self.params.update(n_components=min(self.DEFAULT_MAX_COMPONENTS, max_valid_components))
++        elif isinstance(n_components, int) and n_components > max_valid_components:
++            self.params.update(n_components=max_valid_components)
++        super().check_and_correct_params(is_ts_data=is_ts_data)
+ 
+ 
+ class PolyFeaturesImplementation(EncodedInvariantImplementation):
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/operations/evaluation/operation_implementations/models/boostings_implementations.py
+--- a/fedot/core/operations/evaluation/operation_implementations/models/boostings_implementations.py	2026-12-15 19:47:41
++++ b/fedot/core/operations/evaluation/operation_implementations/models/boostings_implementations.py	2026-12-23 18:44:56
+@@ -19,7 +19,7 @@
+ 
+ 
+ class FedotXGBoostImplementation(ModelImplementation):
+-    __operation_params = ['n_jobs', 'use_eval_set']
++    __operation_params = ['use_eval_set']
+ 
+     def __init__(self, params: Optional[OperationParameters] = None):
+         super().__init__(params)
+@@ -142,7 +142,7 @@
+ 
+ 
+ class FedotLightGBMImplementation(ModelImplementation):
+-    __operation_params = ['n_jobs', 'use_eval_set', 'enable_categorical']
++    __operation_params = ['use_eval_set', 'enable_categorical']
+ 
+     def __init__(self, params: Optional[OperationParameters] = None):
+         super().__init__(params)
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/optimisers/objective/data_objective_eval.py
+--- a/fedot/core/optimisers/objective/data_objective_eval.py	2026-12-15 19:47:41
++++ b/fedot/core/optimisers/objective/data_objective_eval.py	2026-12-23 18:44:56
+@@ -1,8 +1,14 @@
++from contextlib import nullcontext
++import time
+ import traceback
+ from datetime import timedelta
+ from typing import Callable, Iterable, Optional, Tuple
+ 
+ import numpy as np
++try:
++    from threadpoolctl import threadpool_limits
++except ImportError:
++    threadpool_limits = None
+ from golem.core.log import default_log, is_test_session
+ from golem.core.optimisers.fitness import Fitness
+ from golem.core.optimisers.objective.objective import Objective, to_fitness
+@@ -44,7 +50,8 @@
+                  preprocessing_cache: Optional[PreprocessingCache] = None,
+                  predictions_cache: Optional[PredictionsCache] = None,
+                  eval_n_jobs: int = 1,
+-                 do_unfit: bool = True):
++                 do_unfit: bool = True,
++                 eval_deadline: Optional[float] = None):
+         super().__init__(objective, eval_n_jobs=eval_n_jobs)
+         self._data_producer = data_producer
+         self._time_constraint = time_constraint
+@@ -54,7 +61,20 @@
+         self._predictions_cache = predictions_cache
+         self._log = default_log(self)
+         self._do_unfit = do_unfit
++        self._eval_deadline = eval_deadline
+ 
++    def _effective_fold_time_constraint(self) -> Tuple[bool, Optional[timedelta]]:
++        time_constraint = self._time_constraint
++        if self._eval_deadline is None:
++            return False, time_constraint
++        remaining = self._eval_deadline - time.monotonic()
++        if remaining <= 0:
++            return True, timedelta(seconds=0)
++        remaining_td = timedelta(seconds=remaining)
++        if time_constraint is None or remaining_td < time_constraint:
++            return False, remaining_td
++        return False, time_constraint
++
+     def evaluate(self, graph: Pipeline) -> Fitness:
+         # Seems like a workaround for situation when logger is lost
+         #  when adapting and restoring it to/from OptGraph.
+@@ -64,9 +84,18 @@
+         self._log.debug(f'Pipeline {graph_id} fit started')
+ 
+         folds_metrics = []
++        fold_failed = False
+         for fold_id, (train_data, test_data) in enumerate(self._data_producer()):
++            deadline_expired, fold_time_constraint = self._effective_fold_time_constraint()
++            if deadline_expired:
++                self._log.warning(f'Pipeline evaluation deadline expired before fold {fold_id}. '
++                                  f'Skipping the pipeline {graph_id}')
++                fold_failed = True
++                break
+             try:
+-                prepared_pipeline = self.prepare_graph(graph, train_data, fold_id, self._eval_n_jobs)
++                prepared_pipeline = self.prepare_graph(
++                    graph, train_data, fold_id, self._eval_n_jobs, time_constraint=fold_time_constraint
++                )
+             except Exception as ex:
+                 self._log.warning(f'Unsuccessful pipeline fit during fitness evaluation. '
+                                   f'Skipping the pipeline. Exception <{ex}> on {graph_id}')
+@@ -75,6 +104,7 @@
+                     save_debug_info_for_pipeline(graph, train_data, test_data, ex, stack_trace)
+                     if not is_recording_mode() and 'catboost' not in graph.descriptive_id:
+                         raise ex
++                fold_failed = True
+                 break  # if even one fold fails, the evaluation stops
+ 
+             evaluated_fitness = self._objective(prepared_pipeline,
+@@ -90,7 +120,7 @@
+                                                              f'Skipping the graph: {graph_id}'))
+             if self._do_unfit:
+                 graph.unfit()
+-        if folds_metrics:
++        if folds_metrics and not fold_failed:
+             folds_metrics = tuple(np.mean(folds_metrics, axis=0))  # averages for each metric over folds
+             self._log.debug(f'Pipeline {graph_id} with evaluated metrics: {folds_metrics}')
+         else:
+@@ -103,13 +133,15 @@
+         return to_fitness(folds_metrics, self._objective.is_multi_objective)
+ 
+     def prepare_graph(self, graph: Pipeline, train_data: InputData,
+-                      fold_id: Optional[int] = None, n_jobs: int = -1) -> Pipeline:
++                      fold_id: Optional[int] = None, n_jobs: int = -1,
++                      time_constraint: Optional[timedelta] = None) -> Pipeline:
+         """
+         Fit pipeline before metric evaluation can be performed.
+         :param graph: pipeline for train & validation
+         :param train_data: InputData for training pipeline
+         :param fold_id: id of the fold in cross-validation, used for cache requests.
+         :param n_jobs: number of parallel jobs for preparation
++        :param time_constraint: optional per-fold fit time limit (defaults to evaluator time_constraint)
+         """
+         if graph.is_fitted:
+             # the expected behaviour for the remote evaluation
+@@ -119,13 +151,16 @@
+ 
+         # load preprocessing
+         graph.try_load_from_cache(self._operations_cache, self._preprocessing_cache, fold_id)
+-        graph.fit(
+-            train_data,
+-            n_jobs=n_jobs,
+-            time_constraint=self._time_constraint,
+-            predictions_cache=self._predictions_cache,
+-            fold_id=fold_id
+-        )
++        effective_time_constraint = self._time_constraint if time_constraint is None else time_constraint
++        pool_ctx = threadpool_limits(limits=n_jobs) if (threadpool_limits is not None and n_jobs > 0) else nullcontext()
++        with pool_ctx:
++            graph.fit(
++                train_data,
++                n_jobs=n_jobs,
++                time_constraint=effective_time_constraint,
++                predictions_cache=self._predictions_cache,
++                fold_id=fold_id
++            )
+ 
+         if self._operations_cache is not None:
+             self._operations_cache.save_pipeline(graph, fold_id)
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/pipelines/pipeline.py
+--- a/fedot/core/pipelines/pipeline.py	2026-12-15 19:47:41
++++ b/fedot/core/pipelines/pipeline.py	2026-12-23 18:44:56
+@@ -78,16 +78,22 @@
+             OutputData: values predicted on the provided ``input_data``
+         """
+ 
+-        time = int(time.total_seconds())
++        timeout_seconds = float(time.total_seconds())
++        if timeout_seconds <= 0:
++            raise TimeoutError(
++                f'Pipeline fitness evaluation time limit is expired (more then {timeout_seconds} seconds)'
++            )
+         process_state_dict = {}
+         fitted_operations = []
+         try:
+             func_timeout.func_timeout(
+-                time, self._fit,
++                timeout_seconds, self._fit,
+                 args=(input_data, process_state_dict, fitted_operations, predictions_cache, fold_id)
+             )
+         except func_timeout.FunctionTimedOut:
+-            raise TimeoutError(f'Pipeline fitness evaluation time limit is expired (more then {time} seconds)')
++            raise TimeoutError(
++                f'Pipeline fitness evaluation time limit is expired (more then {timeout_seconds} seconds)'
++            )
+ 
+         self.computation_time = process_state_dict['computation_time_in_seconds']
+         for node_num, _ in enumerate(self.nodes):
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/core/utils.py
+--- a/fedot/core/utils.py	2026-12-15 19:47:41
++++ b/fedot/core/utils.py	2026-12-23 18:44:56
+@@ -26,12 +26,14 @@
+     """ Returns the folder where all the output data
+     is recorded to. Default: home/FEDOT
+     """
+-    temp_dir = Path("/tmp" if platform.system() == "Darwin" else tempfile.gettempdir())
++    explicit_dir = os.environ.get('FEDOT_DATA_DIR')
++    if explicit_dir:
++        os.makedirs(explicit_dir, exist_ok=True)
++        return explicit_dir
++    env_tmp = os.environ.get('TMPDIR') or os.environ.get('TEMP') or os.environ.get('TMP')
++    temp_dir = Path(env_tmp) if env_tmp else Path("/tmp" if platform.system() == "Darwin" else tempfile.gettempdir())
+     default_data_path = os.path.join(temp_dir, 'FEDOT')
+-
+-    if 'FEDOT' not in os.listdir(temp_dir):
+-        os.mkdir(default_data_path)
+-
++    os.makedirs(default_data_path, exist_ok=True)
+     return default_data_path
+ 
+ 
+diff --git /Users/kirillanpilov/Library/Application Support/agy-manager/profiles/second/tmp/test_pr01_fix_its7sbha/FEDOT_pr01/fedot/preprocessing/data_types.py
+--- a/fedot/preprocessing/data_types.py	2026-12-15 19:47:41
++++ b/fedot/preprocessing/data_types.py	2026-12-23 18:44:56
+@@ -488,12 +488,12 @@
+     try:
+         converted_column = current_column.astype(current_type)
+         if current_type is str:
+-            has_comma_and_dot = np.isin(['.', ','], current_column).all()
++            has_comma_and_dot = np.isin(['.', ','], converted_column).all()
+             if has_comma_and_dot:
+                 # Most likely case: '20,000' must be converted into '20.000'
+                 warning = f'Column {current_column.name} contains both "." and ",". Standardize it.'
+                 log.warning(warning)
+-    except ValueError:
++    except (ValueError, TypeError):
+         converted_column = current_column.apply(_process_predict_column_values_one_by_one, current_type=current_type)
+     return converted_column
+ 
+@@ -531,17 +531,21 @@
+ def _process_predict_column_values_one_by_one(value, current_type: type):
+     """ Process column values one by one and try to convert them into desirable type.
+     If not successful replace with np.nan """
++    if value is None or (not isinstance(value, (list, tuple, dict, np.ndarray)) and pd.isna(value)):
++        return np.nan
+     new_value = np.nan
+     try:
+         new_value = current_type(value)
+-    except ValueError:
++    except (ValueError, TypeError):
+         if isinstance(value, str) and ('.' in value or ',' in value):
+             value = value.replace(',', '.')
+             try:
+                 # Since "10.6" can not be converted to 10 straightforward using int()
+                 if current_type is int:
+                     new_value = int(float(value))
+-            except ValueError:
++                elif current_type is float:
++                    new_value = float(value)
++            except (ValueError, TypeError):
+                 pass
+     return new_value
+ 

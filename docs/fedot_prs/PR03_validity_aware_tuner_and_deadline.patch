@@ -1,0 +1,229 @@
+--- a/fedot/api/api_utils/api_composer.py
++++ b/fedot/api/api_utils/api_composer.py
+@@ -5,7 +5,7 @@
+ 
+ from golem.core.log import default_log
+ from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
+-from golem.core.tuning.simultaneous import SimultaneousTuner
++from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
+ 
+ from fedot.api.api_utils.assumptions.assumptions_handler import AssumptionsHandler
+ from fedot.api.api_utils.params import ApiParams
+@@ -166,7 +166,7 @@
+         """ Launch tuning procedure for obtained pipeline by composer """
+         timeout_for_tuning = abs(self.timer.determine_resources_for_tuning()) / 60
+         tuner = (TunerBuilder(self.params.task)
+-                 .with_tuner(SimultaneousTuner)
++                 .with_tuner(ValidityAwareSimultaneousTuner)
+                  .with_metric(self.metrics[0])
+                  .with_iterations(DEFAULT_TUNING_ITERATIONS_NUMBER)
+                  .with_timeout(datetime.timedelta(minutes=timeout_for_tuning))
+--- a/fedot/api/main.py
++++ b/fedot/api/main.py
+@@ -7,7 +7,7 @@
+ from golem.core.dag.graph_utils import graph_structure
+ from golem.core.log import Log, default_log
+ from golem.core.optimisers.opt_history_objects.opt_history import OptHistory
+-from golem.core.tuning.simultaneous import SimultaneousTuner
++from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
+ from golem.utilities.data_structures import ensure_wrapped_in_sequence
+ from golem.visualisation.opt_viz_extra import visualise_pareto
+ 
+@@ -248,7 +248,7 @@
+             metric = metric_name if metric_name else self.metrics[0]
+ 
+             pipeline_tuner = (TunerBuilder(self.params.task)
+-                              .with_tuner(SimultaneousTuner)
++                              .with_tuner(ValidityAwareSimultaneousTuner)
+                               .with_cv_folds(cv_folds)
+                               .with_n_jobs(n_jobs)
+                               .with_metric(metric)
+--- a/fedot/core/pipelines/tuning/tuner_builder.py
++++ b/fedot/core/pipelines/tuning/tuner_builder.py
+@@ -1,3 +1,4 @@
++import time
+ from datetime import timedelta
+ from typing import Iterable, Sequence, Type, Union
+ 
+@@ -18,6 +19,7 @@
+ from fedot.core.pipelines.adapters import PipelineAdapter
+ from fedot.core.pipelines.pipeline_composer_requirements import PipelineComposerRequirements
+ from fedot.core.pipelines.tuning.search_space import PipelineSearchSpace
++from fedot.core.pipelines.tuning.validity_tuner import ValidityAwareSimultaneousTuner
+ from fedot.core.repository.metrics_repository import MetricIDType, MetricsEnum
+ from fedot.core.repository.tasks import Task
+ from fedot.utilities.define_metric_by_task import MetricByTask
+@@ -25,7 +27,7 @@
+ 
+ class TunerBuilder:
+     def __init__(self, task: Task):
+-        self.tuner_class = SimultaneousTuner
++        self.tuner_class = ValidityAwareSimultaneousTuner
+         self.cv_folds = None
+         self.validation_blocks = None
+         self.n_jobs = -1
+@@ -106,8 +108,27 @@
+         objective = MetricsObjective(self.metric, is_multi_objective=len(self.metric) > 1)
+         data_splitter = DataSourceSplitter(self.cv_folds, validation_blocks=self.validation_blocks)
+         data_producer = data_splitter.build(data)
++
++        # Wall-clock safety: bound every tuning trial by the tuning deadline so a
++        # single pathological configuration can never consume the whole budget.
++        # ``eval_deadline`` is an absolute monotonic timestamp shared by all
++        # trials of this tuner; combined with a bounded per-fold ``time_constraint``
++        # it guarantees the tuning stage cannot overrun its allotted time.
++        time_constraint = self.eval_time_constraint
++        eval_deadline = None
++        if self.timeout is not None:
++            timeout_seconds = max(0.0, self.timeout.total_seconds())
++            if timeout_seconds > 0:
++                eval_deadline = time.monotonic() + timeout_seconds
++                if time_constraint is None:
++                    cv_folds = max(1, int(self.cv_folds or 1))
++                    per_fold_seconds = min(timeout_seconds,
++                                           max(30.0, timeout_seconds / (cv_folds * 2)))
++                    time_constraint = timedelta(seconds=per_fold_seconds)
++
+         objective_evaluate = PipelineObjectiveEvaluate(objective, data_producer,
+-                                                       time_constraint=self.eval_time_constraint,
++                                                       time_constraint=time_constraint,
++                                                       eval_deadline=eval_deadline,
+                                                        eval_n_jobs=self.n_jobs,  # because tuners are not parallelized
+                                                        validation_blocks=data_splitter.validation_blocks)
+         tuner = self.tuner_class(objective_evaluate=objective_evaluate,
+--- /dev/null
++++ b/fedot/core/pipelines/tuning/validity_tuner.py
+@@ -0,0 +1,133 @@
++from typing import Any, Dict, Optional
++
++from golem.core.optimisers.graph import OptGraph
++from golem.core.tuning.hyperopt_tuner import get_node_parameters_for_hyperopt
++from golem.core.tuning.simultaneous import SimultaneousTuner
++
++
++class ValidityAwareSimultaneousTuner(SimultaneousTuner):
++    """Simultaneous hyperparameter tuner with a repaired warm-start and a
++    validity-aware sampling layer.
++
++    Two independent mechanisms are implemented on top of the stock
++    :class:`~golem.core.tuning.simultaneous.SimultaneousTuner` (``golem/`` is
++    treated as read-only, so this is a ``fedot``-side subclass):
++
++    1. **Warm-start repair.** The stock
++       ``SimultaneousTuner._get_parameters_for_tune`` contains a no-op
++       ``initial_parameters.update(initial_parameters)`` bug which keeps
++       ``initial_parameters`` permanently empty. As a consequence:
++
++       * the hyperopt ``Trials`` object is never seeded with the parameters of
++         the composed pipeline (no warm-start prior), and
++       * the whole "search near initial parameters" phase
++         (:meth:`HyperoptTuner._search_near_initial_parameters`) is silently
++         skipped because ``try_initial_parameters`` is falsy.
++
++       We accumulate the *actual* per-node initial parameters
++       (``initial_parameters.update(initial_node_params)``) so that the tuner
++       starts Bayesian optimization from a meaningful prior and evaluates the
++       pipeline's current configuration first.
++
++    2. **Validity-aware parameter repair.** A non-negligible fraction of sampled
++       configurations is rejected by the underlying estimators before any
++       metric can be computed (e.g. LightGBM raises
++       ``LightGBMError: Cannot set both of force_col_wise and force_row_wise to
++       true at the same time``). We repair the sampled point *before* it is
++       fitted: labels are whitespace-normalised (fixes the ``force_row_wise `` /
++       trailing-space alias that the search space uses) and the conflicting
++       LightGBM flags are resolved deterministically. Every repair is counted so
++       that the behaviour remains observable instead of being silently
++       swallowed.
++
++    Args:
++        All arguments are forwarded to :class:`SimultaneousTuner`.
++    """
++
++    #: Pairs of mutually exclusive boolean flags that make a model fit fail.
++    _CONFLICTING_FLAGS = (('force_col_wise', 'force_row_wise'),)
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        # Observability counters (surfaced through the tuner logger).
++        self.initial_parameters_recovered = 0
++        self.conflicting_flags_repaired = 0
++        self.trials_skipped_on_timeout = 0
++
++    def _get_parameters_for_tune(self, graph: OptGraph):
++        """Define the search space and the *actual* initial parameters.
++
++        This fixes the no-op ``initial_parameters.update(initial_parameters)``
++        bug present in the stock implementation.
++
++        Returns:
++            parameters_dict: dict with operation parameter labels and their
++                hyperopt search space.
++            initial_parameters: dict with the initial (already known) parameters
++                of every node of ``graph``.
++        """
++        parameters_dict: Dict[str, Any] = {}
++        initial_parameters: Dict[str, Any] = {}
++        for node_id, node in enumerate(graph.nodes):
++            tunable_node_params, initial_node_params = get_node_parameters_for_hyperopt(
++                self.search_space, node_id=node_id, node=node)
++            parameters_dict.update(tunable_node_params)
++            # NOTE: stock code does ``initial_parameters.update(initial_parameters)``
++            # (a no-op). Accumulating the real node parameters restores the
++            # hyperopt warm-start prior.
++            initial_parameters.update(initial_node_params)
++
++        self.initial_parameters_recovered = len(initial_parameters)
++        if self.initial_parameters_recovered:
++            self.log.message(f'Warm-start prior seeded with '
++                             f'{self.initial_parameters_recovered} initial parameter(s).')
++        return parameters_dict, initial_parameters
++
++    def _repair_parameters(self, parameters: Dict[str, Any]) -> Dict[str, Any]:
++        """Repair a sampled parameter point so it is accepted by the estimators.
++
++        The labels follow the ``'{node_id} || {operation} | {parameter}'``
++        convention. We normalise whitespace and resolve mutually exclusive
++        flags. All repairs are counted for observability.
++        """
++        repaired: Dict[str, Any] = {}
++        for label, value in parameters.items():
++            if ' | ' in label:
++                prefix, parameter = label.split(' | ', 1)
++                new_label = f'{prefix} | {parameter.strip()}'
++            else:
++                new_label = label.strip()
++            repaired[new_label] = value
++
++        prefixes = {label.split(' | ', 1)[0] for label in repaired if ' | ' in label}
++        for prefix in prefixes:
++            for flag_a, flag_b in self._CONFLICTING_FLAGS:
++                key_a, key_b = f'{prefix} | {flag_a}', f'{prefix} | {flag_b}'
++                if repaired.get(key_a) and repaired.get(key_b):
++                    repaired[key_b] = False
++                    self.conflicting_flags_repaired += 1
++                    self.log.debug(f'Repaired conflicting flags {flag_a}/{flag_b} '
++                                   f'for node prefix "{prefix}".')
++        return repaired
++
++    def _objective(self, parameters_dict: dict, graph: OptGraph,
++                   unchangeable_parameters: Optional[dict] = None) -> float:
++        """Validity-aware, wall-clock-safe objective for the minimization problem.
++
++        Before fitting we (a) merge the fixed initial parameters, (b) repair the
++        sampled point, and (c) skip the fit entirely if the tuning budget is
++        already exhausted (returning the neutral metric instead of starting a
++        potentially unbounded fit).
++        """
++        if unchangeable_parameters:
++            parameters_dict = {**parameters_dict, **unchangeable_parameters}
++
++        parameters_dict = self._repair_parameters(parameters_dict)
++
++        remaining_time = self._get_remaining_time()
++        if remaining_time is not None and remaining_time <= 0:
++            self.trials_skipped_on_timeout += 1
++            return self._default_metric_value
++
++        graph = self.set_arg_graph(graph, parameters_dict)
++        return self.get_metric_value(graph=graph)

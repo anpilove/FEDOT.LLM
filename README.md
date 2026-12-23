@@ -12,6 +12,59 @@
 
 FEDOT.LLM is an LLM-based prototype for next-generation AutoML. It combines the power of Large Language Models with automated machine learning techniques to enhance data analysis and pipeline building processes.
 
+---
+
+## EvolveAgent (Autonomous Evolution of FEDOT)
+
+**EvolveAgent** (`fedotllm/evolve_agent/`) is an autonomous research & engineering agent that profiles [FEDOT](https://github.com/aimclub/FEDOT), discovers algorithmic improvements from scientific literature (`AutoMLRadar`: arXiv + OpenAlex) and runtime diagnostics, filters every candidate through deterministic Stage 0 + `sys.settrace` dead-code wiring gates and an independent second-family fail-closed LLM auditor (`openai/gpt-4.1-mini`), and verifies orthogonal stacks on strictly isolated same-hardware DEV runs.
+
+### Verified Blind `TabArena-Lite` Results (`FEDOT_evolve_v1_1`, `51/51`, `3600s`, `8 CPU`, Fold 0, `0` leaks)
+
+| FEDOT Version | Family Rank (`45` families) | Full Config Rank (`87` configs) | Elo (95% CI) | Winrate | Improvability | Valid-47 Elo (`0%` imp.) | Failures |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `FEDOT_stock8990` (upstream `8990f28`) | `#39 / 45` | `#66 / 87` | `1119.1` | `34.62%` | `24.24%` | `1128.5` | `4 / 51` |
+| `FEDOT_evolve-mvp-v1` (2 autonomous layers) | `#38 / 45` | `#64 / 87` | `1124.7` | `35.19%` | `22.22%` | `1117.4` | `0 / 51` |
+| **`FEDOT_evolve-v1-1` (6 autonomous layers)** | **`#32 / 45` (`+7`)** | **`#50 / 87` (`+16`)** | **`1226.8` (`+107.7`)** | **`46.16%`** | **`19.49%`** | **`1225.4` (`+96.9`)** | **`0 / 51`** |
+
+- **Same-hardware `51/51` (`v1.1` vs `MVP v1`):** `39W / 8T / 4L`, Mean **`+4.29%`** (`95% CI [+2.40%, +6.61%]`), `-3.3 min` faster (`3434s` vs `3632s`).
+- **Same-hardware `31/31` (`v1.1` vs `stock-ctrl`):** `20W / 1T / 10L`, Mean **`+7.78%`** (`95% CI [+1.55%, +15.71%]`), positive across Binary (`+2.66%`), Multiclass (`+38.88%`), and Regression (`+0.42%`).
+- **Non-regression & OOD:** `316/316` upstream FEDOT unit tests green; `4/4` Time Series forecasting parity (`0` errors); `8/17` independent `BeyondArena` OOD Wave 1 Mean `+3.26%`, `0` errors.
+
+```mermaid
+flowchart TD
+    A["Current Champion FEDOT"] --> B["DEV-v2 Profiler (stage timings, gens, HPO valid/total)"]
+    R["AutoMLRadar (arXiv + OpenAlex, zero-leakage filter)"] --> C
+    M["Harness Memory + Anonymized DEV Feedback"] --> C
+    B --> C["EvolveAgent Generator (DeepSeek v4.1 Flash)"]
+    C --> D["Stage 0 Gate: Import, Unfit, NaN/Unseen, OOF-align, TS + sys.settrace Wiring Gate"]
+    D -->|FAIL| M
+    D -->|PASS| E["Fail-Closed L0 Audit (Independent Second Family: GPT-4.1-mini)"]
+    E -->|BLOCK| M
+    E -->|PASS| F["Orthogonal Auto-Stacker (compose non-overlapping patches)"]
+    F --> G["Same-Hardware Cluster DEV-v2 Verification (1h x 16 pairs)"]
+    G --> H{"Strict Promotion Gate (0 err, 0 TO, Mean >= +0.25%, IQM >= 0%)"}
+    H -->|REJECT| M
+    H -->|PROMOTE| I["Freeze New Champion (SHA-256) -> Next Round"]
+    I -.->|"Frozen & Blind (never fed back!)"| J["Blind Exam: TabArena-Lite 51/51 + BeyondArena OOD + TS"]
+```
+
+- **Full documentation:** [fedotllm/evolve_agent/README.md](fedotllm/evolve_agent/README.md)
+- **Full tables, CIs & SHA-256 manifests:** [docs/RESULTS_V1_1.md](docs/RESULTS_V1_1.md)
+- **7 atomic FEDOT PR patches & descriptions:** [docs/fedot_prs/PR_INDEX_AND_DESCRIPTIONS.md](docs/fedot_prs/PR_INDEX_AND_DESCRIPTIONS.md)
+
+```bash
+# Run single EvolveAgent round (local DEV-v2 + Stage 0 + wiring gate + L0 audit)
+python -u -m fedotllm.evolve_agent --run runs/evolve_demo --agent-type evolve --mode general --suite openml_v2 --fedot-root /path/to/FEDOT --fast-only-gate
+
+# Run continuous multi-round autonomous campaign
+python -u tools/evolve_campaign.py --campaign-dir runs/campaign_demo --fedot-root /path/to/FEDOT --max-rounds 4 --max-cost 8.0
+
+# Run EvolveAgent unit tests
+pytest -q tests/test_evolve_agent.py tests/test_campaign_and_wiring_gate.py tests/test_harness_self_improvement.py tests/test_mvp_resilience.py tests/test_patch_scope_and_ts.py tests/test_calibration_gold.py tests/test_tabarena_cli.py tests/test_tabarena_system.py
+```
+
+---
+
 ## ⚙️ Installation and Setup
 
 
