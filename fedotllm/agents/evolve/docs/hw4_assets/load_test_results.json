@@ -1,0 +1,71 @@
+{
+  "workload": "mixed (25% /health, 25% /scope, 25% /verdict, 25% /leakage-check)",
+  "requests_per_level": 200,
+  "results": [
+    {
+      "concurrency": 1,
+      "requests": 200,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "wall_s": 0.091,
+      "rps": 2196.7,
+      "p50_ms": 0.42,
+      "p95_ms": 0.57,
+      "p99_ms": 0.74,
+      "max_ms": 1.59,
+      "mean_ms": 0.43
+    },
+    {
+      "concurrency": 5,
+      "requests": 200,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "wall_s": 0.0897,
+      "rps": 2228.6,
+      "p50_ms": 2.2,
+      "p95_ms": 3.05,
+      "p99_ms": 3.72,
+      "max_ms": 4.42,
+      "mean_ms": 2.21
+    },
+    {
+      "concurrency": 10,
+      "requests": 200,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "wall_s": 0.0909,
+      "rps": 2199.7,
+      "p50_ms": 4.39,
+      "p95_ms": 5.49,
+      "p99_ms": 6.73,
+      "max_ms": 7.01,
+      "mean_ms": 4.4
+    },
+    {
+      "concurrency": 25,
+      "requests": 200,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "wall_s": 0.0901,
+      "rps": 2219.9,
+      "p50_ms": 10.65,
+      "p95_ms": 11.72,
+      "p99_ms": 12.14,
+      "max_ms": 12.31,
+      "mean_ms": 9.99
+    },
+    {
+      "concurrency": 50,
+      "requests": 200,
+      "errors": 0,
+      "error_rate_pct": 0.0,
+      "wall_s": 0.0918,
+      "rps": 2178.3,
+      "p50_ms": 20.41,
+      "p95_ms": 22.44,
+      "p99_ms": 23.12,
+      "max_ms": 24.38,
+      "mean_ms": 18.74
+    }
+  ]
+}
